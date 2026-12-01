@@ -508,6 +508,17 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		}
 		return m.createZoneCredential(ctx, rpc, challenge, request, authorize)
 	}
+	// A memo the server sets is shared by every payer of the route, so it
+	// can't bind a transfer the client broadcasts to this challenge: servers
+	// refuse hash credentials for it, so never push and pay into a rejection.
+	if request.MethodDetails.Memo != "" {
+		if credentialType == tempo.CredentialTypeHash {
+			return nil, fmt.Errorf("tempo client: hash (push) credentials are not supported for a challenge with methodDetails.memo")
+		}
+		if !request.Allows(tempo.CredentialTypeTransaction) {
+			return nil, fmt.Errorf("tempo client: challenge sets methodDetails.memo but does not allow pull mode")
+		}
+	}
 	if !request.Allows(credentialType) {
 		return nil, fmt.Errorf("tempo client: credential type %q is not allowed for this challenge", credentialType)
 	}
@@ -757,7 +768,15 @@ func checkSponsoredSignable(expires string, validBefore uint64, now time.Time) e
 // instead of failing on this one.
 func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	request, err := tempo.ParseChargeRequest(challenge.Request)
-	if err != nil || !request.MethodDetails.FeePayer || request.Amount == "0" ||
+	if err != nil {
+		return true
+	}
+	// A challenge with a server memo can't be paid by push, so one that takes
+	// only push can't be paid at all: leave it for another offer, as mppx.
+	if request.Amount != "0" && request.MethodDetails.Memo != "" && !request.Allows(tempo.CredentialTypeTransaction) {
+		return false
+	}
+	if !request.MethodDetails.FeePayer || request.Amount == "0" ||
 		m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
 		return true
 	}
@@ -773,7 +792,8 @@ func (m *Method) resolveCredentialType(request tempo.ChargeRequest) tempo.Creden
 	if m.credentialType != "" {
 		return m.credentialType
 	}
-	if request.Allows(tempo.CredentialTypeTransaction) {
+	// A challenge with methodDetails.memo is paid only by pull.
+	if request.MethodDetails.Memo != "" || request.Allows(tempo.CredentialTypeTransaction) {
 		return tempo.CredentialTypeTransaction
 	}
 	if request.MethodDetails.SupportedModes[0] == tempo.ChargeModePush {

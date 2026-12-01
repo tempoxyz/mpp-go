@@ -440,6 +440,9 @@ func TestZonePaysOnTempoWhenZoneIsNotUsable(t *testing.T) {
 		"challenge has splits": {request: func(p *tempo.ChargeRequestParams) {
 			p.Splits = []tempo.SplitParams{{Amount: "0.1", Recipient: testRecipient}}
 		}},
+		"challenge sets methodDetails.memo": {request: func(p *tempo.ChargeRequestParams) {
+			p.Memo = "0x" + strings.Repeat("ab", 32)
+		}},
 		"challenge expires before the withdrawal could settle": {
 			configure: func(c *Config) { c.Zone.SettlementTimeout = time.Minute },
 			expires:   30 * time.Second,
