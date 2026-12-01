@@ -414,7 +414,10 @@ func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequ
 	if m.credentialType != "" && m.credentialType != tempo.CredentialTypeHash {
 		return false, nil
 	}
-	if !request.Allows(tempo.CredentialTypeZone) ||
+	// A Zone payment is a push payment, which a challenge with a server memo
+	// never takes.
+	if request.MethodDetails.Memo != "" ||
+		!request.Allows(tempo.CredentialTypeZone) ||
 		!tempo.ZoneAccepted(request.MethodDetails.Zones, m.zone.id) ||
 		len(request.MethodDetails.Splits) > 0 {
 		return false, nil

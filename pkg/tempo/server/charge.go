@@ -585,10 +585,30 @@ func (i *Intent) validateHash(
 		return mpp.ErrVerificationFailed("zone settlement transactions can't be redeemed as hash credentials; use a zone credential")
 	}
 	transfers, ok := receiptTransfers(receiptMap, request, source.address)
-	if !ok || !matchTransfers(transfers, expectedPushTransfers(request), credential.Challenge.Realm, credential.Challenge.ID) {
+	if !ok {
 		return mpp.ErrVerificationFailed("transaction receipt does not satisfy the charge request")
 	}
-	validated.challengeBound = boundToChallenge(transfers, credential.Challenge.Realm, credential.Challenge.ID)
+	// Built once per verification: it hashes the realm and challenge ID.
+	binding := newMemoBinding(credential.Challenge.Realm, credential.Challenge.ID)
+	matched, skipped, err := matchPushTransfers(transfers, expectedPushTransfers(request), binding)
+	if err != nil {
+		return err
+	}
+	// A counted transfer without this challenge's attribution memo (a plain
+	// split, or one carrying its configured memo) isn't tied to it, so
+	// another challenge paid in the same transaction could count it again
+	// once this hash's replay key expires. Count such a transfer only when
+	// the source's transfers pay no other challenge. Other senders'
+	// transfers don't matter: a hash credential counts only its own source's.
+	if skipped {
+		for _, transfer := range matched {
+			if !transfer.hasMemo || !binding.bound(transfer.memo) {
+				return errPushMemoNotBound()
+			}
+		}
+	}
+	// The primary transfer carries this challenge's attribution memo.
+	validated.challengeBound = true
 	validated.sender = common.HexToAddress(source.address)
 	return nil
 }
@@ -2161,6 +2181,137 @@ func matchTransfers(actual []decodedTransfer, expected []expectedTransfer, realm
 		}
 	}
 	return true
+}
+
+// errPushMemoNotBound rejects a push payment whose transfer carries an
+// attribution memo for another challenge, or none where this challenge's is
+// required.
+func errPushMemoNotBound() error {
+	return mpp.ErrVerificationFailed("transaction memo is not bound to this challenge")
+}
+
+// matchPushTransfers matches a push (hash) payment's expected transfers
+// against the receipt's transfers and returns the transfers it counted, and
+// whether it skipped any. Unlike matchTransfers, the receipt may hold
+// transfers that pay other challenges of this realm: a transaction can batch
+// payments for several challenges, so a transfer carrying this realm's
+// attribution memo for another challenge is skipped. Any other extra
+// transfer, including one carrying another realm's attribution memo, is
+// still rejected: a pull payment that another realm settled can carry this
+// challenge's memo on a split that realm configured, and counting it here
+// would pay twice. The primary transfer must carry this challenge's
+// attribution memo. A split prefers a transfer carrying it, falls back to the
+// first other eligible transfer, and never counts a transfer carrying another
+// challenge's attribution memo.
+func matchPushTransfers(actual []decodedTransfer, expected []expectedTransfer, binding memoBinding) ([]decodedTransfer, bool, error) {
+	used := make([]bool, len(actual))
+	ordered := append([]expectedTransfer(nil), expected...)
+	sortExpectedTransfers(ordered)
+	matched := make([]decodedTransfer, 0, len(ordered))
+	for _, want := range ordered {
+		// fallback is the first eligible transfer without this challenge's
+		// attribution memo, used when none carries it.
+		match, fallback, unbound := -1, -1, false
+		for index, got := range actual {
+			if used[index] || !strings.EqualFold(got.recipient, want.recipient) || got.amount != want.amount {
+				continue
+			}
+			bound := got.hasMemo && binding.bound(got.memo)
+			switch {
+			case want.requireAttribution:
+				if bound {
+					match = index
+				} else {
+					unbound = true
+				}
+			case want.memo != "":
+				// As in matchTransfers: a configured memo that is this realm's
+				// attribution memo for another challenge never matches.
+				if binding.otherChallenge(want.memo) {
+					continue
+				}
+				if got.hasMemo && strings.EqualFold(got.memo, want.memo) {
+					match = index
+				}
+			case got.hasMemo && tempo.IsAttributionMemo(got.memo) && !bound:
+				// Another challenge's attribution memo never counts toward this one.
+				unbound = true
+			case bound:
+				match = index
+			case want.allowAnyMemo || !got.hasMemo:
+				if fallback == -1 {
+					fallback = index
+				}
+			}
+			if match != -1 {
+				break
+			}
+		}
+		if match == -1 {
+			match = fallback
+		}
+		if match == -1 {
+			if unbound {
+				return nil, false, errPushMemoNotBound()
+			}
+			return nil, false, mpp.ErrVerificationFailed("transaction receipt does not satisfy the charge request")
+		}
+		used[match] = true
+		matched = append(matched, actual[match])
+	}
+	skipped := false
+	for index, got := range actual {
+		if used[index] {
+			continue
+		}
+		if !got.hasMemo || !binding.otherChallenge(got.memo) {
+			return nil, false, mpp.ErrVerificationFailed("transaction receipt does not satisfy the charge request")
+		}
+		skipped = true
+	}
+	return matched, skipped, nil
+}
+
+// memoBinding matches attribution memos against one challenge's realm and
+// ID, whatever their client. It hashes the realm and challenge ID once, not
+// per memo.
+type memoBinding struct {
+	// server and nonce are the hex realm and challenge segments of the
+	// challenge's attribution memo.
+	server, nonce string
+}
+
+func newMemoBinding(realm, challengeID string) memoBinding {
+	expected := strings.ToLower(tempo.EncodeAttribution(realm, "", challengeID))
+	// Hex offsets after "0x": the server fingerprint is bytes 5 to 15, the
+	// challenge nonce bytes 25 to 32.
+	binding := memoBinding{server: expected[12:32]}
+	if challengeID != "" {
+		binding.nonce = expected[52:]
+	}
+	return binding
+}
+
+// segments returns an attribution memo's realm and challenge segments.
+func (memoBinding) segments(memo string) (server, nonce string, ok bool) {
+	if !tempo.IsAttributionMemo(memo) {
+		return "", "", false
+	}
+	memo = "0x" + strings.TrimPrefix(strings.ToLower(memo), "0x")
+	return memo[12:32], memo[52:], true
+}
+
+// bound reports whether memo is the challenge's attribution memo.
+func (b memoBinding) bound(memo string) bool {
+	server, nonce, ok := b.segments(memo)
+	return ok && b.nonce != "" && server == b.server && nonce == b.nonce
+}
+
+// otherChallenge reports whether memo is an attribution memo for this realm
+// and another challenge.
+func (b memoBinding) otherChallenge(memo string) bool {
+	server, nonce, ok := b.segments(memo)
+	return ok && server == b.server && nonce != b.nonce
 }
 
 func sortExpectedTransfers(transfers []expectedTransfer) {

@@ -99,11 +99,9 @@ func TestChargeFlow_PrimaryAttributionMemoIsOptionalForPull(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	// A push payment the client made for a challenge with
-	// methodDetails.memo does not pay one without it.
-	rpc := newMockRPC(request)
-	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeHash).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
-	require.NoError(t, err)
+	// A pushed transfer carrying a challenge's methodDetails.memo does not
+	// pay one without it.
+	credential, rpc := plainHashCredential(t, request, serverMemo)
 	intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
 	require.NoError(t, err)
 	_, err = intent.Verify(ctx, credential, request.Map())

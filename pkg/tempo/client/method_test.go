@@ -196,8 +196,10 @@ func TestCreateCredentialHashWithAttributionMemo(t *testing.T) {
 func TestCreateCredentialUsesMethodDetailsMemo(t *testing.T) {
 	t.Parallel()
 
-	for _, credentialType := range []tempo.CredentialType{tempo.CredentialTypeHash, tempo.CredentialTypeTransaction} {
-		t.Run(string(credentialType), func(t *testing.T) {
+	// A challenge with methodDetails.memo is paid by pull, whether the client
+	// picks the mode or configures it.
+	for _, credentialType := range []tempo.CredentialType{"", tempo.CredentialTypeTransaction} {
+		t.Run("type "+string(credentialType), func(t *testing.T) {
 			t.Parallel()
 			rpc := &mockRPC{chainID: 42431, gasPrice: "0x1", estimateGas: "0x5208"}
 			method, err := New(Config{PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil },
@@ -220,12 +222,9 @@ func TestCreateCredentialUsesMethodDetailsMemo(t *testing.T) {
 			})
 			credential, err := method.CreateCredential(context.Background(), challenge)
 			require.NoError(t, err)
-			raw := credential.Payload["signature"]
-			if credentialType == tempo.CredentialTypeHash {
-				require.Len(t, rpc.sentRawTxs, 1)
-				raw = rpc.sentRawTxs[0]
-			}
-			tx, err := deserializeTestTx(raw.(string))
+			assert.Equal(t, string(tempo.CredentialTypeTransaction), credential.Payload["type"])
+			assert.Empty(t, rpc.sentRawTxs)
+			tx, err := deserializeTestTx(credential.Payload["signature"].(string))
 			require.NoError(t, err)
 			require.Len(t, tx.Calls, 1)
 			data := tx.Calls[0].Data
@@ -234,6 +233,56 @@ func TestCreateCredentialUsesMethodDetailsMemo(t *testing.T) {
 			assert.Equal(t, memo, hexutil.Encode(data[68:100]))
 		})
 	}
+}
+
+// Servers refuse hash credentials for a challenge with methodDetails.memo,
+// so the client never broadcasts a payment for one, and skips an offer that
+// takes only push.
+func TestMethodDetailsMemoNeverPushes(t *testing.T) {
+	t.Parallel()
+
+	memoChallenge := func(modes ...tempo.ChargeMode) *mpp.Challenge {
+		return buildChallenge(t, tempo.ChargeRequestParams{
+			Amount:         "0.50",
+			Currency:       testCurrency,
+			Recipient:      testRecipient,
+			Decimals:       6,
+			ChainID:        42431,
+			Memo:           "0x" + strings.Repeat("ab", 32),
+			SupportedModes: modes,
+		})
+	}
+	newMethod := func(credentialType tempo.CredentialType) (*Method, *mockRPC) {
+		rpc := &mockRPC{chainID: 42431, gasPrice: "0x1", estimateGas: "0x5208"}
+		method, err := New(Config{PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil },
+			ChainID:        42431,
+			CredentialType: credentialType,
+			PrivateKey:     testPrivateKey,
+			RPC:            rpc,
+		})
+		require.NoError(t, err)
+		return method, rpc
+	}
+
+	for name, tt := range map[string]struct {
+		credentialType tempo.CredentialType
+		modes          []tempo.ChargeMode
+		err            string
+	}{
+		"explicit hash":         {tempo.CredentialTypeHash, nil, "hash (push) credentials are not supported for a challenge with methodDetails.memo"},
+		"explicit hash on push": {tempo.CredentialTypeHash, []tempo.ChargeMode{tempo.ChargeModePush}, "hash (push) credentials are not supported for a challenge with methodDetails.memo"},
+		"push only":             {"", []tempo.ChargeMode{tempo.ChargeModePush}, "does not allow pull mode"},
+	} {
+		method, rpc := newMethod(tt.credentialType)
+		_, err := method.CreateCredential(context.Background(), memoChallenge(tt.modes...))
+		assert.ErrorContains(t, err, tt.err, name)
+		assert.Empty(t, rpc.sentRawTxs, name)
+	}
+
+	method, _ := newMethod("")
+	assert.False(t, method.CanHandleChallenge(memoChallenge(tempo.ChargeModePush)))
+	assert.True(t, method.CanHandleChallenge(memoChallenge(tempo.ChargeModePull)))
+	assert.True(t, method.CanHandleChallenge(memoChallenge()))
 }
 
 func TestNewInfersChainIDFromRPCURL(t *testing.T) {
