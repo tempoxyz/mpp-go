@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -105,4 +106,34 @@ func TestWritePaymentResponseSerializationFailure(t *testing.T) {
 	rec = httptest.NewRecorder()
 	server.WritePaymentResponse(rec, nil, scoped)
 	assert.Equal(t, http.StatusRequestURITooLong, rec.Code)
+}
+
+func TestWritePaymentResponseRetryAfter(t *testing.T) {
+	t.Parallel()
+
+	challenge := writerTestChallenge(t, "api.example.com", "tempo")
+
+	// A 402 that sets RetryAfter carries Retry-After beside its challenge.
+	verification := mpp.ErrVerificationFailed("settlement pending").WithRetryAfter(5 * time.Second)
+	rec := httptest.NewRecorder()
+	server.WritePaymentResponse(rec, verification, challenge)
+	assert.Equal(t, http.StatusPaymentRequired, rec.Code)
+	assert.Equal(t, "5", rec.Header().Get("Retry-After"))
+	assert.NotEmpty(t, rec.Header().Get(mpp.HeaderWWWAuthenticate))
+	var problem map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &problem))
+	assert.NotContains(t, problem, "retryAfter")
+
+	// So does a 500.
+	rec = httptest.NewRecorder()
+	server.WritePaymentResponse(rec, mpp.ErrInternalPayment().WithRetryAfter(30*time.Second), challenge)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, "30", rec.Header().Get("Retry-After"))
+
+	// Nothing sends it by default.
+	for _, err := range []error{nil, mpp.ErrVerificationFailed("amount mismatch"), mpp.ErrInternalPayment()} {
+		rec = httptest.NewRecorder()
+		server.WritePaymentResponse(rec, err, challenge)
+		assert.Empty(t, rec.Header().Values("Retry-After"))
+	}
 }
