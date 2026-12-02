@@ -188,7 +188,10 @@ func TestStorePutIfAbsentUntil(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, found)
 
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(100*time.Millisecond))
+		// The window leaves room for a slow backend under -race: a claim
+		// whose expiry passed before the insert ran would not be made.
+		until := time.Now().Add(time.Second)
+		ok, err = store.PutIfAbsentUntil(ctx, "k", "v", until)
 		require.NoError(t, err)
 		require.True(t, ok)
 		ok, err = store.PutIfAbsentUntil(ctx, "k", "other", time.Now().Add(time.Hour))
@@ -202,7 +205,7 @@ func TestStorePutIfAbsentUntil(t *testing.T) {
 		assert.True(t, found)
 		assert.Equal(t, "v", value)
 
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(time.Until(until) + 50*time.Millisecond)
 		_, found, err = store.Get(ctx, "k")
 		require.NoError(t, err)
 		assert.False(t, found, "Get must report an expired claim as missing")
