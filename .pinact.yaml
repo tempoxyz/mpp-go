@@ -17,7 +17,7 @@ rules:
       - expr: |
           ActionName == "tempoxyz/mpp-tools/.github/workflows/sdk-conformance.yml" && ActionVersion == "c5dde8faa684b79e2df665143cf7cd731608c079"
       - expr: |
-          ActionName == "tempoxyz/mpp-tools/.github/workflows/dependabot.yml" && ActionVersion == "77de41d7ae6e215290f31ac1f0782f545ee07e5d"
+          ActionName == "tempoxyz/mpp-tools/.github/workflows/dependabot.yml" && ActionVersion == "723ed679804d5084e7759e8e7e5e2b3cd7dcc016"
   # tempoxyz/mpp-tools publishes its reusable workflows without tags, and the
   # shared AGENTS.md sync is first-party, so skip version-comment and min-age
   # checks for it. Its SHA pin is still enforced.
