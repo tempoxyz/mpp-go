@@ -23,6 +23,7 @@ func TestTransportRequireHTTPS(t *testing.T) {
 		{"http://api.example.com/paid", true, false},
 		{"https://api.example.com/paid", true, true},
 		{"http://localhost:8080/paid", true, true},
+		{"http://LOCALHOST:8080/paid", true, false},
 		{"http://127.0.0.1:8080/paid", true, true},
 		{"http://[::1]:8080/paid", true, true},
 		{"http://api.example.com/paid", false, true},
@@ -69,4 +70,35 @@ func TestTransportRequireHTTPSFromEnvironment(t *testing.T) {
 	assert.False(t, requireHTTPS(&off))
 	t.Setenv("MPP_REQUIRE_HTTPS", "0")
 	assert.False(t, requireHTTPS(nil))
+}
+
+type trackedHTTPSBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *trackedHTTPSBody) Close() error { b.closed = true; return nil }
+
+func TestTransportRequireHTTPSChecksCallerCredentialsBeforeDispatch(t *testing.T) {
+	for _, header := range []string{mpp.HeaderAuthorization, mpp.HeaderPaymentAuthorization} {
+		t.Run(header, func(t *testing.T) {
+			dispatched := false
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				dispatched = true
+				_ = r.Body.Close()
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})
+			transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+			require.NoError(t, err)
+			body := &trackedHTTPSBody{Reader: strings.NewReader("request")}
+			req, err := http.NewRequest(http.MethodPost, "http://api.example.com/paid", body)
+			require.NoError(t, err)
+			req.Header.Set(header, "Payment opaque")
+			resp, err := transport.RoundTrip(req)
+			assert.ErrorIs(t, err, ErrHTTPSRequired)
+			assert.Nil(t, resp)
+			assert.False(t, dispatched)
+			assert.True(t, body.closed)
+		})
+	}
 }

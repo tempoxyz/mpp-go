@@ -391,27 +391,25 @@ func applicationMeta(meta map[string]string) map[string]string {
 	return result
 }
 
-// boundChallenge rebuilds the Challenge credential echoes with each of
-// secretKey and previous, and returns the one whose ID the credential
-// carries, or nil when no key binds it to its echoed fields. Every key is
-// checked, so the time taken does not show which one matched.
+// boundChallenge rebuilds the echoed Challenge and checks that one of the
+// configured keys issued its ID. Every key is checked.
 func boundChallenge(credential *mpp.Credential, echoedRequest map[string]any, secretKey string, previous []string) (*mpp.Challenge, error) {
-	var bound *mpp.Challenge
-	for _, key := range append([]string{secretKey}, previous...) {
-		rebuilt, err := mpp.NewChallengeWithError(
-			key,
-			credential.Challenge.Realm,
-			credential.Challenge.Method,
-			credential.Challenge.Intent,
-			echoedRequest,
-			echoedChallengeOpts(credential)...,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if mpp.ConstantTimeEqual(credential.Challenge.ID, rebuilt.ID) && bound == nil {
-			bound = rebuilt
-		}
+	rebuilt, err := mpp.NewChallengeWithError(
+		secretKey,
+		credential.Challenge.Realm,
+		credential.Challenge.Method,
+		credential.Challenge.Intent,
+		echoedRequest,
+		echoedChallengeOpts(credential)...,
+	)
+	if err != nil {
+		return nil, err
 	}
-	return bound, nil
+	currentMatches := mpp.ConstantTimeEqual(credential.Challenge.ID, rebuilt.ID)
+	rebuilt.ID = credential.Challenge.ID
+	previousMatches := len(previous) > 0 && rebuilt.VerifyIDWithKeys(previous...)
+	if !currentMatches && !previousMatches {
+		return nil, nil
+	}
+	return rebuilt, nil
 }

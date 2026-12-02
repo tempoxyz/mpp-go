@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 
@@ -512,4 +515,31 @@ func TestWritePaymentResponseOmitsRetryChallengesForOutcomeUnknown(t *testing.T)
 	}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&problem))
 	assert.Equal(t, string(mpp.ErrorTypePaymentOutcomeUnknown), problem.Type)
+}
+
+func TestChargeMiddlewareRequireHTTPSAcceptsDirectTLS(t *testing.T) {
+	// Use httptest's local certificate and trust store, but let Fiber serve TLS.
+	fixture := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(fixture.Close)
+	payment := newTestServer(t, middlewareTestMethod{}, "api.example.com", "test-secret-key-minimum-32-byte-secret", server.WithRequireHTTPS(true))
+	app := fiberfw.New(fiberfw.Config{DisableStartupMessage: true})
+	app.Get("/paid", ChargeMiddleware(payment, server.ChargeParams{Amount: "0.50"}))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- app.Listener(tls.NewListener(listener, fixture.TLS)) }()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+	req, err := http.NewRequest(http.MethodGet, "https://"+listener.Addr().String()+"/paid", nil)
+	require.NoError(t, err)
+	req.Host = "api.example.com"
+	client := fixture.Client()
+	client.Timeout = 5 * time.Second
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
+	assert.NotEmpty(t, resp.Header.Get(mpp.HeaderWWWAuthenticate))
 }

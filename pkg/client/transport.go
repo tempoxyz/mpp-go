@@ -173,7 +173,7 @@ func checkSecureURL(u *url.URL) error {
 
 // isLoopbackHost reports whether host is localhost, in 127.0.0.0/8 or ::1.
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(host)
+	// The environment proxy bypass only recognizes this literal spelling.
 	if host == "localhost" {
 		return true
 	}
@@ -201,6 +201,12 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// may name a payment already made, so the client does not pay again for
 	// it.
 	sent, callerUnreadable, sentChallenge, sentCred := callerCredential(baseRequest.Header)
+	if t.requireHTTPS && sent {
+		if err := checkSecureURL(baseRequest.URL); err != nil {
+			closeRequestBody(baseRequest)
+			return nil, err
+		}
+	}
 	callerPaid, callerCred := sent, sentCred
 	if sentChallenge != nil && sentCred != nil {
 		sentCredential = newCredentialKey(sentCred.Challenge)

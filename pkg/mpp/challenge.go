@@ -257,22 +257,29 @@ func (c *Challenge) VerifyID(secretKey string) bool {
 	return c.verify(secretKey, c.Realm)
 }
 
+// VerifyIDWithKeys reports whether any of the keys binds the Challenge ID,
+// as in VerifyID. It encodes the bound fields once and checks every key.
+func (c *Challenge) VerifyIDWithKeys(keys ...string) bool {
+	return c.verifyKeys(c.Realm, keys)
+}
+
 func (c *Challenge) verify(secretKey, realm string) bool {
-	expected, err := generateChallengeID(GenerateChallengeIDInput{
-		SecretKey: secretKey,
-		Realm:     realm,
-		Method:    c.Method,
-		Intent:    c.Intent,
-		Request:   c.Request,
-		Expires:   c.Expires,
-		Digest:    c.Digest,
-		Opaque:    c.Opaque,
-		Header:    c.Header,
+	return c.verifyKeys(realm, []string{secretKey})
+}
+
+func (c *Challenge) verifyKeys(realm string, keys []string) bool {
+	binding, err := challengeIDBinding(GenerateChallengeIDInput{
+		Realm: realm, Method: c.Method, Intent: c.Intent, Request: c.Request,
+		Expires: c.Expires, Digest: c.Digest, Opaque: c.Opaque, Header: c.Header,
 	}, c.preservedOpaque())
 	if err != nil {
 		return false
 	}
-	return ConstantTimeEqual(c.ID, expected)
+	matched := false
+	for _, key := range keys {
+		matched = ConstantTimeEqual(c.ID, signChallengeID(key, binding)) || matched
+	}
+	return matched
 }
 
 // CredentialHeader returns the HTTP field a client must use for the payment

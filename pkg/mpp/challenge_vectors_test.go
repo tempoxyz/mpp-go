@@ -400,3 +400,27 @@ func TestEmptyOpaquePreservedOnWire(t *testing.T) {
 	}
 
 }
+
+type countedChallengeValue struct{ calls *int }
+
+func (v countedChallengeValue) MarshalJSON() ([]byte, error) {
+	*v.calls = *v.calls + 1
+	return []byte("123"), nil
+}
+
+func TestVerifyChallengeIDWithKeysEncodesRequestOnce(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	challenge, err := NewChallengeWithError("old", "example.com", "tempo", "charge", map[string]any{
+		"amount": countedChallengeValue{calls: &calls},
+	})
+	if !assert.NoError(t, err) {
+		return
+	}
+	calls = 0
+	assert.True(t, challenge.VerifyIDWithKeys("new", "old", "older"))
+	assert.Equal(t, 1, calls)
+	calls = 0
+	assert.False(t, challenge.VerifyIDWithKeys("new", "older"))
+	assert.Equal(t, 1, calls)
+}

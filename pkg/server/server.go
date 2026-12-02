@@ -242,8 +242,8 @@ func WithRequiresAuth(enabled bool) Option {
 // rotation: Challenges bound with any of them still verify, while new
 // Challenges are bound with the current secret key, as mppx's secretKey
 // array ([current, ...previous]). Each key must be at least 32 bytes; New
-// fails otherwise. Drop a previous key once the Challenges it bound have
-// expired.
+// fails otherwise. Keep a previous key until all Challenges it bound have
+// expired and any applicable redemption grace period has ended.
 func WithPreviousSecretKeys(keys ...string) Option {
 	return func(m *Mpp) {
 		m.previousSecretKeys = append([]string(nil), keys...)
