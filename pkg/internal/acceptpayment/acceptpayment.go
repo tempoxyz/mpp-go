@@ -24,19 +24,18 @@ type Entry struct {
 	Specificity int
 }
 
+const maxEntries = 64
+
 // Parse parses an Accept-Payment field value. It fails on an empty value,
-// an entry that is not method/intent, or an invalid q-value.
+// more than 64 entries, an entry that is not method/intent, or an invalid
+// q-value. Empty list elements are ignored (RFC 9110, section 5.6.1).
 func Parse(header string) ([]Entry, error) {
 	parts, err := splitHeaderList(header)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]Entry, 0, len(parts))
-	for _, raw := range parts {
-		part := strings.TrimSpace(raw)
-		if part == "" {
-			return nil, fmt.Errorf("mpp: invalid empty Accept-Payment entry")
-		}
+	for _, part := range parts {
 		entry, err := parseEntry(part, len(entries))
 		if err != nil {
 			return nil, err
@@ -141,6 +140,17 @@ func splitHeaderList(value string) ([]string, error) {
 	inQuote := false
 	escaped := false
 	start := 0
+	add := func(raw string) error {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			return nil
+		}
+		if len(parts) >= maxEntries {
+			return fmt.Errorf("mpp: too many Accept-Payment entries (maximum %d)", maxEntries)
+		}
+		parts = append(parts, part)
+		return nil
+	}
 	for i := range len(value) {
 		switch ch := value[i]; {
 		case escaped:
@@ -150,14 +160,19 @@ func splitHeaderList(value string) ([]string, error) {
 		case ch == '"':
 			inQuote = !inQuote
 		case ch == ',' && !inQuote:
-			parts = append(parts, strings.TrimSpace(value[start:i]))
+			if err := add(value[start:i]); err != nil {
+				return nil, err
+			}
 			start = i + 1
 		}
 	}
 	if inQuote || escaped {
 		return nil, fmt.Errorf("mpp: malformed quoted Accept-Payment parameter")
 	}
-	return append(parts, strings.TrimSpace(value[start:])), nil
+	if err := add(value[start:]); err != nil {
+		return nil, err
+	}
+	return parts, nil
 }
 
 func validHeaderQuality(value string) bool {

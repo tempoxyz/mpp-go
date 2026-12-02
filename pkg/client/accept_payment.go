@@ -11,13 +11,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
-type paymentPreference struct {
-	method      string
-	intent      string
-	quality     float64
-	index       int
-	specificity int
-}
+type paymentPreference = acceptpayment.Entry
 
 func clonePaymentPreferences(preferences PaymentPreferences) PaymentPreferences {
 	if preferences == nil {
@@ -51,11 +45,11 @@ func resolvePaymentPreferences(methods []Method, configured PaymentPreferences) 
 			return nil, "", fmt.Errorf("mpp: invalid payment preference %q: %w", name, err)
 		}
 		preferences = append(preferences, paymentPreference{
-			method:      key.name,
-			intent:      key.intent,
-			quality:     quality,
-			index:       len(preferences),
-			specificity: 2,
+			Method:      key.name,
+			Intent:      key.intent,
+			Quality:     quality,
+			Index:       len(preferences),
+			Specificity: 2,
 		})
 	}
 	for key := range configured {
@@ -67,51 +61,19 @@ func resolvePaymentPreferences(methods []Method, configured PaymentPreferences) 
 }
 
 func parseAcceptPayment(header string) ([]paymentPreference, error) {
-	entries, err := acceptpayment.Parse(header)
-	if err != nil {
-		return nil, err
-	}
-	preferences := make([]paymentPreference, len(entries))
-	for i, entry := range entries {
-		preferences[i] = paymentPreferenceFromEntry(entry)
-	}
-	return preferences, nil
+	return acceptpayment.Parse(header)
 }
 
 func bestPaymentPreference(challenge *mpp.Challenge, preferences []paymentPreference) (paymentPreference, bool) {
-	entries := make([]acceptpayment.Entry, len(preferences))
-	for i, preference := range preferences {
-		entries[i] = acceptpayment.Entry{
-			Method:      preference.method,
-			Intent:      preference.intent,
-			Quality:     preference.quality,
-			Index:       preference.index,
-			Specificity: preference.specificity,
-		}
-	}
-	entry, ok := acceptpayment.Best(challenge.Method, challenge.Intent, entries)
-	if !ok {
-		return paymentPreference{}, false
-	}
-	return paymentPreferenceFromEntry(entry), true
-}
-
-func paymentPreferenceFromEntry(entry acceptpayment.Entry) paymentPreference {
-	return paymentPreference{
-		method:      entry.Method,
-		intent:      entry.Intent,
-		quality:     entry.Quality,
-		index:       entry.Index,
-		specificity: entry.Specificity,
-	}
+	return acceptpayment.Best(challenge.Method, challenge.Intent, preferences)
 }
 
 func serializeAcceptPayment(preferences []paymentPreference) string {
 	entries := make([]string, 0, len(preferences))
 	for _, preference := range preferences {
-		entry := paymentPreferenceKey(preference.method, preference.intent)
-		if preference.quality != 1 {
-			entry += ";q=" + formatQuality(preference.quality)
+		entry := paymentPreferenceKey(preference.Method, preference.Intent)
+		if preference.Quality != 1 {
+			entry += ";q=" + formatQuality(preference.Quality)
 		}
 		entries = append(entries, entry)
 	}

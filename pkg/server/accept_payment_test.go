@@ -33,11 +33,11 @@ func TestComposeMiddlewareOrdersOffersByAcceptPayment(t *testing.T) {
 		ComposeConfig{Mpp: gamma, Params: ChargeParams{Amount: "3.00"}},
 	)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 
-	methods := func(header string) []string {
+	methods := func(header ...string) []string {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodGet, "/resource", nil)
-		if header != "" {
-			r.Header.Set(mpp.HeaderAcceptPayment, header)
+		for _, value := range header {
+			r.Header.Add(mpp.HeaderAcceptPayment, value)
 		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
@@ -52,23 +52,26 @@ func TestComposeMiddlewareOrdersOffersByAcceptPayment(t *testing.T) {
 	}
 
 	tests := []struct {
-		name, header string
-		want         []string
+		name    string
+		headers []string
+		want    []string
 	}{
-		{"absent", "", []string{"alpha", "beta", "gamma"}},
-		{"ordered by q", "alpha/charge;q=0.5, beta/charge, gamma/charge;q=0.7", []string{"beta", "gamma", "alpha"}},
-		{"q=0 dropped", "beta/charge, alpha/charge;q=0, */*;q=0.1", []string{"beta", "gamma"}},
-		{"q=0 wildcard", "*/*;q=0, alpha/*", []string{"alpha"}},
-		{"unmatched dropped", "gamma/charge", []string{"gamma"}},
-		{"none acceptable", "stripe/charge", []string{"alpha", "beta", "gamma"}},
-		{"malformed", "not a payment range", []string{"alpha", "beta", "gamma"}},
+		{"absent", nil, []string{"alpha", "beta", "gamma"}},
+		{"ordered by q", []string{"alpha/charge;q=0.5, beta/charge, gamma/charge;q=0.7"}, []string{"beta", "gamma", "alpha"}},
+		{"repeated fields", []string{"alpha/charge;q=0.5", "beta/charge", "gamma/charge;q=0.7"}, []string{"beta", "gamma", "alpha"}},
+		{"empty elements", []string{", beta/charge, ,", ", gamma/charge;q=0.5,"}, []string{"beta", "gamma"}},
+		{"q=0 dropped", []string{"beta/charge, alpha/charge;q=0, */*;q=0.1"}, []string{"beta", "gamma"}},
+		{"q=0 wildcard", []string{"*/*;q=0, alpha/*"}, []string{"alpha"}},
+		{"unmatched dropped", []string{"gamma/charge"}, []string{"gamma"}},
+		{"none acceptable", []string{"stripe/charge"}, []string{"alpha", "beta", "gamma"}},
+		{"malformed", []string{"not a payment range"}, []string{"alpha", "beta", "gamma"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mu.Lock()
 			created = nil
 			mu.Unlock()
-			assert.Equal(t, tt.want, methods(tt.header))
+			assert.Equal(t, tt.want, methods(tt.headers...))
 			// Only the offers the response returns are reported as created.
 			mu.Lock()
 			defer mu.Unlock()

@@ -1,6 +1,7 @@
 package acceptpayment
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,6 +65,33 @@ func TestRank(t *testing.T) {
 			entries, err := Parse(tt.header)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, Rank(len(offers), offer, entries))
+		})
+	}
+}
+
+func TestParseListBounds(t *testing.T) {
+	tests := []struct {
+		name, field string
+		want        int
+	}{
+		{"empty elements", ", tempo/charge, , stripe/charge,", 2},
+		{"only empty elements", ", ,", 0},
+		{"at cap", strings.Repeat("tempo/charge,,", 63) + "tempo/charge,", 64},
+		{"over cap", strings.Repeat("tempo/charge,", 65), 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entries, err := Parse(tt.field)
+			if tt.want == 0 {
+				require.Error(t, err)
+				assert.Nil(t, entries)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, entries, tt.want)
+			for i, entry := range entries {
+				assert.Equal(t, i, entry.Index)
+			}
 		})
 	}
 }

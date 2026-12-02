@@ -67,7 +67,7 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 	// application Authorization value on a WithRequiresAuth route, while
 	// source still decides which offers accept the credential.
 	f.entries = withRequestHeaders(f.entries, r.Header, credential, source)
-	if header := r.Header.Get(mpp.HeaderAcceptPayment); header != "" {
+	if header := strings.Join(r.Header.Values(mpp.HeaderAcceptPayment), ", "); header != "" {
 		// A malformed header is ignored: every offer is returned in server
 		// order (core specification, Accept-Payment).
 		f.acceptPayment, _ = acceptpayment.Parse(header)

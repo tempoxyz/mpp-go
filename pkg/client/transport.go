@@ -689,7 +689,7 @@ func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences 
 			continue
 		}
 		preference, ok := bestPaymentPreference(ch, preferences)
-		if !ok || preference.quality == 0 {
+		if !ok || preference.Quality == 0 {
 			continue
 		}
 		for _, method := range methods {
@@ -703,7 +703,7 @@ func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences 
 			candidates = append(candidates, challengeCandidate{
 				challenge: ch,
 				method:    method,
-				quality:   preference.quality,
+				quality:   preference.Quality,
 			})
 		}
 	}
