@@ -102,3 +102,20 @@ func TestTransportRequireHTTPSChecksCallerCredentialsBeforeDispatch(t *testing.T
 		})
 	}
 }
+
+func TestTransportRequireHTTPSSendsPaymentShapedMetadata(t *testing.T) {
+	dispatched := false
+	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dispatched = true
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "http://api.example.com/free", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Status", "Payment pending")
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.True(t, dispatched)
+}

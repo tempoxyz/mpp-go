@@ -201,7 +201,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// may name a payment already made, so the client does not pay again for
 	// it.
 	sent, callerUnreadable, sentChallenge, sentCred := callerCredential(baseRequest.Header)
-	if t.requireHTTPS && sent {
+	// Only a Credential the caller set, readable or in a credential field,
+	// is refused over plain HTTP: a Payment-shaped value in another header
+	// that does not parse is metadata, not a Credential.
+	if t.requireHTTPS && (sentCred != nil || callerUnreadable) {
 		if err := checkSecureURL(baseRequest.URL); err != nil {
 			closeRequestBody(baseRequest)
 			return nil, err
