@@ -1367,7 +1367,7 @@ func TestZoneRefusesWithdrawalFeeAboveMax(t *testing.T) {
 // zoneTermsChallenge returns a challenge for the zone payment of
 // zoneChallenge, with its own expiry and issuance nonce: a new challenge for
 // the same terms.
-func zoneTermsChallenge(t *testing.T, expires time.Time, nonce string, configure func(*tempo.ChargeRequestParams)) *mpp.Challenge {
+func zoneTermsChallenge(t *testing.T, expires time.Time, nonce string, configure func(*tempo.ChargeRequestParams), opts ...mpp.ChallengeOption) *mpp.Challenge {
 	t.Helper()
 	params := tempo.ChargeRequestParams{
 		Amount:    "1",
@@ -1381,19 +1381,21 @@ func zoneTermsChallenge(t *testing.T, expires time.Time, nonce string, configure
 	}
 	request, err := tempo.NormalizeChargeRequest(params)
 	require.NoError(t, err)
-	return mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request.Map(),
+	opts = append([]mpp.ChallengeOption{
 		mpp.WithExpires(expires.UTC().Format(time.RFC3339Nano)),
-		mpp.WithMeta(map[string]string{"_mppx_nonce": nonce, "_mppx_scope": "GET /paid"}))
+		mpp.WithMeta(map[string]string{"_mppx_nonce": nonce, "_mppx_scope": "GET /paid"}),
+	}, opts...)
+	return mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request.Map(), opts...)
 }
 
 // zonePendingFirst sends a withdrawal for a first challenge from origin that
 // does not settle in time, leaving it outstanding.
-func zonePendingFirst(t *testing.T, origin string) (*Method, *zoneTestRPC, *zoneTestTempoRPC, *mpp.Challenge) {
+func zonePendingFirst(t *testing.T, origin string, opts ...mpp.ChallengeOption) (*Method, *zoneTestRPC, *zoneTestTempoRPC, *mpp.Challenge) {
 	t.Helper()
 	zoneRPC := &zoneTestRPC{mode: "ok"}
 	method, tempoRPC := newZoneMethod(t, zoneRPC, zoneTestChainID, func(c *Config) { c.Zone.SettlementTimeout = time.Nanosecond })
 	tempoRPC.settled = false
-	first := zoneTermsChallenge(t, time.Now().Add(5*time.Minute), "first", nil)
+	first := zoneTermsChallenge(t, time.Now().Add(5*time.Minute), "first", nil, opts...)
 	_, err := method.CreateCredential(paymentctx.WithOrigin(context.Background(), origin), first)
 	var pending *ZoneSettlementPendingError
 	require.ErrorAs(t, err, &pending)
@@ -1426,6 +1428,24 @@ func TestZoneNewChallengeWithSameTermsResumesWithdrawal(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, third.ID, credential.Challenge.ID)
 	assert.Len(t, zoneRPC.sent, 2)
+}
+
+func TestZoneNewDigestEncodingResumesWithdrawal(t *testing.T) {
+	t.Parallel()
+	const origin = "https://api.example.com"
+	digest := mpp.ComputeBodyDigest([]byte("body"))
+	for _, legacyFirst := range []bool{true, false} {
+		firstDigest, secondDigest := digest, strings.ReplaceAll(digest, ":", "")
+		if legacyFirst {
+			firstDigest, secondDigest = secondDigest, firstDigest
+		}
+		method, zoneRPC, _, first := zonePendingFirst(t, origin, mpp.WithDigest(firstDigest))
+		second := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "second", nil, mpp.WithDigest(secondDigest))
+		credential, err := method.CreateCredential(paymentctx.WithOrigin(context.Background(), origin), second)
+		require.NoError(t, err)
+		assert.Equal(t, first.ID, credential.Challenge.ID)
+		assert.Len(t, zoneRPC.sent, 1)
+	}
 }
 
 // A new challenge that differs from the first only by the expiry grace
