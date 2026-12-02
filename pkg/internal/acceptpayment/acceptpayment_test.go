@@ -78,6 +78,8 @@ func TestParseListBounds(t *testing.T) {
 		{"only empty elements", ", ,", 0},
 		{"at cap", strings.Repeat("tempo/charge,,", 63) + "tempo/charge,", 64},
 		{"over cap", strings.Repeat("tempo/charge,", 65), 0},
+		{"at byte cap", "tempo/charge;x=" + strings.Repeat("a", maxHeaderBytes-len("tempo/charge;x=")), 1},
+		{"over byte cap", "tempo/charge;x=" + strings.Repeat("a", maxHeaderBytes), 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
