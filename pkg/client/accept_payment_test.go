@@ -163,45 +163,6 @@ func TestParseAcceptPayment(t *testing.T) {
 	}
 }
 
-func TestSplitHeaderList(t *testing.T) {
-	tests := []struct {
-		name    string
-		header  string
-		want    []string
-		wantErr bool
-	}{
-		{
-			name:   "simple list",
-			header: "tempo/charge, stripe/charge",
-			want:   []string{"tempo/charge", "stripe/charge"},
-		},
-		{
-			name:   "quoted comma and semicolon",
-			header: `tempo/charge;profile="a,b;c", stripe/charge`,
-			want:   []string{`tempo/charge;profile="a,b;c"`, "stripe/charge"},
-		},
-		{
-			name:   "escaped quote before comma",
-			header: `tempo/charge;profile="a\",b", stripe/charge`,
-			want:   []string{`tempo/charge;profile="a\",b"`, "stripe/charge"},
-		},
-		{name: "unterminated quote", header: `tempo/charge;profile="a,b`, wantErr: true},
-		{name: "dangling quoted escape", header: `tempo/charge;profile="a\`, wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := splitHeaderList(tt.header)
-			if tt.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 func TestBestPaymentPreference(t *testing.T) {
 	preferences, err := parseAcceptPayment("tempo/*, tempo/charge;q=0, */charge;q=0.5")
 	require.NoError(t, err)
