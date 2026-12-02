@@ -1,0 +1,72 @@
+package client
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
+)
+
+func TestTransportRequireHTTPS(t *testing.T) {
+	const challenge = `Payment id="abc", realm="example.test", method="tempo", intent="payment", request="e30"`
+	tests := []struct {
+		url     string
+		require bool
+		paid    bool
+	}{
+		{"http://api.example.com/paid", true, false},
+		{"https://api.example.com/paid", true, true},
+		{"http://localhost:8080/paid", true, true},
+		{"http://127.0.0.1:8080/paid", true, true},
+		{"http://[::1]:8080/paid", true, true},
+		{"http://api.example.com/paid", false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			credentials := 0
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				header := http.Header{}
+				status := http.StatusPaymentRequired
+				if r.Header.Get("Authorization") != "" {
+					credentials++
+					status = http.StatusOK
+				} else {
+					header.Set(mpp.HeaderWWWAuthenticate, challenge)
+				}
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			})
+			method := &recordingMethod{}
+			transport, err := NewHTTPTransport([]Method{method}, inner, WithRequireHTTPS(tt.require))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, tt.url, nil)
+			require.NoError(t, err)
+			resp, err := transport.RoundTrip(req)
+			if tt.paid {
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusOK, resp.StatusCode)
+				assert.Equal(t, 1, credentials)
+				return
+			}
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrHTTPSRequired))
+			assert.Zero(t, credentials)
+			// Refused before any Credential is created.
+			assert.Empty(t, method.ids)
+		})
+	}
+}
+
+func TestTransportRequireHTTPSFromEnvironment(t *testing.T) {
+	t.Setenv("MPP_REQUIRE_HTTPS", "true")
+	assert.True(t, requireHTTPS(nil))
+	off := false
+	assert.False(t, requireHTTPS(&off))
+	t.Setenv("MPP_REQUIRE_HTTPS", "0")
+	assert.False(t, requireHTTPS(nil))
+}

@@ -126,6 +126,7 @@ type Client struct {
 	onChallenge        OnChallengeFunc
 	maxRetries         *int
 	orderChallenges    OrderChallenges
+	requireHTTPS       *bool
 }
 
 // Option configures a Client, and the http.Client and Transport that
@@ -173,6 +174,22 @@ func WithOrderChallenges(fn OrderChallenges) Option {
 		c.orderChallenges = fn
 	}
 }
+
+// WithRequireHTTPS sets HTTPS-only mode, mppx's requireHttps: a Credential
+// is never created for, or sent to, a URL whose scheme is not https unless
+// its host is loopback (localhost, 127.0.0.0/8, ::1). Such a request fails
+// with ErrHTTPSRequired before anything is signed or paid; its 402 is not
+// paid. It defaults to the MPP_REQUIRE_HTTPS environment variable (1 or true
+// turns it on), read when the Transport is built.
+func WithRequireHTTPS(enabled bool) Option {
+	return func(c *Client) {
+		c.requireHTTPS = &enabled
+	}
+}
+
+// ErrHTTPSRequired is returned, wrapped, when a client in HTTPS-only mode
+// (WithRequireHTTPS) refuses to pay a Challenge for a URL that is not HTTPS.
+var ErrHTTPSRequired = errors.New("mpp: HTTPS is required to send a payment credential")
 
 // New creates a Client with the given payment methods.
 func New(methods []Method, opts ...Option) *Client {
@@ -276,6 +293,7 @@ func (c *Client) transportConfig() *transportConfig {
 		onChallenge:        c.onChallenge,
 		maxRetries:         c.maxRetries,
 		orderChallenges:    c.orderChallenges,
+		requireHTTPS:       c.requireHTTPS,
 	}
 }
 

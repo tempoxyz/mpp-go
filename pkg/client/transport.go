@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +35,8 @@ type Transport struct {
 	onChallenge        OnChallengeFunc
 	maxRetries         int
 	orderChallenges    OrderChallenges
+	// requireHTTPS refuses to pay a Challenge for a URL that is not HTTPS.
+	requireHTTPS bool
 	// payRedirects lets a Transport driven without a Client pay a redirected
 	// request when it stays on the origin of the original request. Only
 	// NewHTTPClient sets it, since its CheckRedirect refuses other origins.
@@ -79,6 +83,7 @@ type transportConfig struct {
 	onChallenge        OnChallengeFunc
 	maxRetries         *int
 	orderChallenges    OrderChallenges
+	requireHTTPS       *bool
 }
 
 // OnChallengeFunc is called when the transport has selected a 402 challenge it
@@ -136,7 +141,44 @@ func newTransport(methods []Method, inner http.RoundTripper, config *transportCo
 		onChallenge:        config.onChallenge,
 		maxRetries:         maxRetries,
 		orderChallenges:    config.orderChallenges,
+		requireHTTPS:       requireHTTPS(config.requireHTTPS),
 	}
+}
+
+// requireHTTPS returns the configured HTTPS-only mode, else whether the
+// MPP_REQUIRE_HTTPS environment variable is 1 or true, as mppx reads it.
+func requireHTTPS(configured *bool) bool {
+	if configured != nil {
+		return *configured
+	}
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("MPP_REQUIRE_HTTPS")))
+	return value == "1" || value == "true"
+}
+
+// checkSecureURL fails with ErrHTTPSRequired unless a Credential may be sent
+// to u in HTTPS-only mode: an https URL, or any URL for a loopback host.
+func checkSecureURL(u *url.URL) error {
+	if u != nil && strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	if u != nil && isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	origin := ""
+	if u != nil {
+		origin = requestOrigin(u)
+	}
+	return fmt.Errorf("%w: refusing to send a payment credential to %s", ErrHTTPSRequired, origin)
+}
+
+// isLoopbackHost reports whether host is localhost, in 127.0.0.0/8 or ::1.
+func isLoopbackHost(host string) bool {
+	host = strings.ToLower(host)
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback() && (ip.To4() != nil || host == "::1")
 }
 
 // RoundTrip implements http.RoundTripper with automatic 402 handling.
@@ -294,6 +336,18 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			// The inner RoundTripper already received, and closed, the
 			// request body: closing it again here would double-close it.
 			return nil, fmt.Errorf("mpp: cloning request for retry: %w", err)
+		}
+
+		if t.requireHTTPS {
+			// Refused before any Credential is created, so nothing is
+			// signed or paid.
+			if err := checkSecureURL(retry.URL); err != nil {
+				if retry.Body != nil {
+					_ = retry.Body.Close()
+				}
+				drainAndClose(resp.Body)
+				return nil, err
+			}
 		}
 
 		created := cred == nil
