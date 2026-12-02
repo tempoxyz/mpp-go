@@ -465,6 +465,9 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		return nil, fmt.Errorf("tempo client: chain id mismatch (rpc=%d, expected=%d)", chainID, expectedChainID)
 	}
 	if request.Amount == "0" {
+		if err := paymentctx.Authorize(ctx); err != nil {
+			return nil, err
+		}
 		// As mppx's assertChallengePolicy, a configured policy (chain,
 		// currency, recipient) also gates zero-amount proofs; without one
 		// they are signed.
@@ -589,9 +592,19 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 	return credential, nil
 }
 
-// authorizePayment runs Config.PaymentPolicy on a nonzero payment, with the
-// chain ID verified against the RPC.
+// AuthorizesNewPayments marks Method as running the HTTP client's spending
+// approval (client.WithAuthorize) itself, just before each new payment, so a
+// Challenge that resumes a Zone withdrawal already sent is not approved
+// again.
+func (*Method) AuthorizesNewPayments(paymentctx.Marker) {}
+
+// authorizePayment runs the client's spending approval, then
+// Config.PaymentPolicy, on a nonzero payment, with the chain ID verified
+// against the RPC.
 func (m *Method) authorizePayment(ctx context.Context, request tempo.ChargeRequest, chainID int64) error {
+	if err := paymentctx.Authorize(ctx); err != nil {
+		return err
+	}
 	if m.paymentPolicy == nil {
 		return fmt.Errorf("tempo client: a PaymentPolicy is required to authorize nonzero payments")
 	}

@@ -2,11 +2,15 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"strconv"
 	"strings"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -38,15 +42,27 @@ type Requirement struct {
 	// Amount is the request's atomic amount.
 	Amount *big.Int
 	// Recipient is the request's recipient (methodDetails.networkId for
-	// Stripe), empty when it names none.
+	// Stripe), empty when it names none. When Splits is set, Recipient
+	// receives Amount less the splits' amounts.
 	Recipient string
+	// Splits are the request's methodDetails.splits: other payees that
+	// receive part of Amount, each in the same asset.
+	Splits []Split
+}
+
+// Split is one payee of a split charge and the atomic amount it receives.
+type Split struct {
+	Recipient string
+	Amount    *big.Int
 }
 
 // AuthorizeFunc approves one payment after the WithMaxPayment limits pass and
 // before a Credential is created, mppx's authorize. Return an error to refuse
 // it: the request fails with that error, wrapped, and nothing is paid. It
 // sees the Requirement and the selected Challenge, whose Expires it may
-// check.
+// check. A method that resumes payments it already made (the Tempo client's
+// Zone withdrawals) calls it itself just before each new payment, and not
+// for a resumed one.
 type AuthorizeFunc func(ctx context.Context, requirement Requirement, challenge *mpp.Challenge) error
 
 // ErrPaymentLimitExceeded matches, with errors.Is, the
@@ -77,8 +93,9 @@ func (e *PaymentLimitExceededError) Is(target error) bool { return target == Err
 // limits: a payment in a network and asset no limit names is refused, and
 // one over its limit too. Setting it or WithAuthorize limits payments to
 // charge Challenges, since sessions and subscriptions keep paying after one
-// check. The check runs after a Challenge is selected and before any
-// Credential is created, on the Challenge's request only.
+// check. The Transport checks each offer, on its request only, while it
+// selects one, so a refused offer is skipped for the next, and before any
+// Credential is created.
 func WithMaxPayment(limits ...AssetLimit) Option {
 	return func(c *Client) {
 		c.spending.maxPayment = append([]AssetLimit(nil), limits...)
@@ -120,17 +137,20 @@ func (s spending) validate() error {
 	return nil
 }
 
-// check refuses challenge unless the spending options allow paying it.
-func (s spending) check(ctx context.Context, challenge *mpp.Challenge) error {
+// approve refuses challenge unless the spending options allow paying it
+// with method. When method runs the approval itself before each new payment
+// (paymentctx.Authorizer), the WithAuthorize hook is returned for it to call
+// rather than called here.
+func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Challenge) (func(context.Context) error, error) {
 	if !s.enabled() {
-		return nil
+		return nil, nil
 	}
 	if challenge.Intent != mpp.IntentCharge {
-		return &PaymentLimitExceededError{Limit: s.limit(), Reason: "intent"}
+		return nil, &PaymentLimitExceededError{Limit: s.limit(), Reason: "intent"}
 	}
 	requirement, err := RequirementFor(challenge)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if s.maxPaymentSet {
 		key := assetKey(requirement.Network, requirement.Asset)
@@ -142,19 +162,26 @@ func (s spending) check(ctx context.Context, challenge *mpp.Challenge) error {
 			}
 		}
 		if found == nil {
-			return &PaymentLimitExceededError{Limit: "maxPayment", Reason: "asset"}
+			return nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "asset"}
 		}
 		if requirement.Amount.Cmp(found.Amount) > 0 {
-			return &PaymentLimitExceededError{Limit: "maxPayment", Reason: "amount"}
+			return nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "amount"}
 		}
 	}
-	if s.authorize != nil {
+	if s.authorize == nil {
+		return nil, nil
+	}
+	run := func(ctx context.Context) error {
 		snapshot := *challenge
 		if err := s.authorize(ctx, requirement, &snapshot); err != nil {
 			return fmt.Errorf("mpp: authorize refused the payment: %w", err)
 		}
+		return nil
 	}
-	return nil
+	if _, ok := method.(paymentctx.Authorizer); ok {
+		return run, nil
+	}
+	return nil, run(ctx)
 }
 
 // RequirementFor reads what a charge Challenge asks to pay from its request,
@@ -166,18 +193,21 @@ func RequirementFor(challenge *mpp.Challenge) (Requirement, error) {
 	request := challenge.Request
 	details, _ := request["methodDetails"].(map[string]any)
 	network := challenge.Method
-	if raw, ok := details["chainId"]; ok {
-		chainID, ok := positiveInteger(raw)
-		if !ok {
-			return Requirement{}, errors.New("mpp: cannot check spending limits: invalid challenge chain ID")
-		}
-		network = "eip155:" + chainID
+	chainID, hasChainID, ok := chainIDOf(details["chainId"])
+	if !ok {
+		return Requirement{}, errors.New("mpp: cannot check spending limits: invalid challenge chain ID")
 	}
-	if raw, ok := request["chainId"]; ok {
-		top, ok := positiveInteger(raw)
-		if !ok || "eip155:"+top != network {
-			return Requirement{}, errors.New("mpp: cannot check spending limits: challenge names a chain outside methodDetails.chainId")
-		}
+	top, hasTop, ok := chainIDOf(request["chainId"])
+	if !ok {
+		return Requirement{}, errors.New("mpp: cannot check spending limits: invalid challenge chain ID")
+	}
+	switch {
+	case hasChainID && hasTop && chainID != top:
+		return Requirement{}, errors.New("mpp: cannot check spending limits: challenge names a chain outside methodDetails.chainId")
+	case hasChainID:
+		network = "eip155:" + chainID
+	case hasTop:
+		network = "eip155:" + top
 	}
 	asset, _ := request["currency"].(string)
 	if asset == "" {
@@ -188,7 +218,14 @@ func RequirementFor(challenge *mpp.Challenge) (Requirement, error) {
 	if !ok || rawAmount == "" || strings.TrimLeft(rawAmount, "0123456789") != "" {
 		return Requirement{}, errors.New("mpp: cannot check spending limits: challenge amount is not an atomic integer")
 	}
-	recipient, _ := request["recipient"].(string)
+	recipient, ok := optionalString(request["recipient"])
+	if !ok {
+		return Requirement{}, errors.New("mpp: cannot check spending limits: challenge recipient is not a string")
+	}
+	splits, err := splitsOf(details["splits"])
+	if err != nil {
+		return Requirement{}, err
+	}
 	if challenge.Method == "stripe" {
 		recipient, _ = details["networkId"].(string)
 		if recipient == "" {
@@ -202,29 +239,97 @@ func RequirementFor(challenge *mpp.Challenge) (Requirement, error) {
 		Asset:     asset,
 		Amount:    amount,
 		Recipient: recipient,
+		Splits:    splits,
 	}, nil
 }
 
-// positiveInteger returns a JSON number that is a positive integer as
-// decimal text.
-func positiveInteger(value any) (string, bool) {
+// optionalString returns value as a string: "" when it is absent, and false
+// when it is present but not a string.
+func optionalString(value any) (string, bool) {
+	if value == nil {
+		return "", true
+	}
+	s, ok := value.(string)
+	return s, ok
+}
+
+// splitsOf reads methodDetails.splits: each split's recipient and atomic
+// amount. It fails on anything it cannot read, since an unread payee could
+// be paid without the hook seeing it.
+func splitsOf(value any) ([]Split, error) {
+	if value == nil {
+		return nil, nil
+	}
+	invalid := errors.New("mpp: cannot check spending limits: invalid methodDetails.splits")
+	list, ok := value.([]any)
+	if !ok {
+		return nil, invalid
+	}
+	splits := make([]Split, 0, len(list))
+	for _, item := range list {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			return nil, invalid
+		}
+		recipient, ok := entry["recipient"].(string)
+		if !ok || recipient == "" {
+			return nil, invalid
+		}
+		rawAmount, _ := entry["amount"].(string)
+		amount, ok := new(big.Int).SetString(rawAmount, 10)
+		if !ok || rawAmount == "" || strings.TrimLeft(rawAmount, "0123456789") != "" {
+			return nil, invalid
+		}
+		splits = append(splits, Split{Recipient: recipient, Amount: amount})
+	}
+	return splits, nil
+}
+
+// chainIDOf reads a chain ID as the Tempo request parser does: a JSON
+// number or decimal string naming a positive integer (an integral value
+// written as 42431.0 or 4.2431e4 included), absent when nil or "". It
+// returns the ID as decimal text, whether one is set, and false when it is
+// set but invalid.
+func chainIDOf(value any) (string, bool, bool) {
+	var id int64
 	switch v := value.(type) {
+	case nil:
+		return "", false, true
+	case string:
+		if v == "" {
+			return "", false, true
+		}
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return "", true, false
+		}
+		id = parsed
+	case json.Number:
+		if parsed, err := v.Int64(); err == nil {
+			id = parsed
+			break
+		}
+		f, err := v.Float64()
+		if err != nil || f != math.Trunc(f) || math.Abs(f) > 1<<53 {
+			return "", true, false
+		}
+		id = int64(f)
 	case float64:
-		if v <= 0 || v != float64(int64(v)) || v > 1<<53 {
-			return "", false
+		if v != math.Trunc(v) || math.Abs(v) > 1<<53 {
+			return "", true, false
 		}
-		return fmt.Sprintf("%d", int64(v)), true
+		id = int64(v)
 	case int:
-		return fmt.Sprintf("%d", v), v > 0
+		id = int64(v)
 	case int64:
-		return fmt.Sprintf("%d", v), v > 0
+		id = v
+	default:
+		return "", true, false
 	}
-	if n, ok := value.(interface{ String() string }); ok {
-		if i, ok := new(big.Int).SetString(n.String(), 10); ok && i.Sign() > 0 {
-			return i.String(), true
-		}
+	if id <= 0 {
+		return "", true, false
 	}
-	return "", false
+	return strconv.FormatInt(id, 10), true, true
 }
 
 // assetKey identifies a network's asset as mppx does: EVM addresses and

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -116,5 +118,118 @@ func (*spendingTestMethod) Name() string     { return "tempo" }
 func (m *spendingTestMethod) Intent() string { return m.intent }
 func (m *spendingTestMethod) CreateCredential(_ context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
 	m.calls++
+	return challenge.NewCredential(map[string]any{}), nil
+}
+
+func TestTransportSpendingSkipsRefusedOffer(t *testing.T) {
+	offer := func(currency string) string {
+		c := mpptest.NewChallenge("spending-test-secret-key-at-least-32-bytes", "example.test", "tempo", "charge",
+			map[string]any{"amount": "1000", "currency": currency, "recipient": "merchant"})
+		header, err := mpp.FormatChallenge(c)
+		require.NoError(t, err)
+		return header
+	}
+	var paid string
+	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		header := http.Header{}
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			cred, err := mpp.ParseCredential(auth)
+			require.NoError(t, err)
+			request, err := mpp.B64Decode(cred.Challenge.Request)
+			require.NoError(t, err)
+			paid, _ = request["currency"].(string)
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody, Request: r}, nil
+		}
+		header.Add(mpp.HeaderWWWAuthenticate, offer("EUR"))
+		header.Add(mpp.HeaderWWWAuthenticate, offer("USD"))
+		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody, Request: r}, nil
+	})
+	transport, err := NewHTTPTransport([]Method{&spendingTestMethod{intent: "charge"}}, inner,
+		WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(1000)}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "USD", paid)
+}
+
+func TestTransportSpendingDefersAuthorizeToMethod(t *testing.T) {
+	c := mpptest.NewChallenge("spending-test-secret-key-at-least-32-bytes", "example.test", "tempo", "charge",
+		map[string]any{"amount": "1000", "currency": "USD", "recipient": "merchant"})
+	challenge, err := mpp.FormatChallenge(c)
+	require.NoError(t, err)
+	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		header := http.Header{}
+		if r.Header.Get("Authorization") != "" {
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody, Request: r}, nil
+		}
+		header.Set(mpp.HeaderWWWAuthenticate, challenge)
+		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody, Request: r}, nil
+	})
+	authorized := 0
+	for _, resume := range []bool{false, true} {
+		method := &authorizingTestMethod{resume: resume}
+		transport, err := NewHTTPTransport([]Method{method}, inner, WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+			authorized++
+			return nil
+		}))
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+		require.NoError(t, err)
+		_, err = transport.RoundTrip(req)
+		require.NoError(t, err)
+	}
+	// Only the new payment is approved: a resumed one is not approved again.
+	assert.Equal(t, 1, authorized)
+}
+
+func TestRequirementForReadsEveryPayee(t *testing.T) {
+	c := &mpp.Challenge{Method: "tempo", Intent: "charge", Request: map[string]any{
+		"amount": "100", "currency": "USD", "recipient": "merchant",
+		"methodDetails": map[string]any{"chainId": json.Number("4.2431e4"), "splits": []any{
+			map[string]any{"recipient": "other", "amount": "99"},
+		}},
+	}}
+	r, err := RequirementFor(c)
+	require.NoError(t, err)
+	assert.Equal(t, "eip155:42431", r.Network)
+	assert.Equal(t, []Split{{Recipient: "other", Amount: big.NewInt(99)}}, r.Splits)
+
+	c.Request["methodDetails"] = map[string]any{"splits": []any{map[string]any{"recipient": 7, "amount": "99"}}}
+	_, err = RequirementFor(c)
+	assert.Error(t, err)
+
+	c.Request["methodDetails"] = map[string]any{"chainId": "42431"}
+	c.Request["recipient"] = json.Number("1234567890123456789012345678901234567890")
+	_, err = RequirementFor(c)
+	assert.Error(t, err, "a recipient that is not a string is refused, not read as none")
+
+	c.Request["recipient"] = "merchant"
+	r, err = RequirementFor(c)
+	require.NoError(t, err)
+	assert.Equal(t, "eip155:42431", r.Network)
+
+	c.Request["methodDetails"] = map[string]any{}
+	c.Request["chainId"] = float64(42431)
+	r, err = RequirementFor(c)
+	require.NoError(t, err)
+	assert.Equal(t, "eip155:42431", r.Network)
+}
+
+// authorizingTestMethod runs the client's spending approval itself, only
+// for a new payment.
+type authorizingTestMethod struct{ resume bool }
+
+func (*authorizingTestMethod) Name() string                            { return "tempo" }
+func (*authorizingTestMethod) Intent() string                          { return "charge" }
+func (*authorizingTestMethod) AuthorizesNewPayments(paymentctx.Marker) {}
+func (m *authorizingTestMethod) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	if !m.resume {
+		if err := paymentctx.Authorize(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return challenge.NewCredential(map[string]any{}), nil
 }

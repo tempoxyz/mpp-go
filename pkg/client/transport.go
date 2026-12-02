@@ -251,12 +251,35 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			return nil, newNoMethodFoundError(challenges, t.configuredMethods())
 		}
+		invalidPayload := problem != nil && problem.Type == mpp.ErrorTypeInvalidPayload
+		// payable reports whether this round may pay a new Challenge: not
+		// after an invalid-challenge answer to a sent Credential (possibly a
+		// replay), a sent push Credential or an unreadable caller Credential,
+		// whose 402 is returned below.
+		payable := !(sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge) &&
+			!(sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable))
 		var selected challengeCandidate
 		var rejected error
+		// authorize is the spending approval a method that implements
+		// paymentctx.Authorizer runs itself, before a new payment only.
+		var authorize func(context.Context) error
 		for _, candidate := range candidates {
 			if err := t.validatePaymentOrigin(request, candidate); err != nil {
 				rejected = err
 				continue
+			}
+			resend := sent && sentCred != nil && !invalidPayload && newCredentialKey(candidate.challenge.ToEcho()) == sentCredential
+			if payable && !resend {
+				// Spending options refuse before any Credential is created,
+				// so nothing is signed or paid (mppx's maxPayment and
+				// authorize). A refused offer is skipped like one from
+				// another origin, so a later offer within the limits is paid.
+				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
+				if err != nil {
+					rejected = err
+					continue
+				}
+				authorize = deferred
 			}
 			selected = candidate
 			break
@@ -278,7 +301,6 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// Challenge gets a new Credential, and so does the same Challenge
 		// after an invalid-payload problem: the server rejected the
 		// Credential itself, so sending it again cannot succeed.
-		invalidPayload := problem != nil && problem.Type == mpp.ErrorTypeInvalidPayload
 		var cred *mpp.Credential
 		if sent && sentCred != nil && key == sentCredential && !invalidPayload {
 			cred = sentCred
@@ -305,16 +327,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		created := cred == nil
 		if created {
-			// Spending options refuse before any Credential is created, so
-			// nothing is signed or paid (mppx's maxPayment and authorize).
-			if err := t.spending.check(baseRequest.Context(), selected.challenge); err != nil {
-				if retry.Body != nil {
-					_ = retry.Body.Close()
-				}
-				drainAndClose(resp.Body)
-				return nil, err
-			}
-			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL))
+			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize)
 			if err != nil {
 				if retry.Body != nil {
 					_ = retry.Body.Close()
@@ -547,7 +560,7 @@ func closeRequestBody(req *http.Request) {
 // origin is the origin of the server that issued the challenge, or "" when
 // unknown. A method that fails with paymentctx.ErrSettlementPending is asked
 // again for the same challenge, up to the payment-retry limit.
-func (t *Transport) createCredential(ctx context.Context, selected challengeCandidate, origin string) (*mpp.Credential, error) {
+func (t *Transport) createCredential(ctx context.Context, selected challengeCandidate, origin string, authorize func(context.Context) error) (*mpp.Credential, error) {
 	// create runs the method at most once: a method may broadcast a payment on
 	// every call, so a hook that calls createCredential and then returns
 	// (nil, nil), or calls it twice, must not pay twice.
@@ -565,6 +578,7 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 		// still settling is resumed for the same challenge rather than paid
 		// again under a new one.
 		ctx = paymentctx.WithOrigin(ctx, origin)
+		ctx = paymentctx.WithAuthorize(ctx, authorize)
 		createdVal, createdErr = paymentctx.RetryPending(ctx, max(t.maxRetries, 1), func() (*mpp.Credential, error) {
 			return selected.method.CreateCredential(ctx, selected.challenge)
 		})

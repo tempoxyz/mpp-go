@@ -63,3 +63,35 @@ func RetryPending[T any](ctx context.Context, attempts int, create func() (T, er
 		pending = err
 	}
 }
+
+type authorizeKey struct{}
+
+// WithAuthorize returns ctx carrying fn, the client's spending approval for
+// the Challenge being paid, which a method that implements Authorizer calls
+// itself just before it makes a new payment. A nil fn leaves ctx unchanged.
+func WithAuthorize(ctx context.Context, fn func(context.Context) error) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, authorizeKey{}, fn)
+}
+
+// Authorize runs the approval WithAuthorize set on ctx, and returns nil when
+// there is none.
+func Authorize(ctx context.Context) error {
+	if fn, ok := ctx.Value(authorizeKey{}).(func(context.Context) error); ok {
+		return fn(ctx)
+	}
+	return nil
+}
+
+// Authorizer is implemented by a payment method that calls Authorize before
+// every new payment, and not when it resumes a payment it already made (such
+// as a Zone withdrawal still settling). The client then leaves that approval
+// to the method rather than running it before the Credential is created.
+type Authorizer interface {
+	AuthorizesNewPayments(Marker)
+}
+
+// Marker keeps Authorizer to methods in this module.
+type Marker struct{}
