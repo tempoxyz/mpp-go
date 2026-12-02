@@ -519,6 +519,16 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 			return nil, fmt.Errorf("tempo client: challenge sets methodDetails.memo but does not allow pull mode")
 		}
 	}
+	// Servers refuse hash credentials for a sponsored charge
+	// (req-tempo-charge-031), so never push and pay into a rejection.
+	if request.MethodDetails.FeePayer {
+		if credentialType == tempo.CredentialTypeHash {
+			return nil, fmt.Errorf("tempo client: hash (push) credentials are not supported for a challenge with methodDetails.feePayer")
+		}
+		if !request.Allows(tempo.CredentialTypeTransaction) {
+			return nil, fmt.Errorf("tempo client: challenge sets methodDetails.feePayer but does not allow pull mode")
+		}
+	}
 	if !request.Allows(credentialType) {
 		return nil, fmt.Errorf("tempo client: credential type %q is not allowed for this challenge", credentialType)
 	}
@@ -776,6 +786,10 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	if request.Amount != "0" && request.MethodDetails.Memo != "" && !request.Allows(tempo.CredentialTypeTransaction) {
 		return false
 	}
+	// Likewise a sponsored charge can't be paid by push (req-tempo-charge-031).
+	if request.Amount != "0" && request.MethodDetails.FeePayer && !request.Allows(tempo.CredentialTypeTransaction) {
+		return false
+	}
 	if !request.MethodDetails.FeePayer || request.Amount == "0" ||
 		m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
 		return true
@@ -792,8 +806,9 @@ func (m *Method) resolveCredentialType(request tempo.ChargeRequest) tempo.Creden
 	if m.credentialType != "" {
 		return m.credentialType
 	}
-	// A challenge with methodDetails.memo is paid only by pull.
-	if request.MethodDetails.Memo != "" || request.Allows(tempo.CredentialTypeTransaction) {
+	// A challenge with methodDetails.memo or methodDetails.feePayer is paid
+	// only by pull.
+	if request.MethodDetails.Memo != "" || request.MethodDetails.FeePayer || request.Allows(tempo.CredentialTypeTransaction) {
 		return tempo.CredentialTypeTransaction
 	}
 	if request.MethodDetails.SupportedModes[0] == tempo.ChargeModePush {
