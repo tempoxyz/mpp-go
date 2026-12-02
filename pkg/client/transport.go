@@ -33,6 +33,8 @@ type Transport struct {
 	onChallenge        OnChallengeFunc
 	maxRetries         int
 	orderChallenges    OrderChallenges
+	// spending holds the WithMaxPayment and WithAuthorize options.
+	spending spending
 	// payRedirects lets a Transport driven without a Client pay a redirected
 	// request when it stays on the origin of the original request. Only
 	// NewHTTPClient sets it, since its CheckRedirect refuses other origins.
@@ -79,6 +81,7 @@ type transportConfig struct {
 	onChallenge        OnChallengeFunc
 	maxRetries         *int
 	orderChallenges    OrderChallenges
+	spending           spending
 }
 
 // OnChallengeFunc is called when the transport has selected a 402 challenge it
@@ -119,6 +122,9 @@ func newTransport(methods []Method, inner http.RoundTripper, config *transportCo
 		m[key] = append(m[key], method)
 	}
 	preferences, header, err := resolvePaymentPreferences(methods, config.paymentPreferences)
+	if err == nil {
+		err = config.spending.validate()
+	}
 	maxRetries := defaultMaxPaymentRetries
 	if config.maxRetries != nil {
 		maxRetries = *config.maxRetries
@@ -136,6 +142,7 @@ func newTransport(methods []Method, inner http.RoundTripper, config *transportCo
 		onChallenge:        config.onChallenge,
 		maxRetries:         maxRetries,
 		orderChallenges:    config.orderChallenges,
+		spending:           config.spending,
 	}
 }
 
@@ -298,6 +305,15 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		created := cred == nil
 		if created {
+			// Spending options refuse before any Credential is created, so
+			// nothing is signed or paid (mppx's maxPayment and authorize).
+			if err := t.spending.check(baseRequest.Context(), selected.challenge); err != nil {
+				if retry.Body != nil {
+					_ = retry.Body.Close()
+				}
+				drainAndClose(resp.Body)
+				return nil, err
+			}
 			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL))
 			if err != nil {
 				if retry.Body != nil {

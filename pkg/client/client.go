@@ -126,6 +126,7 @@ type Client struct {
 	onChallenge        OnChallengeFunc
 	maxRetries         *int
 	orderChallenges    OrderChallenges
+	spending           spending
 }
 
 // Option configures a Client, and the http.Client and Transport that
@@ -276,6 +277,7 @@ func (c *Client) transportConfig() *transportConfig {
 		onChallenge:        c.onChallenge,
 		maxRetries:         c.maxRetries,
 		orderChallenges:    c.orderChallenges,
+		spending:           c.spending,
 	}
 }
 
