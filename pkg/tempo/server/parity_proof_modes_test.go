@@ -173,6 +173,23 @@ func TestPushOnlyChargeIsNotSponsored(t *testing.T) {
 			request, err := tempo.ParseChargeRequest(raw)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, request.MethodDetails.FeePayer)
+			if tt.want {
+				// A sponsored route never advertises push.
+				assert.Equal(t, []tempo.ChargeMode{tempo.ChargeModePull}, request.MethodDetails.SupportedModes)
+			}
 		})
 	}
+}
+
+// A sponsored route that accepts Zones keeps push, which zone credentials use.
+func TestSponsoredZoneChargeKeepsPush(t *testing.T) {
+	t.Parallel()
+
+	method := newMethod(methodConfig{Intent: testSponsoringIntent(), Recipient: sponsoredIssuanceRecipient, ChainID: 42431})
+	raw, err := method.BuildChargeRequest(mppserver.ChargeParams{Amount: "0.50", Zones: &tempo.Zones{Any: true}})
+	require.NoError(t, err)
+	request, err := tempo.ParseChargeRequest(raw)
+	require.NoError(t, err)
+	assert.True(t, request.MethodDetails.FeePayer)
+	assert.True(t, request.Allows(tempo.CredentialTypeZone))
 }

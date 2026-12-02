@@ -734,6 +734,25 @@ func TestCanHandleChallengeSkipsSponsoredPushOnlyChallenge(t *testing.T) {
 	assert.False(t, method.CanHandleChallenge(sponsored(tempo.ChargeModePush)))
 	assert.True(t, method.CanHandleChallenge(sponsored(tempo.ChargeModePush, tempo.ChargeModePull)))
 	assert.True(t, method.CanHandleChallenge(sponsored()))
+
+	// A client configured to push skips every sponsored offer it would push.
+	hash, err := New(Config{ChainID: 42431, PrivateKey: testPrivateKey, RPC: &mockRPC{chainID: 42431}, CredentialType: tempo.CredentialTypeHash})
+	require.NoError(t, err)
+	assert.False(t, hash.CanHandleChallenge(sponsored(tempo.ChargeModePush, tempo.ChargeModePull)))
+	assert.False(t, hash.CanHandleChallenge(sponsored()))
+}
+
+// A Zone client keeps a sponsored push-only offer it pays from the Zone,
+// which uses no fee payer.
+func TestCanHandleChallengeKeepsSponsoredZoneChallenge(t *testing.T) {
+	t.Parallel()
+
+	method, _ := newZoneMethod(t, &zoneTestRPC{mode: "ok"}, zoneTestChainID, nil)
+	challenge := zoneTermsChallenge(t, time.Now().Add(5*time.Minute), "first", func(p *tempo.ChargeRequestParams) {
+		p.FeePayer = true
+		p.SupportedModes = []tempo.ChargeMode{tempo.ChargeModePush}
+	})
+	assert.True(t, method.CanHandleChallenge(challenge))
 }
 
 // Without a configured CredentialType the client pulls, and pushes when the

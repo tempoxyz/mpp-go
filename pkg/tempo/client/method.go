@@ -786,9 +786,17 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	if request.Amount != "0" && request.MethodDetails.Memo != "" && !request.Allows(tempo.CredentialTypeTransaction) {
 		return false
 	}
-	// Likewise a sponsored charge can't be paid by push (req-tempo-charge-031).
-	if request.Amount != "0" && request.MethodDetails.FeePayer && !request.Allows(tempo.CredentialTypeTransaction) {
-		return false
+	// Likewise a sponsored charge is paid only with a transaction credential
+	// (req-tempo-charge-031), or from a Zone, whose withdrawal uses no fee
+	// payer: skip one this method would answer by push, so a transport can
+	// pay another offer.
+	if request.Amount != "0" && request.MethodDetails.FeePayer {
+		if m.mayPayFromZone(request) {
+			return true
+		}
+		if !request.Allows(tempo.CredentialTypeTransaction) || m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
+			return false
+		}
 	}
 	if !request.MethodDetails.FeePayer || request.Amount == "0" ||
 		m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
@@ -796,6 +804,25 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	}
 	_, err = sponsoredValidBefore(challenge.Expires, m.clock())
 	return !errors.Is(err, ErrSponsoredChallengeExpiresTooSoon)
+}
+
+// mayPayFromZone reports whether createCredential would pay request from the
+// configured Zone, as paysFromZone decides before it reads the chain and any
+// outstanding withdrawal.
+func (m *Method) mayPayFromZone(request tempo.ChargeRequest) bool {
+	if m.zone == nil || request.Amount == "0" {
+		return false
+	}
+	if m.credentialType != "" && m.credentialType != tempo.CredentialTypeHash {
+		return false
+	}
+	if chainID := request.MethodDetails.ChainID; chainID != nil && *chainID != m.zone.parentChainID {
+		return false
+	}
+	return request.MethodDetails.Memo == "" &&
+		request.Allows(tempo.CredentialTypeZone) &&
+		tempo.ZoneAccepted(request.MethodDetails.Zones, m.zone.id) &&
+		len(request.MethodDetails.Splits) == 0
 }
 
 // resolveCredentialType returns the credential type to pay request with:
