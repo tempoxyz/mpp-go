@@ -154,18 +154,19 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 	}
 	if s.maxPaymentSet {
 		key := assetKey(requirement.Network, requirement.Asset)
-		var found *AssetLimit
+		// Every limit naming the asset applies, so the tightest one wins.
+		found := false
 		for i := range s.maxPayment {
-			if assetKey(s.maxPayment[i].Network, s.maxPayment[i].Asset) == key {
-				found = &s.maxPayment[i]
-				break
+			if assetKey(s.maxPayment[i].Network, s.maxPayment[i].Asset) != key {
+				continue
+			}
+			found = true
+			if requirement.Amount.Cmp(s.maxPayment[i].Amount) > 0 {
+				return nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "amount"}
 			}
 		}
-		if found == nil {
+		if !found {
 			return nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "asset"}
-		}
-		if requirement.Amount.Cmp(found.Amount) > 0 {
-			return nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "amount"}
 		}
 	}
 	if s.authorize == nil {

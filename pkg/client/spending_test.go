@@ -233,3 +233,21 @@ func (m *authorizingTestMethod) CreateCredential(ctx context.Context, challenge 
 	}
 	return challenge.NewCredential(map[string]any{}), nil
 }
+
+func TestTransportSpendingAppliesEveryMatchingLimit(t *testing.T) {
+	s := spending{maxPaymentSet: true, maxPayment: []AssetLimit{
+		{Network: "tempo", Asset: "USD", Amount: big.NewInt(1000)},
+		{Network: "tempo", Asset: "USD", Amount: big.NewInt(10)},
+		{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)},
+	}}
+	c := &mpp.Challenge{Method: "tempo", Intent: "charge", Request: map[string]any{"amount": "50", "currency": "USD"}}
+	_, err := s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
+	var limitErr *PaymentLimitExceededError
+	require.ErrorAs(t, err, &limitErr)
+	assert.Equal(t, "amount", limitErr.Reason)
+	c.Request["amount"] = "100"
+	s.maxPayment = s.maxPayment[:1:1]
+	s.maxPayment = append(s.maxPayment, AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)})
+	_, err = s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
+	require.NoError(t, err)
+}
