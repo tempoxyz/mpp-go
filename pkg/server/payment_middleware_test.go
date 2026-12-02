@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
@@ -39,7 +41,7 @@ func TestWritePaymentError_FormatsProblemResponses(t *testing.T) {
 
 }
 
-func TestWriteChallenge_FormatsBodylessPaymentRequired(t *testing.T) {
+func TestWriteChallenge_FormatsPaymentRequiredProblem(t *testing.T) {
 	t.Parallel()
 
 	challenge := mpptest.NewChallenge("secret", "api.example.com", "tempo", "charge", map[string]any{"amount": "100"})
@@ -49,6 +51,10 @@ func TestWriteChallenge_FormatsBodylessPaymentRequired(t *testing.T) {
 	assert.Equal(t, http.StatusPaymentRequired, response.Code)
 	assert.NotEmpty(t, response.Header().Get("WWW-Authenticate"))
 	assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
-	assert.Empty(t, response.Header().Get("Content-Type"))
-	assert.Empty(t, response.Body.String())
+	// The unpaid 402 carries a payment-required problem, as mppx sends it.
+	assert.Equal(t, "application/problem+json", response.Header().Get("Content-Type"))
+	var problem map[string]any
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &problem))
+	assert.Equal(t, string(mpp.ErrorTypePaymentRequired), problem["type"])
+	assert.Equal(t, float64(http.StatusPaymentRequired), problem["status"])
 }

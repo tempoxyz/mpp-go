@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -232,8 +231,10 @@ func FuzzParseReceipt(f *testing.F) {
 		if !JSONEqual(nonEmpty(r1.Extensions), nonEmpty(r2.Extensions)) {
 			t.Fatalf("receipt extensions changed across a round trip:\n%+v\n%+v", r1, r2)
 		}
-		if want := r1.Timestamp.UTC().Truncate(time.Millisecond); !want.Equal(r2.Timestamp) {
-			t.Fatalf("receipt timestamp %v, want %v", r2.Timestamp, want)
+		// A parsed receipt keeps its timestamp text, so the instant survives
+		// the round trip exactly.
+		if !r1.Timestamp.Equal(r2.Timestamp) {
+			t.Fatalf("receipt timestamp %v, want %v", r2.Timestamp, r1.Timestamp)
 		}
 		if h2 := formatReceiptUnchecked(r2); h1 != h2 {
 			t.Fatalf("formatting is not stable: %q != %q", h1, h2)

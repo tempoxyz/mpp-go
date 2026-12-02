@@ -33,6 +33,9 @@ type Receipt struct {
 	// its field is empty.
 	emptyExternalID     bool
 	emptySubscriptionID bool
+	// rawTimestamp is the timestamp text a parsed receipt carried, which
+	// formatting keeps while Timestamp is unchanged.
+	rawTimestamp string
 }
 
 // ReceiptOption configures optional fields when creating a Receipt.
