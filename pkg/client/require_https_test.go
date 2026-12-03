@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -58,6 +59,34 @@ func TestTransportRequireHTTPS(t *testing.T) {
 			assert.True(t, errors.Is(err, ErrHTTPSRequired))
 			assert.Zero(t, credentials)
 			// Refused before any Credential is created.
+			assert.Empty(t, method.ids)
+		})
+	}
+}
+
+func TestTransportRequireHTTPSRefusesBeforeSpendingApproval(t *testing.T) {
+	const challenge = `Payment id="abc", realm="example.test", method="tempo", intent="payment", request="e30"`
+	authorized := 0
+	hook := WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+		authorized++
+		return nil
+	})
+	for name, option := range map[string]Option{"authorize": hook, "maxPayment": WithMaxPayment()} {
+		t.Run(name, func(t *testing.T) {
+			authorized = 0
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				header := http.Header{}
+				header.Set(mpp.HeaderWWWAuthenticate, challenge)
+				return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			})
+			method := &recordingMethod{}
+			transport, err := NewHTTPTransport([]Method{method}, inner, WithRequireHTTPS(true), option)
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
+			require.NoError(t, err)
+			_, err = transport.RoundTrip(req)
+			assert.ErrorIs(t, err, ErrHTTPSRequired)
+			assert.Zero(t, authorized)
 			assert.Empty(t, method.ids)
 		})
 	}

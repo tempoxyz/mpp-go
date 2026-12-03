@@ -312,6 +312,15 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		replayed := sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge
 		pushed := sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
 		payable := !replayed && !pushed
+		if t.requireHTTPS && payable {
+			// Refused before any offer is approved (WithAuthorize,
+			// WithMaxPayment) or any Credential is created, so nothing is
+			// signed or paid and the error is ErrHTTPSRequired.
+			if err := checkSecureURL(baseRequest.URL); err != nil {
+				drainAndClose(resp.Body)
+				return nil, err
+			}
+		}
 		var selected challengeCandidate
 		var rejected error
 		// authorize is the spending approval a method that implements
@@ -386,18 +395,6 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			// The inner RoundTripper already received, and closed, the
 			// request body: closing it again here would double-close it.
 			return nil, fmt.Errorf("mpp: cloning request for retry: %w", err)
-		}
-
-		if t.requireHTTPS {
-			// Refused before any Credential is created, so nothing is
-			// signed or paid.
-			if err := checkSecureURL(retry.URL); err != nil {
-				if retry.Body != nil {
-					_ = retry.Body.Close()
-				}
-				drainAndClose(resp.Body)
-				return nil, err
-			}
 		}
 
 		created := cred == nil
