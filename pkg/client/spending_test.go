@@ -241,13 +241,41 @@ func TestTransportSpendingAppliesEveryMatchingLimit(t *testing.T) {
 		{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)},
 	}}
 	c := &mpp.Challenge{Method: "tempo", Intent: "charge", Request: map[string]any{"amount": "50", "currency": "USD"}}
-	_, err := s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
+	_, err := s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c, true)
 	var limitErr *PaymentLimitExceededError
 	require.ErrorAs(t, err, &limitErr)
 	assert.Equal(t, "amount", limitErr.Reason)
 	c.Request["amount"] = "100"
 	s.maxPayment = s.maxPayment[:1:1]
 	s.maxPayment = append(s.maxPayment, AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)})
-	_, err = s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
+	_, err = s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c, true)
 	require.NoError(t, err)
+}
+
+// An OnChallenge hook may build its own Credential, so with one set the
+// approval runs before the hook rather than in the method.
+func TestTransportSpendingAuthorizesBeforeOnChallenge(t *testing.T) {
+	c := mpptest.NewChallenge("spending-test-secret-key-at-least-32-bytes", "example.test", "tempo", "charge",
+		map[string]any{"amount": "1000", "currency": "USD", "recipient": "merchant"})
+	challenge, err := mpp.FormatChallenge(c)
+	require.NoError(t, err)
+	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		header := http.Header{}
+		if r.Header.Get("Authorization") != "" {
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody, Request: r}, nil
+		}
+		header.Set(mpp.HeaderWWWAuthenticate, challenge)
+		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody, Request: r}, nil
+	})
+	refused := errors.New("refused")
+	transport, err := NewHTTPTransport([]Method{&authorizingTestMethod{resume: true}}, inner,
+		WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error { return refused }),
+		WithOnChallenge(func(_ context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			return challenge.NewCredential(map[string]any{}), nil
+		}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	_, err = transport.RoundTrip(req)
+	assert.ErrorIs(t, err, refused)
 }

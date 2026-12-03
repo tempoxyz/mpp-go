@@ -138,10 +138,10 @@ func (s spending) validate() error {
 }
 
 // approve refuses challenge unless the spending options allow paying it
-// with method. When method runs the approval itself before each new payment
-// (paymentctx.Authorizer), the WithAuthorize hook is returned for it to call
-// rather than called here.
-func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Challenge) (func(context.Context) error, error) {
+// with method. When deferrable and method runs the approval itself before
+// each new payment (paymentctx.Authorizer), the WithAuthorize hook is
+// returned for it to call rather than called here.
+func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Challenge, deferrable bool) (func(context.Context) error, error) {
 	if !s.enabled() {
 		return nil, nil
 	}
@@ -179,7 +179,7 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 		}
 		return nil
 	}
-	if _, ok := method.(paymentctx.Authorizer); ok {
+	if _, ok := method.(paymentctx.Authorizer); ok && deferrable {
 		return run, nil
 	}
 	return nil, run(ctx)

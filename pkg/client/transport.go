@@ -256,8 +256,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// after an invalid-challenge answer to a sent Credential (possibly a
 		// replay), a sent push Credential or an unreadable caller Credential,
 		// whose 402 is returned below.
-		payable := !(sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge) &&
-			!(sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable))
+		replayed := sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge
+		pushed := sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
+		payable := !replayed && !pushed
 		var selected challengeCandidate
 		var rejected error
 		// authorize is the spending approval a method that implements
@@ -274,7 +275,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				// so nothing is signed or paid (mppx's maxPayment and
 				// authorize). A refused offer is skipped like one from
 				// another origin, so a later offer within the limits is paid.
-				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
+				// An OnChallenge hook may return a Credential it built
+				// without the method, so the method runs the approval only
+				// when no hook is set.
+				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge, t.onChallenge == nil)
 				if err != nil {
 					rejected = err
 					continue
