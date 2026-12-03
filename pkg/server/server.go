@@ -213,10 +213,14 @@ const minimumSecretKeyBytes = 32
 
 // Mpp is the server-side payment handler.
 type Mpp struct {
-	method       Method
-	realm        string
-	secretKey    string
-	requiresAuth bool
+	method    Method
+	realm     string
+	secretKey string
+	// previousSecretKeys still verify Challenges issued before a rotation.
+	previousSecretKeys []string
+	requiresAuth       bool
+	// requireHTTPS refuses HTTP requests that did not use HTTPS.
+	requireHTTPS bool
 	// noChallengeNonce is set by WithChallengeNonce(false).
 	noChallengeNonce bool
 	// events is a pointer so Mpp stays comparable.
@@ -231,6 +235,33 @@ type Option func(*Mpp)
 func WithRequiresAuth(enabled bool) Option {
 	return func(m *Mpp) {
 		m.requiresAuth = enabled
+	}
+}
+
+// WithPreviousSecretKeys sets secret keys this handler used before a
+// rotation: Challenges bound with any of them still verify, while new
+// Challenges are bound with the current secret key, as mppx's secretKey
+// array ([current, ...previous]). Each key must be at least 32 bytes; New
+// fails otherwise. Keep a previous key until all Challenges it bound have
+// expired and any applicable redemption grace period has ended.
+func WithPreviousSecretKeys(keys ...string) Option {
+	return func(m *Mpp) {
+		m.previousSecretKeys = append([]string(nil), keys...)
+	}
+}
+
+// WithRequireHTTPS sets HTTPS-only mode, mppx's requireHttps. In it, an HTTP
+// payment flow answers a request that did not use HTTPS with 400 bad-request
+// ("Payment requires HTTPS") and no Challenge, and does not read its
+// Credential: the request used HTTPS when its first X-Forwarded-Proto value
+// is https or, without that header, it arrived over TLS or for a loopback
+// host (localhost, 127.0.0.0/8, ::1). Behind a TLS-terminating proxy, have
+// the proxy set X-Forwarded-Proto. It defaults to the MPP_REQUIRE_HTTPS
+// environment variable (1 or true turns it on), read by New. Transports other
+// than HTTP, such as MCP, are not affected.
+func WithRequireHTTPS(enabled bool) Option {
+	return func(m *Mpp) {
+		m.requireHTTPS = enabled
 	}
 }
 
@@ -268,12 +299,18 @@ func New(method Method, realm, secretKey string, opts ...Option) (*Mpp, error) {
 		return nil, fmt.Errorf("server: secret key must be at least %d bytes", minimumSecretKeyBytes)
 	}
 	m := &Mpp{
-		method:    method,
-		realm:     realm,
-		secretKey: secretKey,
+		method:       method,
+		realm:        realm,
+		secretKey:    secretKey,
+		requireHTTPS: DetectRequireHTTPS(),
 	}
 	for _, opt := range opts {
 		opt(m)
+	}
+	for _, key := range m.previousSecretKeys {
+		if len(key) < minimumSecretKeyBytes {
+			return nil, fmt.Errorf("server: previous secret key must be at least %d bytes", minimumSecretKeyBytes)
+		}
 	}
 	return m, nil
 }
@@ -659,6 +696,7 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		Body:                  params.Body,
 		Realm:                 m.realm,
 		SecretKey:             m.secretKey,
+		PreviousSecretKeys:    m.previousSecretKeys,
 		Method:                m.method.Name(),
 		Description:           params.Description,
 		Meta:                  meta,

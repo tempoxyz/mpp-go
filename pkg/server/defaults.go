@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 // realmEnvVars is the list of environment variables checked for realm
@@ -40,4 +41,12 @@ func DetectSecretKey() (string, error) {
 		return "", fmt.Errorf("MPP_SECRET_KEY environment variable is not set")
 	}
 	return key, nil
+}
+
+// DetectRequireHTTPS reports whether the MPP_REQUIRE_HTTPS environment
+// variable turns on HTTPS-only mode: 1 or true, in any case, as mppx reads
+// it. New uses it as the default of WithRequireHTTPS.
+func DetectRequireHTTPS() bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("MPP_REQUIRE_HTTPS")))
+	return value == "1" || value == "true"
 }

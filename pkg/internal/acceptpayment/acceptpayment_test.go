@@ -36,7 +36,7 @@ func TestSplitHeaderList(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := splitHeaderList(tt.header)
+			got, err := splitHeaderList(tt.header, maxEntries)
 			if tt.wantErr {
 				require.Error(t, err)
 				return

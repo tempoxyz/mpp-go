@@ -55,18 +55,11 @@ func (m *Mpp) prepareCredential(credential *mpp.Credential) (Intent, map[string]
 		return nil, nil, mpp.ErrMalformedCredential(fmt.Sprintf("invalid echoed request: %v", err))
 	}
 	echoed := &credential.Challenge
-	echoedChallenge, err := mpp.NewChallengeWithError(
-		m.secretKey,
-		echoed.Realm,
-		echoed.Method,
-		echoed.Intent,
-		echoedRequest,
-		echoedChallengeOpts(credential)...,
-	)
+	bound, err := boundChallenge(credential, echoedRequest, m.secretKey, m.previousSecretKeys)
 	if err != nil {
 		return nil, nil, mpp.ErrMalformedCredential(fmt.Sprintf("invalid echoed request: %v", err))
 	}
-	if !mpp.ConstantTimeEqual(echoed.ID, echoedChallenge.ID) {
+	if bound == nil {
 		return nil, nil, mpp.ErrInvalidChallenge(echoed.ID, "challenge was not issued by this server")
 	}
 	if echoed.Realm != m.realm {

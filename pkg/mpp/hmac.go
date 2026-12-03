@@ -41,6 +41,14 @@ func GenerateChallengeIDWithError(opts GenerateChallengeIDInput) (string, error)
 // generateChallengeID binds encodedOpaque as the opaque slot when it is set,
 // and the canonical encoding of opts.Opaque otherwise.
 func generateChallengeID(opts GenerateChallengeIDInput, encodedOpaque string) (string, error) {
+	binding, err := challengeIDBinding(opts, encodedOpaque)
+	if err != nil {
+		return "", err
+	}
+	return signChallengeID(opts.SecretKey, binding), nil
+}
+
+func challengeIDBinding(opts GenerateChallengeIDInput, encodedOpaque string) (string, error) {
 	header, err := parseAdvertisedCredentialHeader(opts.Header)
 	if err != nil {
 		return "", err
@@ -88,10 +96,13 @@ func generateChallengeID(opts GenerateChallengeIDInput, encodedOpaque string) (s
 	}
 	parts = append(parts, opaqueB64)
 
-	mac := hmac.New(sha256.New, []byte(opts.SecretKey))
-	mac.Write([]byte(strings.Join(parts, "|")))
+	return strings.Join(parts, "|"), nil
+}
 
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+func signChallengeID(key, binding string) string {
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(binding))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 // ErrUnsupportedCredentialHeader reports a challenge header auth-param other

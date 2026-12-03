@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 
@@ -55,6 +56,11 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 	if f.err != nil {
 		return failedResult(f.err)
 	}
+	if f.requiresHTTPS() && !usedHTTPS(r) {
+		// HTTPS-only mode: no Challenge is issued and no Credential read
+		// over plain HTTP, as mppx's requireHttps.
+		return failedResult(mpp.ErrBadRequest("Payment requires HTTPS"))
+	}
 	credential, source, err := composePaymentCredential(f.entries, r.Header)
 	if err != nil {
 		// The client sent a Payment credential that cannot be read, which a
@@ -75,6 +81,43 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 		}
 	}
 	return f.run(r.Context(), credential, source, ScopeFromHTTPRequest(r, ""), body)
+}
+
+// requiresHTTPS reports whether any offer's Mpp is in HTTPS-only mode.
+func (f paymentFlow) requiresHTTPS() bool {
+	for _, entry := range f.entries {
+		if entry.mpp != nil && entry.mpp.requireHTTPS {
+			return true
+		}
+	}
+	return false
+}
+
+// usedHTTPS reports whether r arrived over HTTPS: its first
+// X-Forwarded-Proto value is https or, without that header, it arrived over
+// TLS or for a loopback host (localhost, 127.0.0.0/8, ::1), as mppx's
+// Https.allowsRequest.
+func usedHTTPS(r *http.Request) bool {
+	if values := r.Header.Values("X-Forwarded-Proto"); len(values) > 0 {
+		first, _, _ := strings.Cut(values[0], ",")
+		return strings.EqualFold(strings.TrimSpace(first), "https")
+	}
+	if r.TLS != nil {
+		return true
+	}
+	host := r.Host
+	if host == "" {
+		host = r.URL.Host
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback() && (ip.To4() != nil || host == "::1")
 }
 
 // credentialSource is the field a Payment credential arrived in.

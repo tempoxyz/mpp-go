@@ -31,11 +31,22 @@ const maxEntries = 64
 // header without it, so a long one still keeps its q=0 opt-outs.
 const MaxServerHeaderBytes = 8192
 
-// Parse parses an Accept-Payment field value. It fails on an empty value,
-// more than 64 entries, an entry that is not method/intent, or an invalid
-// q-value. Empty list elements are ignored (RFC 9110, section 5.6.1).
+// Parse parses an Accept-Payment field value a server received. It fails on
+// an empty value, more than 64 entries, an entry that is not method/intent, or
+// an invalid q-value. Empty list elements are ignored (RFC 9110, section 5.6.1).
 func Parse(header string) ([]Entry, error) {
-	parts, err := splitHeaderList(header)
+	return parse(header, maxEntries)
+}
+
+// ParseClient parses a client's own Accept-Payment field value as Parse does,
+// without the entry cap: dropping a long header would drop its q=0 opt-outs.
+func ParseClient(header string) ([]Entry, error) {
+	return parse(header, 0)
+}
+
+// parse parses header, failing past limit entries when limit is positive.
+func parse(header string, limit int) ([]Entry, error) {
+	parts, err := splitHeaderList(header, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +151,7 @@ func Rank(n int, offer func(i int) (method, intent string), entries []Entry) []i
 // splitHeaderList splits the comma-separated field value while preserving
 // commas in quoted extension parameters. The standard library handles each
 // resulting entry with mime.ParseMediaType but does not expose its list scanner.
-func splitHeaderList(value string) ([]string, error) {
+func splitHeaderList(value string, limit int) ([]string, error) {
 	var parts []string
 	inQuote := false
 	escaped := false
@@ -150,8 +161,8 @@ func splitHeaderList(value string) ([]string, error) {
 		if part == "" {
 			return nil
 		}
-		if len(parts) >= maxEntries {
-			return fmt.Errorf("mpp: too many Accept-Payment entries (maximum %d)", maxEntries)
+		if limit > 0 && len(parts) >= limit {
+			return fmt.Errorf("mpp: too many Accept-Payment entries (maximum %d)", limit)
 		}
 		parts = append(parts, part)
 		return nil

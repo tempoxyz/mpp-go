@@ -1,0 +1,172 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
+)
+
+func TestTransportRequireHTTPS(t *testing.T) {
+	const challenge = `Payment id="abc", realm="example.test", method="tempo", intent="payment", request="e30"`
+	tests := []struct {
+		url     string
+		require bool
+		paid    bool
+	}{
+		{"http://api.example.com/paid", true, false},
+		{"https://api.example.com/paid", true, true},
+		{"http://localhost:8080/paid", true, true},
+		{"http://LOCALHOST:8080/paid", true, false},
+		{"http://127.0.0.1:8080/paid", true, true},
+		{"http://[::1]:8080/paid", true, true},
+		{"http://api.example.com/paid", false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			credentials := 0
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				header := http.Header{}
+				status := http.StatusPaymentRequired
+				if r.Header.Get("Authorization") != "" {
+					credentials++
+					status = http.StatusOK
+				} else {
+					header.Set(mpp.HeaderWWWAuthenticate, challenge)
+				}
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			})
+			method := &recordingMethod{}
+			transport, err := NewHTTPTransport([]Method{method}, inner, WithRequireHTTPS(tt.require))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, tt.url, nil)
+			require.NoError(t, err)
+			resp, err := transport.RoundTrip(req)
+			if tt.paid {
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusOK, resp.StatusCode)
+				assert.Equal(t, 1, credentials)
+				return
+			}
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrHTTPSRequired))
+			assert.Zero(t, credentials)
+			// Refused before any Credential is created.
+			assert.Empty(t, method.ids)
+		})
+	}
+}
+
+func TestTransportRequireHTTPSRefusesBeforeSpendingApproval(t *testing.T) {
+	const challenge = `Payment id="abc", realm="example.test", method="tempo", intent="payment", request="e30"`
+	authorized := 0
+	hook := WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+		authorized++
+		return nil
+	})
+	for name, option := range map[string]Option{"authorize": hook, "maxPayment": WithMaxPayment()} {
+		t.Run(name, func(t *testing.T) {
+			authorized = 0
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				header := http.Header{}
+				header.Set(mpp.HeaderWWWAuthenticate, challenge)
+				return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			})
+			method := &recordingMethod{}
+			transport, err := NewHTTPTransport([]Method{method}, inner, WithRequireHTTPS(true), option)
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
+			require.NoError(t, err)
+			_, err = transport.RoundTrip(req)
+			assert.ErrorIs(t, err, ErrHTTPSRequired)
+			assert.Zero(t, authorized)
+			assert.Empty(t, method.ids)
+		})
+	}
+}
+
+func TestTransportRequireHTTPSFromEnvironment(t *testing.T) {
+	t.Setenv("MPP_REQUIRE_HTTPS", "true")
+	assert.True(t, requireHTTPS(nil))
+	off := false
+	assert.False(t, requireHTTPS(&off))
+	t.Setenv("MPP_REQUIRE_HTTPS", "0")
+	assert.False(t, requireHTTPS(nil))
+}
+
+type trackedHTTPSBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *trackedHTTPSBody) Close() error { b.closed = true; return nil }
+
+func TestTransportRequireHTTPSChecksCallerCredentialsBeforeDispatch(t *testing.T) {
+	for _, header := range []string{mpp.HeaderAuthorization, mpp.HeaderPaymentAuthorization} {
+		t.Run(header, func(t *testing.T) {
+			dispatched := false
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				dispatched = true
+				_ = r.Body.Close()
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})
+			transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+			require.NoError(t, err)
+			body := &trackedHTTPSBody{Reader: strings.NewReader("request")}
+			req, err := http.NewRequest(http.MethodPost, "http://api.example.com/paid", body)
+			require.NoError(t, err)
+			req.Header.Set(header, "Payment opaque")
+			resp, err := transport.RoundTrip(req)
+			assert.ErrorIs(t, err, ErrHTTPSRequired)
+			assert.Nil(t, resp)
+			assert.False(t, dispatched)
+			assert.True(t, body.closed)
+		})
+	}
+}
+
+func TestTransportRequireHTTPSSendsPaymentShapedMetadata(t *testing.T) {
+	dispatched := false
+	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dispatched = true
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "http://api.example.com/free", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Status", "Payment pending")
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.True(t, dispatched)
+}
+
+func TestTransportRequireHTTPSFindsCustomFieldCredential(t *testing.T) {
+	credential := (&mpp.Challenge{ID: "abc", Realm: "example.test", Method: "tempo", Intent: "charge", RequestB64: "e30"}).NewCredential(map[string]any{})
+	value, err := mpp.FormatCredential(credential)
+	require.NoError(t, err)
+	for range 20 {
+		dispatched := false
+		inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dispatched = true
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+		})
+		transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Status", "Payment pending")
+		req.Header.Set("X-Payment-Credential", value)
+		_, err = transport.RoundTrip(req)
+		assert.ErrorIs(t, err, ErrHTTPSRequired)
+		assert.False(t, dispatched)
+	}
+}

@@ -2,6 +2,7 @@ package fiberadapter
 
 import (
 	"bytes"
+	"crypto/tls"
 	"io"
 	"net/http"
 	"net/url"
@@ -149,7 +150,7 @@ func readBody(c *fiberfw.Ctx) ([]byte, error) {
 }
 
 // httpRequest returns the net/http request the charge flow reads: the Fiber
-// request's method, path, query, headers, body and user context.
+// request's method, path, query, headers, TLS state, body and user context.
 func httpRequest(c *fiberfw.Ctx, body []byte) *http.Request {
 	r := &http.Request{
 		Method:        c.Method(),
@@ -162,6 +163,12 @@ func httpRequest(c *fiberfw.Ctx, body []byte) *http.Request {
 		ContentLength: int64(len(body)),
 		Host:          string(c.Request().Host()),
 		RequestURI:    string(c.Request().RequestURI()),
+		TLS:           c.Context().TLSConnectionState(),
+	}
+	// fasthttp can detect TLS on wrapped per-IP connections even when it
+	// cannot return their connection state.
+	if r.TLS == nil && c.Context().IsTLS() {
+		r.TLS = &tls.ConnectionState{}
 	}
 	c.Request().Header.VisitAll(func(key, value []byte) {
 		r.Header.Add(string(key), string(value))

@@ -39,6 +39,10 @@ type VerifyParams struct {
 	// SecretKey signs and verifies Challenge IDs. It must be at least 32
 	// bytes, as the core specification requires.
 	SecretKey string
+	// PreviousSecretKeys are secret keys used before a rotation: an echoed
+	// Challenge bound with one of them still verifies, while new Challenges
+	// are bound with SecretKey. Each must be at least 32 bytes.
+	PreviousSecretKeys []string
 	// Method is the payment method token, for example "tempo".
 	Method string
 	// Description is copied into a newly issued Challenge.
@@ -93,6 +97,11 @@ func (r *VerifyResult) IsChallenge() bool {
 func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult, error) {
 	if len(params.SecretKey) < minimumSecretKeyBytes {
 		return nil, fmt.Errorf("server: secret key must be at least %d bytes", minimumSecretKeyBytes)
+	}
+	for _, key := range params.PreviousSecretKeys {
+		if len(key) < minimumSecretKeyBytes {
+			return nil, fmt.Errorf("server: previous secret key must be at least %d bytes", minimumSecretKeyBytes)
+		}
 	}
 	expires := params.Expires
 	if expires == "" {
@@ -189,14 +198,7 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 		)
 	}
 
-	echoedChallenge, err := mpp.NewChallengeWithError(
-		params.SecretKey,
-		credential.Challenge.Realm,
-		credential.Challenge.Method,
-		credential.Challenge.Intent,
-		echoedRequest,
-		echoedChallengeOpts(credential)...,
-	)
+	echoedChallenge, err := boundChallenge(credential, echoedRequest, params.SecretKey, params.PreviousSecretKeys)
 	if err != nil {
 		return challengeResultError(
 			challenge,
@@ -204,7 +206,7 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 		)
 	}
 
-	if !mpp.ConstantTimeEqual(credential.Challenge.ID, echoedChallenge.ID) {
+	if echoedChallenge == nil {
 		return challengeResultError(challenge, mpp.ErrInvalidChallenge(
 			credential.Challenge.ID,
 			"challenge was not issued by this server",
@@ -387,4 +389,27 @@ func applicationMeta(meta map[string]string) map[string]string {
 		delete(result, key)
 	}
 	return result
+}
+
+// boundChallenge rebuilds the echoed Challenge and checks that one of the
+// configured keys issued its ID. Every key is checked.
+func boundChallenge(credential *mpp.Credential, echoedRequest map[string]any, secretKey string, previous []string) (*mpp.Challenge, error) {
+	rebuilt, err := mpp.NewChallengeWithError(
+		secretKey,
+		credential.Challenge.Realm,
+		credential.Challenge.Method,
+		credential.Challenge.Intent,
+		echoedRequest,
+		echoedChallengeOpts(credential)...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	currentMatches := mpp.ConstantTimeEqual(credential.Challenge.ID, rebuilt.ID)
+	rebuilt.ID = credential.Challenge.ID
+	previousMatches := len(previous) > 0 && rebuilt.VerifyIDWithKeys(previous...)
+	if !currentMatches && !previousMatches {
+		return nil, nil
+	}
+	return rebuilt, nil
 }
