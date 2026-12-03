@@ -542,3 +542,53 @@ func TestTransportSpendingAuthorizesCredentialReplacingCreatedOne(t *testing.T) 
 		})
 	}
 }
+
+// zoneTestMethod resumes a payment whose payload holds an int64, as a resumed
+// Zone withdrawal's zoneId does.
+type zoneTestMethod struct{}
+
+func (zoneTestMethod) Name() string   { return "tempo" }
+func (zoneTestMethod) Intent() string { return "charge" }
+func (zoneTestMethod) ResumesPayment(paymentctx.Marker, *mpp.Challenge) bool {
+	return true
+}
+func (zoneTestMethod) CreateCredential(_ context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	return challenge.NewCredential(map[string]any{"type": "hash", "zoneId": int64(7)}), nil
+}
+
+// An OnChallenge hook that sends the method's Credential through its header
+// form and back does not make a resumed payment need a second approval.
+func TestTransportSpendingSkipsApprovalForParsedCopyOfCreatedCredential(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	authorized := 0
+	transport, err := NewHTTPTransport([]Method{zoneTestMethod{}}, inner,
+		WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+			authorized++
+			return errors.New("refused")
+		}),
+		WithOnChallenge(func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			cred, err := create(ctx)
+			if err != nil {
+				return nil, err
+			}
+			header, err := mpp.FormatCredential(cred)
+			if err != nil {
+				return nil, err
+			}
+			return mpp.ParseCredential(header)
+		}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 0, authorized, "a resumed payment is not approved again")
+}
+
+func TestSameJSONComparesWireForm(t *testing.T) {
+	assert.True(t, sameJSON(map[string]any{"zoneId": int64(7)}, map[string]any{"zoneId": json.Number("7")}))
+	assert.False(t, sameJSON(map[string]any{"zoneId": int64(7)}, map[string]any{"zoneId": json.Number("8")}))
+	assert.False(t, sameJSON(map[string]any{"zoneId": "7"}, map[string]any{"zoneId": json.Number("7")}))
+	assert.False(t, sameJSON(map[string]any{"bad": func() {}}, map[string]any{}))
+}

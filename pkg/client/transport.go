@@ -640,7 +640,7 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 	// or resumed a payment already approved. Any other Credential the hook
 	// returns, built on its own or in place of the method's, is approved
 	// before it is sent.
-	if authorize != nil && !(created && createdErr == nil && samePayment(cred, &createdCopy)) {
+	if authorize != nil && (!created || createdErr != nil || !samePayment(cred, &createdCopy)) {
 		if err := authorize(paymentctx.WithAuthorize(ctx, nil)); err != nil {
 			return nil, err
 		}
@@ -659,8 +659,34 @@ func copyCredential(cred *mpp.Credential) mpp.Credential {
 
 // samePayment reports whether cred answers the same Challenge with the same
 // payload as want. The payer Source may differ.
+//
+// Payloads are compared as JSON, as the server reads them: a Credential the
+// hook parsed back from its header holds json.Number where the method's held
+// an int64, and still pays the same.
 func samePayment(cred, want *mpp.Credential) bool {
-	return reflect.DeepEqual(cred.Challenge, want.Challenge) && reflect.DeepEqual(cred.Payload, want.Payload)
+	return reflect.DeepEqual(cred.Challenge, want.Challenge) && sameJSON(cred.Payload, want.Payload)
+}
+
+// sameJSON reports whether a and b encode to the same JSON value.
+func sameJSON(a, b map[string]any) bool {
+	av, aok := jsonValue(a)
+	bv, bok := jsonValue(b)
+	return aok && bok && reflect.DeepEqual(av, bv)
+}
+
+// jsonValue decodes the JSON encoding of v, keeping numbers as json.Number.
+func jsonValue(v map[string]any) (any, bool) {
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	var out any
+	if err := decoder.Decode(&out); err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 // declinedError is an error an OnChallengeFunc returned to decline a
