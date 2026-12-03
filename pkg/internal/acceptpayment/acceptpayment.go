@@ -26,17 +26,15 @@ type Entry struct {
 
 const maxEntries = 64
 
-// maxHeaderBytes bounds the field value Parse reads, so one long entry
-// cannot cost more than a short list does.
-const maxHeaderBytes = 8192
+// MaxServerHeaderBytes bounds the field value a server parses, so one long
+// entry cannot cost more than a short list does. Clients parse their own
+// header without it, so a long one still keeps its q=0 opt-outs.
+const MaxServerHeaderBytes = 8192
 
 // Parse parses an Accept-Payment field value. It fails on an empty value,
-// a value over 8192 bytes, more than 64 entries, an entry that is not method/intent, or an invalid
+// more than 64 entries, an entry that is not method/intent, or an invalid
 // q-value. Empty list elements are ignored (RFC 9110, section 5.6.1).
 func Parse(header string) ([]Entry, error) {
-	if len(header) > maxHeaderBytes {
-		return nil, fmt.Errorf("mpp: Accept-Payment header too long (maximum %d bytes)", maxHeaderBytes)
-	}
 	parts, err := splitHeaderList(header)
 	if err != nil {
 		return nil, err

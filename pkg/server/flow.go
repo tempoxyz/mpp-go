@@ -67,10 +67,12 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 	// application Authorization value on a WithRequiresAuth route, while
 	// source still decides which offers accept the credential.
 	f.entries = withRequestHeaders(f.entries, r.Header, credential, source)
-	if header := strings.Join(r.Header.Values(mpp.HeaderAcceptPayment), ", "); header != "" {
-		// A malformed header is ignored: every offer is returned in server
-		// order (core specification, Accept-Payment).
-		f.acceptPayment, _ = acceptpayment.Parse(header)
+	if values := r.Header.Values(mpp.HeaderAcceptPayment); acceptPaymentSize(values) <= acceptpayment.MaxServerHeaderBytes {
+		// A malformed or oversized header is ignored: every offer is
+		// returned in server order (core specification, Accept-Payment).
+		if header := strings.Join(values, ", "); header != "" {
+			f.acceptPayment, _ = acceptpayment.Parse(header)
+		}
 	}
 	return f.run(r.Context(), credential, source, ScopeFromHTTPRequest(r, ""), body)
 }
@@ -302,4 +304,16 @@ func (m *Mpp) flow(params ChargeParams) paymentFlow {
 		return paymentFlow{err: errors.New("server: Mpp is nil")}
 	}
 	return paymentFlow{entries: []composedEntry{{mpp: m, params: params}}}
+}
+
+// acceptPaymentSize returns the length of values joined with ", ".
+func acceptPaymentSize(values []string) int {
+	size := 0
+	for i, value := range values {
+		if i > 0 {
+			size += len(", ")
+		}
+		size += len(value)
+	}
+	return size
 }

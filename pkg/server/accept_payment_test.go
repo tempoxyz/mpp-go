@@ -4,12 +4,14 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/acceptpayment"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -65,6 +67,8 @@ func TestComposeMiddlewareOrdersOffersByAcceptPayment(t *testing.T) {
 		{"unmatched dropped", []string{"gamma/charge"}, []string{"gamma"}},
 		{"none acceptable", []string{"stripe/charge"}, []string{"alpha", "beta", "gamma"}},
 		{"malformed", []string{"not a payment range"}, []string{"alpha", "beta", "gamma"}},
+		{"at size cap", []string{"gamma/charge;x=" + strings.Repeat("a", acceptpayment.MaxServerHeaderBytes-len("gamma/charge;x="))}, []string{"gamma"}},
+		{"over size cap", []string{"gamma/charge", strings.Repeat("a", acceptpayment.MaxServerHeaderBytes)}, []string{"alpha", "beta", "gamma"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
