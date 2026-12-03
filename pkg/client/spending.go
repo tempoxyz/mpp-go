@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"strconv"
@@ -177,7 +178,11 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 		return nil, nil
 	}
 	run := func(ctx context.Context) error {
+		// The hook gets its own copy of the request and metadata, so a change
+		// it makes never reaches the Challenge that is paid.
 		snapshot := *challenge
+		snapshot.Request, _ = cloneJSONValue(challenge.Request).(map[string]any)
+		snapshot.Opaque = maps.Clone(challenge.Opaque)
 		// The hook's context carries no approval, so a payment it makes
 		// itself is never approved by this one.
 		if err := s.authorize(paymentctx.WithAuthorize(ctx, nil), requirement, &snapshot); err != nil {
@@ -354,4 +359,31 @@ func assetKey(network, asset string) string {
 		asset = strings.ToLower(asset)
 	}
 	return network + "\x00" + asset
+}
+
+// cloneJSONValue deep-copies a decoded JSON value: maps and slices are copied,
+// other values are returned as they are.
+func cloneJSONValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		if v == nil {
+			return v
+		}
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = cloneJSONValue(item)
+		}
+		return out
+	case []any:
+		if v == nil {
+			return v
+		}
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneJSONValue(item)
+		}
+		return out
+	default:
+		return value
+	}
 }

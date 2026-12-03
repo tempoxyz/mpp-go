@@ -441,3 +441,68 @@ func TestAssetKeyFoldsAddressPrefix(t *testing.T) {
 		assetKey("eip155:42431", "0x20c0000000000000000000000000000000000000"),
 		assetKey("eip155:42431", "0X20C0000000000000000000000000000000000000"))
 }
+
+// An OnChallenge hook that returns a changed copy of the method's Credential
+// for a resumed payment does not make that payment need a second approval.
+func TestTransportSpendingSkipsApprovalForCopyOfCreatedCredential(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	authorized := 0
+	transport, err := NewHTTPTransport([]Method{&authorizingTestMethod{resume: true}}, inner,
+		WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+			authorized++
+			return errors.New("refused")
+		}),
+		WithOnChallenge(func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			cred, err := create(ctx)
+			if err != nil {
+				return nil, err
+			}
+			copied := *cred
+			return &copied, nil
+		}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 0, authorized, "a resumed payment is not approved again")
+}
+
+// The approval hook gets its own copy of the Challenge's request: changing it
+// does not change the amount the method pays.
+func TestTransportSpendingAuthorizeCannotChangePaidRequest(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	var paid any
+	method := &recordingTestMethod{paid: &paid}
+	transport, err := NewHTTPTransport([]Method{method}, inner,
+		WithAuthorize(func(_ context.Context, _ Requirement, c *mpp.Challenge) error {
+			c.Request["amount"] = "999999"
+			c.Request["methodDetails"] = map[string]any{"changed": true}
+			return nil
+		}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	_, err = transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, "1000", paid)
+}
+
+// recordingTestMethod records the amount of the Challenge it pays.
+type recordingTestMethod struct{ paid *any }
+
+func (*recordingTestMethod) Name() string   { return "tempo" }
+func (*recordingTestMethod) Intent() string { return "charge" }
+func (m *recordingTestMethod) CreateCredential(_ context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	*m.paid = challenge.Request["amount"]
+	return challenge.NewCredential(map[string]any{}), nil
+}
+
+func TestCloneJSONValueCopiesNestedValues(t *testing.T) {
+	in := map[string]any{"a": []any{map[string]any{"b": "c"}}, "n": json.Number("1")}
+	out := cloneJSONValue(in).(map[string]any)
+	out["a"].([]any)[0].(map[string]any)["b"] = "changed"
+	assert.Equal(t, "c", in["a"].([]any)[0].(map[string]any)["b"])
+	assert.Nil(t, cloneJSONValue(map[string]any(nil)).(map[string]any))
+}

@@ -628,7 +628,11 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 	if cred == nil {
 		return create(ctx)
 	}
-	if authorize != nil && cred != createdVal {
+	// A Credential from the method, even a copy the hook changed, needs no
+	// approval here: the method ran the approval itself or resumed a payment
+	// already approved. Only a Credential the hook built on its own is
+	// approved before it is sent.
+	if authorize != nil && !(created && createdErr == nil) {
 		if err := authorize(paymentctx.WithAuthorize(ctx, nil)); err != nil {
 			return nil, err
 		}
