@@ -10,8 +10,10 @@ import (
 	"io"
 	"maps"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -35,6 +37,8 @@ type Transport struct {
 	onChallenge        OnChallengeFunc
 	maxRetries         int
 	orderChallenges    OrderChallenges
+	// requireHTTPS refuses to pay a Challenge for a URL that is not HTTPS.
+	requireHTTPS bool
 	// spending holds the WithMaxPayment and WithAuthorize options.
 	spending spending
 	// payRedirects lets a Transport driven without a Client pay a redirected
@@ -83,6 +87,7 @@ type transportConfig struct {
 	onChallenge        OnChallengeFunc
 	maxRetries         *int
 	orderChallenges    OrderChallenges
+	requireHTTPS       *bool
 	spending           spending
 }
 
@@ -144,8 +149,45 @@ func newTransport(methods []Method, inner http.RoundTripper, config *transportCo
 		onChallenge:        config.onChallenge,
 		maxRetries:         maxRetries,
 		orderChallenges:    config.orderChallenges,
+		requireHTTPS:       requireHTTPS(config.requireHTTPS),
 		spending:           config.spending,
 	}
+}
+
+// requireHTTPS returns the configured HTTPS-only mode, else whether the
+// MPP_REQUIRE_HTTPS environment variable is 1 or true, as mppx reads it.
+func requireHTTPS(configured *bool) bool {
+	if configured != nil {
+		return *configured
+	}
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("MPP_REQUIRE_HTTPS")))
+	return value == "1" || value == "true"
+}
+
+// checkSecureURL fails with ErrHTTPSRequired unless a Credential may be sent
+// to u in HTTPS-only mode: an https URL, or any URL for a loopback host.
+func checkSecureURL(u *url.URL) error {
+	if u != nil && strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	if u != nil && isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	origin := ""
+	if u != nil {
+		origin = requestOrigin(u)
+	}
+	return fmt.Errorf("%w: refusing to send a payment credential to %s", ErrHTTPSRequired, origin)
+}
+
+// isLoopbackHost reports whether host is localhost, in 127.0.0.0/8 or ::1.
+func isLoopbackHost(host string) bool {
+	// The environment proxy bypass only recognizes this literal spelling.
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback() && (ip.To4() != nil || host == "::1")
 }
 
 // RoundTrip implements http.RoundTripper with automatic 402 handling.
@@ -168,6 +210,15 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// may name a payment already made, so the client does not pay again for
 	// it.
 	sent, callerUnreadable, sentChallenge, sentCred := callerCredential(baseRequest.Header)
+	// Only a Credential the caller set, readable or in a credential field,
+	// is refused over plain HTTP: a Payment-shaped value in another header
+	// that does not parse is metadata, not a Credential.
+	if t.requireHTTPS && (sentCred != nil || callerUnreadable) {
+		if err := checkSecureURL(baseRequest.URL); err != nil {
+			closeRequestBody(baseRequest)
+			return nil, err
+		}
+	}
 	callerPaid, callerCred := sent, sentCred
 	if sentChallenge != nil && sentCred != nil {
 		sentCredential = newCredentialKey(sentCred.Challenge)
@@ -337,6 +388,18 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, fmt.Errorf("mpp: cloning request for retry: %w", err)
 		}
 
+		if t.requireHTTPS {
+			// Refused before any Credential is created, so nothing is
+			// signed or paid.
+			if err := checkSecureURL(retry.URL); err != nil {
+				if retry.Body != nil {
+					_ = retry.Body.Close()
+				}
+				drainAndClose(resp.Body)
+				return nil, err
+			}
+		}
+
 		created := cred == nil
 		if created {
 			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize)
@@ -455,11 +518,14 @@ func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp
 	if len(other) == 0 {
 		return false, false, nil, nil
 	}
-	cred, err := parseCallerCredential(other[0])
-	if err != nil {
-		return true, false, nil, nil
+	// Every value is read, since header map order is random: one that
+	// parses is the caller's Credential, whichever field holds it.
+	for _, value := range other {
+		if cred, err := parseCallerCredential(value); err == nil {
+			return true, false, challengeFromEcho(cred), cred
+		}
 	}
-	return true, false, challengeFromEcho(cred), cred
+	return true, false, nil, nil
 }
 
 // parseCallerCredential parses a Payment credential the caller set.
