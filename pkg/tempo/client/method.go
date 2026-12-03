@@ -475,7 +475,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 			policyRequest := request
 			verifiedChainID := chainID
 			policyRequest.MethodDetails.ChainID = &verifiedChainID
-			if err := m.paymentPolicy(ctx, policyRequest); err != nil {
+			if err := m.paymentPolicy(paymentctx.WithAuthorize(ctx, nil), policyRequest); err != nil {
 				return nil, fmt.Errorf("tempo client: payment rejected by policy: %w", err)
 			}
 		}
@@ -618,7 +618,9 @@ func (m *Method) authorizePayment(ctx context.Context, request tempo.ChargeReque
 	policyRequest := request
 	verifiedChainID := chainID
 	policyRequest.MethodDetails.ChainID = &verifiedChainID
-	if err := m.paymentPolicy(ctx, policyRequest); err != nil {
+	// The policy's context carries no approval, so a payment it makes
+	// itself is never approved by this one.
+	if err := m.paymentPolicy(paymentctx.WithAuthorize(ctx, nil), policyRequest); err != nil {
 		return fmt.Errorf("tempo client: payment rejected by policy: %w", err)
 	}
 	return nil

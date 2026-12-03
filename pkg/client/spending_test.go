@@ -243,19 +243,19 @@ func TestTransportSpendingAppliesEveryMatchingLimit(t *testing.T) {
 		{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)},
 	}}
 	c := &mpp.Challenge{Method: "tempo", Intent: "charge", Request: map[string]any{"amount": "50", "currency": "USD"}}
-	_, err := s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c, true)
+	_, err := s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
 	var limitErr *PaymentLimitExceededError
 	require.ErrorAs(t, err, &limitErr)
 	assert.Equal(t, "amount", limitErr.Reason)
 	c.Request["amount"] = "100"
 	s.maxPayment = s.maxPayment[:1:1]
 	s.maxPayment = append(s.maxPayment, AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)})
-	_, err = s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c, true)
+	_, err = s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
 	require.NoError(t, err)
 }
 
-// An OnChallenge hook may build its own Credential, so with one set the
-// approval runs before the hook rather than in the method.
+// An OnChallenge hook's own Credential for a payment the method would resume
+// did not come from the method, so it is approved before it is sent.
 func TestTransportSpendingAuthorizesBeforeOnChallenge(t *testing.T) {
 	c := mpptest.NewChallenge("spending-test-secret-key-at-least-32-bytes", "example.test", "tempo", "charge",
 		map[string]any{"amount": "1000", "currency": "USD", "recipient": "merchant"})
@@ -321,4 +321,123 @@ func TestTransportSpendingSkipsOfferRefusedForAuthorizer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "merchant", paid)
+}
+
+// paidChallengeServer answers an unpaid request with challenge and a paid one
+// with 200.
+func paidChallengeServer(challenge string) roundTripFunc {
+	return func(r *http.Request) (*http.Response, error) {
+		header := http.Header{}
+		if r.Header.Get("Authorization") != "" {
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody, Request: r}, nil
+		}
+		header.Set(mpp.HeaderWWWAuthenticate, challenge)
+		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody, Request: r}, nil
+	}
+}
+
+func spendingChallenge(t *testing.T) string {
+	c := mpptest.NewChallenge("spending-test-secret-key-at-least-32-bytes", "example.test", "tempo", "charge",
+		map[string]any{"amount": "1000", "currency": "USD", "recipient": "merchant"})
+	challenge, err := mpp.FormatChallenge(c)
+	require.NoError(t, err)
+	return challenge
+}
+
+// An OnChallenge hook that lets the method create the Credential does not
+// make a resumed payment need a second approval.
+func TestTransportSpendingDefersResumeUnderOnChallenge(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	for _, resume := range []bool{false, true} {
+		authorized := 0
+		transport, err := NewHTTPTransport([]Method{&authorizingTestMethod{resume: resume}}, inner,
+			WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+				authorized++
+				return errors.New("refused")
+			}),
+			WithOnChallenge(func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+				return create(ctx)
+			}))
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+		require.NoError(t, err)
+		resp, err := transport.RoundTrip(req)
+		if resume {
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, 0, authorized, "a resumed payment is not approved again")
+		} else {
+			require.Error(t, err)
+			assert.Equal(t, 1, authorized)
+		}
+	}
+}
+
+// renewingTestMethod reports that it resumes a payment, then pays anew (the
+// payment it would resume finished meanwhile), so it runs the approval.
+type renewingTestMethod struct{}
+
+func (renewingTestMethod) Name() string   { return "tempo" }
+func (renewingTestMethod) Intent() string { return "charge" }
+func (renewingTestMethod) ResumesPayment(paymentctx.Marker, *mpp.Challenge) bool {
+	return true
+}
+func (renewingTestMethod) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	if err := paymentctx.Authorize(ctx); err != nil {
+		return nil, err
+	}
+	return challenge.NewCredential(map[string]any{}), nil
+}
+
+// A payment the approval hook makes through a Transport without WithAuthorize
+// never runs the outer payment's approval.
+func TestTransportSpendingApprovalNotInheritedByNestedPayment(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	nested, err := NewHTTPTransport([]Method{&authorizingTestMethod{}}, inner)
+	require.NoError(t, err)
+	outer := 0
+	transport, err := NewHTTPTransport([]Method{renewingTestMethod{}}, inner,
+		WithAuthorize(func(ctx context.Context, _ Requirement, _ *mpp.Challenge) error {
+			outer++
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test/nested", nil)
+			if err != nil {
+				return err
+			}
+			resp, err := nested.RoundTrip(req)
+			if err != nil {
+				return err
+			}
+			return resp.Body.Close()
+		}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 1, outer)
+}
+
+// A request whose body cannot be sent again fails before any approval.
+func TestTransportSpendingSkipsApprovalForUnreplayableBody(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	authorized := 0
+	transport, err := NewHTTPTransport([]Method{&spendingTestMethod{intent: "charge"}}, inner,
+		WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+			authorized++
+			return nil
+		}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, "https://example.test/paid", io.NopCloser(strings.NewReader("body")))
+	require.NoError(t, err)
+	req.GetBody = nil
+	_, err = transport.RoundTrip(req)
+	require.ErrorIs(t, err, errBodyNotReplayable)
+	assert.Equal(t, 0, authorized)
+}
+
+func TestAssetKeyFoldsAddressPrefix(t *testing.T) {
+	assert.Equal(t,
+		assetKey("eip155:42431", "0x20c0000000000000000000000000000000000000"),
+		assetKey("eip155:42431", "0X20C0000000000000000000000000000000000000"))
 }

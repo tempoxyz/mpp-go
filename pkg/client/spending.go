@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -62,7 +63,9 @@ type Split struct {
 // sees the Requirement and the selected Challenge, whose Expires it may
 // check. A method that resumes payments it already made (the Tempo client's
 // Zone withdrawals) calls it itself just before each new payment, and not
-// for a resumed one.
+// for a resumed one, unless an OnChallenge hook returns a Credential of its
+// own for it. An approval is not a payment: an OnChallenge hook can still
+// decline it.
 type AuthorizeFunc func(ctx context.Context, requirement Requirement, challenge *mpp.Challenge) error
 
 // ErrPaymentLimitExceeded matches, with errors.Is, the
@@ -138,11 +141,11 @@ func (s spending) validate() error {
 }
 
 // approve refuses challenge unless the spending options allow paying it
-// with method. When deferrable and method reports that challenge resumes a
-// payment it already made (paymentctx.Authorizer), the WithAuthorize hook is
-// returned for the method to call only if it pays anew, rather than called
-// here.
-func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Challenge, deferrable bool) (func(context.Context) error, error) {
+// with method. When method reports that challenge resumes a payment it
+// already made (paymentctx.Authorizer), the WithAuthorize hook is returned,
+// to run at most once, for the method to call only if it pays anew, rather
+// than called here.
+func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Challenge) (func(context.Context) error, error) {
 	if !s.enabled() {
 		return nil, nil
 	}
@@ -175,13 +178,22 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 	}
 	run := func(ctx context.Context) error {
 		snapshot := *challenge
-		if err := s.authorize(ctx, requirement, &snapshot); err != nil {
+		// The hook's context carries no approval, so a payment it makes
+		// itself is never approved by this one.
+		if err := s.authorize(paymentctx.WithAuthorize(ctx, nil), requirement, &snapshot); err != nil {
 			return fmt.Errorf("mpp: authorize refused the payment: %w", err)
 		}
 		return nil
 	}
-	if resumer, ok := method.(paymentctx.Authorizer); ok && deferrable && resumer.ResumesPayment(paymentctx.Marker{}, challenge) {
-		return run, nil
+	if resumer, ok := method.(paymentctx.Authorizer); ok && resumer.ResumesPayment(paymentctx.Marker{}, challenge) {
+		var (
+			once sync.Once
+			err  error
+		)
+		return func(ctx context.Context) error {
+			once.Do(func() { err = run(ctx) })
+			return err
+		}, nil
 	}
 	return nil, run(ctx)
 }
@@ -338,7 +350,7 @@ func chainIDOf(value any) (string, bool, bool) {
 // assetKey identifies a network's asset as mppx does: EVM addresses and
 // Stripe currencies compare case-insensitively.
 func assetKey(network, asset string) string {
-	if network == "stripe" || (len(asset) == 42 && strings.HasPrefix(asset, "0x")) {
+	if network == "stripe" || (len(asset) == 42 && strings.EqualFold(asset[:2], "0x")) {
 		asset = strings.ToLower(asset)
 	}
 	return network + "\x00" + asset

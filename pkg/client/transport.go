@@ -271,14 +271,20 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			resend := sent && sentCred != nil && !invalidPayload && newCredentialKey(candidate.challenge.ToEcho()) == sentCredential
 			if payable && !resend {
+				// A request that cannot be sent again pays nothing, so it
+				// fails before any offer is approved.
+				if t.spending.enabled() && !replayable(baseRequest) {
+					drainAndClose(resp.Body)
+					return nil, fmt.Errorf("mpp: cloning request for retry: %w", errBodyNotReplayable)
+				}
 				// Spending options refuse before any Credential is created,
 				// so nothing is signed or paid (mppx's maxPayment and
 				// authorize). A refused offer is skipped like one from
 				// another origin, so a later offer within the limits is paid.
-				// An OnChallenge hook may return a Credential it built
-				// without the method, so the method runs the approval only
-				// when no hook is set.
-				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge, t.onChallenge == nil)
+				// A resumed payment's approval is deferred to the method,
+				// which runs it only if it pays anew (see createCredential
+				// for an OnChallenge hook's own Credential).
+				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
 				if err != nil {
 					rejected = err
 					continue
@@ -564,6 +570,11 @@ func closeRequestBody(req *http.Request) {
 // origin is the origin of the server that issued the challenge, or "" when
 // unknown. A method that fails with paymentctx.ErrSettlementPending is asked
 // again for the same challenge, up to the payment-retry limit.
+//
+// authorize is the spending approval deferred to the method for a resumed
+// payment, or nil. It masks any approval ctx inherited, and runs before an
+// OnChallenge hook's own Credential is sent, since that Credential did not
+// come from the method that would resume the payment.
 func (t *Transport) createCredential(ctx context.Context, selected challengeCandidate, origin string, authorize func(context.Context) error) (*mpp.Credential, error) {
 	// create runs the method at most once: a method may broadcast a payment on
 	// every call, so a hook that calls createCredential and then returns
@@ -616,6 +627,11 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 	}
 	if cred == nil {
 		return create(ctx)
+	}
+	if authorize != nil && cred != createdVal {
+		if err := authorize(paymentctx.WithAuthorize(ctx, nil)); err != nil {
+			return nil, err
+		}
 	}
 	return cred, nil
 }
@@ -801,7 +817,14 @@ func (t *Transport) cloneRequest(req *http.Request) (*http.Request, error) {
 		clone.Body = body
 		return clone, nil
 	}
-	return nil, fmt.Errorf("request body was consumed and GetBody is not set; cannot retry")
+	return nil, errBodyNotReplayable
+}
+
+var errBodyNotReplayable = errors.New("request body was consumed and GetBody is not set; cannot retry")
+
+// replayable reports whether cloneRequest can copy req's body for a retry.
+func replayable(req *http.Request) bool {
+	return req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 }
 
 // parseChallenges extracts Payment challenges from WWW-Authenticate headers.

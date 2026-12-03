@@ -70,19 +70,22 @@ type authorizeKey struct{}
 
 // WithAuthorize returns ctx carrying fn, the client's spending approval for
 // the Challenge being paid, which a method that implements Authorizer calls
-// itself just before it makes a new payment. A nil fn leaves ctx unchanged.
+// itself just before it makes a new payment. A nil fn hides any approval ctx
+// already carries, so a payment made with a context derived from another
+// payment's never runs that payment's approval.
 func WithAuthorize(ctx context.Context, fn func(context.Context) error) context.Context {
-	if fn == nil {
+	if fn == nil && ctx.Value(authorizeKey{}) == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, authorizeKey{}, fn)
 }
 
 // Authorize runs the approval WithAuthorize set on ctx, and returns nil when
-// there is none.
+// there is none. The approval gets ctx without itself, so a payment it makes
+// in turn is not approved by it.
 func Authorize(ctx context.Context) error {
-	if fn, ok := ctx.Value(authorizeKey{}).(func(context.Context) error); ok {
-		return fn(ctx)
+	if fn, ok := ctx.Value(authorizeKey{}).(func(context.Context) error); ok && fn != nil {
+		return fn(WithAuthorize(ctx, nil))
 	}
 	return nil
 }
