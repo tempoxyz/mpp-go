@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -583,6 +585,9 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 		created    bool
 		createdErr error
 		createdVal *mpp.Credential
+		// createdCopy is what the method's Credential paid, kept apart from
+		// createdVal so a hook that changes that Credential can't change it.
+		createdCopy mpp.Credential
 	)
 	create := func(ctx context.Context) (*mpp.Credential, error) {
 		if created {
@@ -600,6 +605,8 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 		if createdErr != nil {
 			createdVal = nil
 			createdErr = fmt.Errorf("mpp: creating credential for method %q: %w", selected.challenge.Method, createdErr)
+		} else if createdVal != nil {
+			createdCopy = copyCredential(createdVal)
 		}
 		return createdVal, createdErr
 	}
@@ -628,16 +635,32 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 	if cred == nil {
 		return create(ctx)
 	}
-	// A Credential from the method, even a copy the hook changed, needs no
-	// approval here: the method ran the approval itself or resumed a payment
-	// already approved. Only a Credential the hook built on its own is
-	// approved before it is sent.
-	if authorize != nil && !(created && createdErr == nil) {
+	// The method's Credential, or a copy that pays the same Challenge with the
+	// same payload, needs no approval here: the method ran the approval itself
+	// or resumed a payment already approved. Any other Credential the hook
+	// returns, built on its own or in place of the method's, is approved
+	// before it is sent.
+	if authorize != nil && !(created && createdErr == nil && samePayment(cred, &createdCopy)) {
 		if err := authorize(paymentctx.WithAuthorize(ctx, nil)); err != nil {
 			return nil, err
 		}
 	}
 	return cred, nil
+}
+
+// copyCredential deep-copies the parts of a Credential that say what it pays:
+// the echoed Challenge and the payload.
+func copyCredential(cred *mpp.Credential) mpp.Credential {
+	out := *cred
+	out.Challenge.Opaque = maps.Clone(cred.Challenge.Opaque)
+	out.Payload, _ = cloneJSONValue(cred.Payload).(map[string]any)
+	return out
+}
+
+// samePayment reports whether cred answers the same Challenge with the same
+// payload as want. The payer Source may differ.
+func samePayment(cred, want *mpp.Credential) bool {
+	return reflect.DeepEqual(cred.Challenge, want.Challenge) && reflect.DeepEqual(cred.Payload, want.Payload)
 }
 
 // declinedError is an error an OnChallengeFunc returned to decline a

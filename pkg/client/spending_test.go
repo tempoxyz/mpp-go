@@ -506,3 +506,39 @@ func TestCloneJSONValueCopiesNestedValues(t *testing.T) {
 	assert.Equal(t, "c", in["a"].([]any)[0].(map[string]any)["b"])
 	assert.Nil(t, cloneJSONValue(map[string]any(nil)).(map[string]any))
 }
+
+// A Credential the hook returns in place of the method's, after the method
+// resumed a payment, is approved before it is sent: only the method's own
+// Credential, or a copy of it, is exempt.
+func TestTransportSpendingAuthorizesCredentialReplacingCreatedOne(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	refused := errors.New("refused")
+	for name, change := range map[string]func(*mpp.Credential){
+		"new payload":      func(c *mpp.Credential) { c.Payload = map[string]any{"hash": "0x01"} },
+		"changed in place": func(c *mpp.Credential) { c.Payload["hash"] = "0x01" },
+		"other challenge":  func(c *mpp.Credential) { c.Challenge.ID = "other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			authorized := 0
+			transport, err := NewHTTPTransport([]Method{&authorizingTestMethod{resume: true}}, inner,
+				WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+					authorized++
+					return refused
+				}),
+				WithOnChallenge(func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+					cred, err := create(ctx)
+					if err != nil {
+						return nil, err
+					}
+					change(cred)
+					return cred, nil
+				}))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+			require.NoError(t, err)
+			_, err = transport.RoundTrip(req)
+			require.ErrorIs(t, err, refused)
+			assert.Equal(t, 1, authorized)
+		})
+	}
+}
