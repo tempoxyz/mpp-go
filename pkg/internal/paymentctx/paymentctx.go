@@ -6,6 +6,8 @@ package paymentctx
 import (
 	"context"
 	"errors"
+
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
 // ErrSettlementPending is matched, with errors.Is, by an error a method
@@ -85,12 +87,14 @@ func Authorize(ctx context.Context) error {
 	return nil
 }
 
-// Authorizer is implemented by a payment method that calls Authorize before
-// every new payment, and not when it resumes a payment it already made (such
-// as a Zone withdrawal still settling). The client then leaves that approval
-// to the method rather than running it before the Credential is created.
+// Authorizer is implemented by a payment method that can resume a payment it
+// already made (such as a Zone withdrawal still settling), and that calls
+// Authorize before every new payment, never for a resumed one. For a
+// Challenge ResumesPayment reports it would resume, the client leaves the
+// approval to the method rather than running it before the Credential is
+// created; for any other Challenge it runs the approval itself first.
 type Authorizer interface {
-	AuthorizesNewPayments(Marker)
+	ResumesPayment(Marker, *mpp.Challenge) bool
 }
 
 // Marker keeps Authorizer to methods in this module.

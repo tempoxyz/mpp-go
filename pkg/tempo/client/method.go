@@ -592,11 +592,18 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 	return credential, nil
 }
 
-// AuthorizesNewPayments marks Method as running the HTTP client's spending
-// approval (client.WithAuthorize) itself, just before each new payment, so a
-// Challenge that resumes a Zone withdrawal already sent is not approved
-// again.
-func (*Method) AuthorizesNewPayments(paymentctx.Marker) {}
+// ResumesPayment reports whether challenge would resume a Zone withdrawal
+// already sent, or fail closed on one, rather than pay anew. The HTTP
+// client then leaves its spending approval (client.WithAuthorize) to
+// authorizePayment, which runs only before a new payment, so a resumed
+// withdrawal is not approved again.
+func (m *Method) ResumesPayment(_ paymentctx.Marker, challenge *mpp.Challenge) bool {
+	if m.zone == nil || challenge == nil {
+		return false
+	}
+	_, withdrawal, err := m.findZoneWithdrawal(challenge)
+	return withdrawal != nil || err != nil
+}
 
 // authorizePayment runs the client's spending approval, then
 // Config.PaymentPolicy, on a nonzero payment, with the chain ID verified

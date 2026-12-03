@@ -138,9 +138,10 @@ func (s spending) validate() error {
 }
 
 // approve refuses challenge unless the spending options allow paying it
-// with method. When deferrable and method runs the approval itself before
-// each new payment (paymentctx.Authorizer), the WithAuthorize hook is
-// returned for it to call rather than called here.
+// with method. When deferrable and method reports that challenge resumes a
+// payment it already made (paymentctx.Authorizer), the WithAuthorize hook is
+// returned for the method to call only if it pays anew, rather than called
+// here.
 func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Challenge, deferrable bool) (func(context.Context) error, error) {
 	if !s.enabled() {
 		return nil, nil
@@ -179,7 +180,7 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 		}
 		return nil
 	}
-	if _, ok := method.(paymentctx.Authorizer); ok && deferrable {
+	if resumer, ok := method.(paymentctx.Authorizer); ok && deferrable && resumer.ResumesPayment(paymentctx.Marker{}, challenge) {
 		return run, nil
 	}
 	return nil, run(ctx)
@@ -202,13 +203,14 @@ func RequirementFor(challenge *mpp.Challenge) (Requirement, error) {
 	if !ok {
 		return Requirement{}, errors.New("mpp: cannot check spending limits: invalid challenge chain ID")
 	}
-	switch {
-	case hasChainID && hasTop && chainID != top:
-		return Requirement{}, errors.New("mpp: cannot check spending limits: challenge names a chain outside methodDetails.chainId")
-	case hasChainID:
+	// Only methodDetails.chainId names the network: a payment method such
+	// as Tempo pays on its own chain whatever a top-level chainId says, so
+	// that field never selects a limit.
+	if hasChainID {
+		if hasTop && chainID != top {
+			return Requirement{}, errors.New("mpp: cannot check spending limits: challenge names a chain outside methodDetails.chainId")
+		}
 		network = "eip155:" + chainID
-	case hasTop:
-		network = "eip155:" + top
 	}
 	asset, _ := request["currency"].(string)
 	if asset == "" {
