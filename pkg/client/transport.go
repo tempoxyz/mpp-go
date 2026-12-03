@@ -477,11 +477,14 @@ func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp
 	if len(other) == 0 {
 		return false, false, nil, nil
 	}
-	cred, err := parseCallerCredential(other[0])
-	if err != nil {
-		return true, false, nil, nil
+	// Every value is read, since header map order is random: one that
+	// parses is the caller's Credential, whichever field holds it.
+	for _, value := range other {
+		if cred, err := parseCallerCredential(value); err == nil {
+			return true, false, challengeFromEcho(cred), cred
+		}
 	}
-	return true, false, challengeFromEcho(cred), cred
+	return true, false, nil, nil
 }
 
 // parseCallerCredential parses a Payment credential the caller set.

@@ -119,3 +119,25 @@ func TestTransportRequireHTTPSSendsPaymentShapedMetadata(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.True(t, dispatched)
 }
+
+func TestTransportRequireHTTPSFindsCustomFieldCredential(t *testing.T) {
+	credential := (&mpp.Challenge{ID: "abc", Realm: "example.test", Method: "tempo", Intent: "charge", RequestB64: "e30"}).NewCredential(map[string]any{})
+	value, err := mpp.FormatCredential(credential)
+	require.NoError(t, err)
+	for range 20 {
+		dispatched := false
+		inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dispatched = true
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+		})
+		transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Status", "Payment pending")
+		req.Header.Set("X-Payment-Credential", value)
+		_, err = transport.RoundTrip(req)
+		assert.ErrorIs(t, err, ErrHTTPSRequired)
+		assert.False(t, dispatched)
+	}
+}
