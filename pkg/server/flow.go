@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/acceptpayment"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -20,6 +21,9 @@ type paymentFlow struct {
 	entries []composedEntry
 	// err is a configuration error every request reports.
 	err error
+	// acceptPayment is the request's parsed Accept-Payment header, nil when
+	// absent or malformed.
+	acceptPayment []acceptpayment.Entry
 }
 
 // errNoChargeResult reports a nil *ChargeResult written as a response.
@@ -63,6 +67,13 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 	// application Authorization value on a WithRequiresAuth route, while
 	// source still decides which offers accept the credential.
 	f.entries = withRequestHeaders(f.entries, r.Header, credential, source)
+	if values := r.Header.Values(mpp.HeaderAcceptPayment); acceptPaymentSize(values) <= acceptpayment.MaxServerHeaderBytes {
+		// A malformed or oversized header is ignored: every offer is
+		// returned in server order (core specification, Accept-Payment).
+		if header := strings.Join(values, ", "); header != "" {
+			f.acceptPayment, _ = acceptpayment.Parse(header)
+		}
+	}
 	return f.run(r.Context(), credential, source, ScopeFromHTTPRequest(r, ""), body)
 }
 
@@ -118,6 +129,7 @@ func (s credentialSource) selectedBy(cred *mpp.Credential) bool {
 // once the whole set is issued and can be serialized.
 func (f paymentFlow) run(ctx context.Context, credential string, source credentialSource, scope string, body []byte) (*ChargeResult, error) {
 	result, issuers, err := f.charge(ctx, credential, source, scope, body)
+	issuers = f.negotiate(result, issuers)
 	if challenges := result.offers(); len(issuers) == len(challenges) && challengesDelivered(err, challenges) {
 		for i, challenge := range challenges {
 			issuers[i].challengesCreated(ctx, []*mpp.Challenge{challenge})
@@ -178,6 +190,47 @@ func (f paymentFlow) charge(ctx context.Context, credential string, source crede
 		return failedFlow(err)
 	}
 	return result, issuedBy(entry.mpp, len(result.offers())), err
+}
+
+// negotiate orders the Challenges result offers by the request's
+// Accept-Payment q-values and drops those it gives q=0 or does not match,
+// as the core specification's Accept-Payment section says servers SHOULD and
+// mppx does. When no offer is acceptable, or the request sent no valid
+// header, every offer stays in server order. It returns issuers in the same
+// order as the kept Challenges.
+func (f paymentFlow) negotiate(result *ChargeResult, issuers []*Mpp) []*Mpp {
+	if len(f.acceptPayment) == 0 || result == nil || len(result.Challenges) == 0 {
+		return issuers
+	}
+	challenges := result.Challenges
+	order := acceptpayment.Rank(len(challenges), func(i int) (string, string) {
+		return challenges[i].Method, challenges[i].Intent
+	}, f.acceptPayment)
+	if len(order) == 0 {
+		return issuers
+	}
+	ranked := make([]*mpp.Challenge, len(order))
+	var rankedIssuers []*Mpp
+	if len(issuers) == len(challenges) {
+		rankedIssuers = make([]*Mpp, len(order))
+	}
+	kept := false
+	for i, index := range order {
+		ranked[i] = challenges[index]
+		if rankedIssuers != nil {
+			rankedIssuers[i] = issuers[index]
+		}
+		kept = kept || challenges[index] == result.Challenge
+	}
+	// Challenge is the offer a submitted Credential echoed, else the first.
+	if !kept || result.Challenge == challenges[0] {
+		result.Challenge = ranked[0]
+	}
+	result.Challenges = ranked
+	if rankedIssuers == nil {
+		return issuers
+	}
+	return rankedIssuers
 }
 
 func failedFlow(err error) (*ChargeResult, []*Mpp, error) {
@@ -251,4 +304,16 @@ func (m *Mpp) flow(params ChargeParams) paymentFlow {
 		return paymentFlow{err: errors.New("server: Mpp is nil")}
 	}
 	return paymentFlow{entries: []composedEntry{{mpp: m, params: params}}}
+}
+
+// acceptPaymentSize returns the length of values joined with ", ".
+func acceptPaymentSize(values []string) int {
+	size := 0
+	for i, value := range values {
+		if i > 0 {
+			size += len(", ")
+		}
+		size += len(value)
+	}
+	return size
 }
