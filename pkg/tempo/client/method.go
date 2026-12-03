@@ -465,6 +465,9 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		return nil, fmt.Errorf("tempo client: chain id mismatch (rpc=%d, expected=%d)", chainID, expectedChainID)
 	}
 	if request.Amount == "0" {
+		if err := paymentctx.Authorize(ctx); err != nil {
+			return nil, err
+		}
 		// As mppx's assertChallengePolicy, a configured policy (chain,
 		// currency, recipient) also gates zero-amount proofs; without one
 		// they are signed.
@@ -472,7 +475,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 			policyRequest := request
 			verifiedChainID := chainID
 			policyRequest.MethodDetails.ChainID = &verifiedChainID
-			if err := m.paymentPolicy(ctx, policyRequest); err != nil {
+			if err := m.paymentPolicy(paymentctx.WithAuthorize(ctx, nil), policyRequest); err != nil {
 				return nil, fmt.Errorf("tempo client: payment rejected by policy: %w", err)
 			}
 		}
@@ -599,16 +602,35 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 	return credential, nil
 }
 
-// authorizePayment runs Config.PaymentPolicy on a nonzero payment, with the
-// chain ID verified against the RPC.
+// ResumesPayment reports whether challenge would resume a Zone withdrawal
+// already sent, or fail closed on one, rather than pay anew. The HTTP
+// client then leaves its spending approval (client.WithAuthorize) to
+// authorizePayment, which runs only before a new payment, so a resumed
+// withdrawal is not approved again.
+func (m *Method) ResumesPayment(_ paymentctx.Marker, challenge *mpp.Challenge) bool {
+	if m.zone == nil || challenge == nil {
+		return false
+	}
+	_, withdrawal, err := m.findZoneWithdrawal(challenge)
+	return withdrawal != nil || err != nil
+}
+
+// authorizePayment runs the client's spending approval, then
+// Config.PaymentPolicy, on a nonzero payment, with the chain ID verified
+// against the RPC.
 func (m *Method) authorizePayment(ctx context.Context, request tempo.ChargeRequest, chainID int64) error {
+	if err := paymentctx.Authorize(ctx); err != nil {
+		return err
+	}
 	if m.paymentPolicy == nil {
 		return fmt.Errorf("tempo client: a PaymentPolicy is required to authorize nonzero payments")
 	}
 	policyRequest := request
 	verifiedChainID := chainID
 	policyRequest.MethodDetails.ChainID = &verifiedChainID
-	if err := m.paymentPolicy(ctx, policyRequest); err != nil {
+	// The policy's context carries no approval, so a payment it makes
+	// itself is never approved by this one.
+	if err := m.paymentPolicy(paymentctx.WithAuthorize(ctx, nil), policyRequest); err != nil {
 		return fmt.Errorf("tempo client: payment rejected by policy: %w", err)
 	}
 	return nil
