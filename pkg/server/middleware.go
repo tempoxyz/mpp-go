@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -377,6 +378,11 @@ func writeProblem(w http.ResponseWriter, err error) {
 
 	var pe *mpp.PaymentError
 	if errors.As(err, &pe) {
+		// Tells the client when it may retry a temporary failure (core
+		// specification, Retry Behavior).
+		if seconds, ok := pe.RetryAfter(); ok {
+			w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+		}
 		w.WriteHeader(pe.Status)
 		json.NewEncoder(w).Encode(pe.ProblemDetails(""))
 		return

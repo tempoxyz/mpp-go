@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // ErrVerification is a sentinel error for payment verification failures.
@@ -109,6 +110,11 @@ type PaymentError struct {
 	// cause is the underlying error, kept for callers and logs but never
 	// serialized into the problem details.
 	cause error
+
+	// retryAfter is the whole number of seconds sent as the HTTP Retry-After
+	// header, when hasRetryAfter is set. It is never a problem details member.
+	retryAfter    int64
+	hasRetryAfter bool
 }
 
 func (e *PaymentError) Error() string {
@@ -140,6 +146,28 @@ func (e *PaymentError) WithCause(cause error) *PaymentError {
 	c := *e
 	c.cause = cause
 	return &c
+}
+
+// WithRetryAfter returns a copy of e that servers send with a Retry-After
+// header telling the client when it may retry, for a temporary failure such
+// as a settlement still in progress (core specification, Retry Behavior), as
+// mppx's retryAfter option does. d is rounded up to whole seconds, and a
+// negative d is 0. Retry-After is not part of the problem details.
+func (e *PaymentError) WithRetryAfter(d time.Duration) *PaymentError {
+	c := *e
+	seconds := int64(d / time.Second)
+	if d%time.Second > 0 {
+		seconds++
+	}
+	c.retryAfter = max(seconds, 0)
+	c.hasRetryAfter = true
+	return &c
+}
+
+// RetryAfter returns the seconds set with WithRetryAfter, and whether any were
+// set. Servers send them as the Retry-After header.
+func (e *PaymentError) RetryAfter() (seconds int64, ok bool) {
+	return e.retryAfter, e.hasRetryAfter
 }
 
 func newPaymentError(kind ErrorType, detail string) *PaymentError {
