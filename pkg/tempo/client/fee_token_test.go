@@ -23,7 +23,6 @@ func TestFeeTokenPaysUnsponsoredFees(t *testing.T) {
 	}{
 		{name: "pull pays the fee in FeeToken", credentialType: tempo.CredentialTypeTransaction, feeToken: tempo.OUSDAddress, want: common.HexToAddress(tempo.OUSDAddress)},
 		{name: "push pays the fee in FeeToken", credentialType: tempo.CredentialTypeHash, feeToken: tempo.OUSDAddress, want: common.HexToAddress(tempo.OUSDAddress)},
-		{name: "push on a sponsored challenge pays the fee in FeeToken", credentialType: tempo.CredentialTypeHash, feePayer: true, feeToken: tempo.OUSDAddress, want: common.HexToAddress(tempo.OUSDAddress)},
 		{name: "without FeeToken the fee is paid in the currency", credentialType: tempo.CredentialTypeTransaction, want: common.HexToAddress(testCurrency)},
 		{name: "a sponsored pull ignores FeeToken", credentialType: tempo.CredentialTypeTransaction, feePayer: true, feeToken: tempo.OUSDAddress},
 	} {

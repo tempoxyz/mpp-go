@@ -124,3 +124,18 @@ func TestRetryPendingDoesNotCreateOnceContextIsDone(t *testing.T) {
 	require.ErrorIs(t, err, reason)
 	assert.Equal(t, 0, calls)
 }
+
+func TestAuthorizeIsNotInherited(t *testing.T) {
+	calls := 0
+	var inner error
+	ctx := WithAuthorize(context.Background(), func(ctx context.Context) error {
+		calls++
+		inner = Authorize(ctx)
+		return nil
+	})
+	require.NoError(t, Authorize(ctx))
+	require.NoError(t, inner)
+	assert.Equal(t, 1, calls, "the approval's own context does not carry it")
+	require.NoError(t, Authorize(WithAuthorize(ctx, nil)))
+	assert.Equal(t, 1, calls, "a nil approval hides an inherited one")
+}

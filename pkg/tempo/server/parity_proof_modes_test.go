@@ -113,24 +113,24 @@ func TestChargeFlow_ProofCredentialWithKeychainV1AccessKey(t *testing.T) {
 	require.ErrorContains(t, err, "proof signature does not match source")
 }
 
-// A push (hash) credential pays a sponsored challenge, as in mppx: the client
-// broadcast the transaction and paid its fees itself.
-func TestChargeFlow_HashCredentialPaysSponsoredChallenge(t *testing.T) {
-	request := buildRequest(t, true, nil)
-	rpc := newMockRPC(request)
-	challenge := buildChallenge(t, request)
-	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeHash).CreateCredential(context.Background(), challenge)
+// A sponsored charge is paid only with a transaction credential
+// (req-tempo-charge-031): the server rejects a hash credential for it, even
+// when the receipt pays the challenge with its attribution memo.
+func TestChargeFlow_HashCredentialRejectedForSponsoredChallenge(t *testing.T) {
+	unsponsored := buildRequest(t, false, nil)
+	rpc := newMockRPC(unsponsored)
+	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeHash).CreateCredential(context.Background(), buildChallenge(t, unsponsored))
 	require.NoError(t, err)
 	require.Equal(t, string(tempo.CredentialTypeHash), credential.Payload["type"])
-	require.Len(t, rpc.sentRawTxs, 1)
 
 	intent, err := NewIntent(IntentConfig{RPC: rpc, Store: tempo.NewMemoryStore(), FeePayerPrivateKey: feePayerKey})
 	require.NoError(t, err)
-	receipt, err := intent.Verify(context.Background(), credential, request.Map())
+	_, err = intent.Verify(context.Background(), credential, buildRequest(t, true, nil).Map())
+	require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+	require.ErrorContains(t, err, "hash credentials are not accepted when methodDetails.feePayer is true")
+	// The same credential verifies against the unsponsored request.
+	_, err = intent.Verify(context.Background(), credential, unsponsored.Map())
 	require.NoError(t, err)
-	assert.Equal(t, credential.Payload["hash"], receipt.Reference)
-	// The server broadcast nothing: the client already did.
-	assert.Len(t, rpc.sentRawTxs, 1)
 }
 
 // Push-only sponsored routes never use the fee payer, so issuing one does not
@@ -148,4 +148,51 @@ func TestSponsoredIssuanceFloorSkipsPushOnlyCharges(t *testing.T) {
 		Amount: "0.50", FeePayer: true, Expires: short, SupportedModes: []tempo.ChargeMode{tempo.ChargeModePush, tempo.ChargeModePull},
 	})
 	require.ErrorContains(t, err, "sponsored charge challenges must expire at least 15s after issuance")
+}
+
+// A push-only route never advertises sponsorship: servers refuse hash
+// credentials for a sponsored charge (req-tempo-charge-031), so its clients
+// pay fees themselves.
+func TestPushOnlyChargeIsNotSponsored(t *testing.T) {
+	t.Parallel()
+
+	method := newMethod(methodConfig{Intent: testSponsoringIntent(), Recipient: sponsoredIssuanceRecipient, ChainID: 42431})
+	for _, tt := range []struct {
+		name  string
+		modes []tempo.ChargeMode
+		want  bool
+	}{
+		{name: "push only", modes: []tempo.ChargeMode{tempo.ChargeModePush}, want: false},
+		{name: "push and pull", modes: []tempo.ChargeMode{tempo.ChargeModePush, tempo.ChargeModePull}, want: true},
+		{name: "default modes", want: true},
+		{name: "pull only", modes: []tempo.ChargeMode{tempo.ChargeModePull}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			raw, err := method.BuildChargeRequest(mppserver.ChargeParams{Amount: "0.50", SupportedModes: tt.modes})
+			require.NoError(t, err)
+			request, err := tempo.ParseChargeRequest(raw)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, request.MethodDetails.FeePayer)
+			if tt.want {
+				// A sponsored route keeps its configured modes, as in mppx, so a
+				// Challenge issued before this server was upgraded still matches
+				// the route; clients pull for a sponsored Challenge.
+				assert.Equal(t, tt.modes, request.MethodDetails.SupportedModes)
+			}
+		})
+	}
+}
+
+// A sponsored route that accepts Zones keeps push, which zone credentials use.
+func TestSponsoredZoneChargeKeepsPush(t *testing.T) {
+	t.Parallel()
+
+	method := newMethod(methodConfig{Intent: testSponsoringIntent(), Recipient: sponsoredIssuanceRecipient, ChainID: 42431})
+	raw, err := method.BuildChargeRequest(mppserver.ChargeParams{Amount: "0.50", Zones: &tempo.Zones{Any: true}})
+	require.NoError(t, err)
+	request, err := tempo.ParseChargeRequest(raw)
+	require.NoError(t, err)
+	assert.True(t, request.MethodDetails.FeePayer)
+	assert.True(t, request.Allows(tempo.CredentialTypeZone))
 }

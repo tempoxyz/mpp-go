@@ -12,7 +12,6 @@ import (
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -682,32 +681,85 @@ func TestCreateCredentialDoesNotShareAcrossDifferentChallenges(t *testing.T) {
 	assert.Equal(t, int32(2), policyCalls.Load())
 }
 
-// A push credential on a sponsored challenge is broadcast, and its fees paid,
-// by the client itself, as mppx does: the transaction is not marked for a fee
-// payer and pays fees in the charge currency.
-func TestCreateCredentialPushOnSponsoredChallengeIsUnsponsored(t *testing.T) {
+// A sponsored charge is paid only with a transaction credential
+// (req-tempo-charge-031): the client refuses to push for one, whether
+// Config.CredentialType asks for hash or the challenge allows only push, and
+// broadcasts nothing.
+func TestCreateCredentialRefusesPushOnSponsoredChallenge(t *testing.T) {
 	t.Parallel()
 
-	rpc := &mockRPC{chainID: 42431}
-	method, err := New(Config{
-		PaymentPolicy:  func(context.Context, tempo.ChargeRequest) error { return nil },
-		ChainID:        42431,
-		CredentialType: tempo.CredentialTypeHash,
-		PrivateKey:     testPrivateKey,
-		RPC:            rpc,
+	for _, tt := range []struct {
+		name           string
+		credentialType tempo.CredentialType
+		modes          []tempo.ChargeMode
+		wantErr        string
+	}{
+		{name: "configured hash", credentialType: tempo.CredentialTypeHash, wantErr: "hash (push) credentials are not supported for a challenge with methodDetails.feePayer"},
+		{name: "push only", modes: []tempo.ChargeMode{tempo.ChargeModePush}, wantErr: "challenge sets methodDetails.feePayer but does not allow pull mode"},
+		{name: "configured hash and push only", credentialType: tempo.CredentialTypeHash, modes: []tempo.ChargeMode{tempo.ChargeModePush}, wantErr: "hash (push) credentials are not supported for a challenge with methodDetails.feePayer"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rpc := &mockRPC{chainID: 42431}
+			method, err := New(Config{
+				PaymentPolicy:  func(context.Context, tempo.ChargeRequest) error { return nil },
+				ChainID:        42431,
+				CredentialType: tt.credentialType,
+				PrivateKey:     testPrivateKey,
+				RPC:            rpc,
+			})
+			require.NoError(t, err)
+			challenge := buildChallenge(t, tempo.ChargeRequestParams{
+				Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431, FeePayer: true, SupportedModes: tt.modes,
+			})
+			_, err = method.CreateCredential(context.Background(), challenge)
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Empty(t, rpc.sentRawTxs)
+		})
+	}
+}
+
+// A transport offered a sponsored push-only challenge skips it for another
+// offer, since it can't be paid (req-tempo-charge-031).
+func TestCanHandleChallengeSkipsSponsoredPushOnlyChallenge(t *testing.T) {
+	t.Parallel()
+
+	method, err := New(Config{ChainID: 42431, PrivateKey: testPrivateKey, RPC: &mockRPC{chainID: 42431}})
+	require.NoError(t, err)
+	sponsored := func(modes ...tempo.ChargeMode) *mpp.Challenge {
+		return buildChallenge(t, tempo.ChargeRequestParams{
+			Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431, FeePayer: true, SupportedModes: modes,
+		})
+	}
+	assert.False(t, method.CanHandleChallenge(sponsored(tempo.ChargeModePush)))
+	assert.True(t, method.CanHandleChallenge(sponsored(tempo.ChargeModePush, tempo.ChargeModePull)))
+	assert.True(t, method.CanHandleChallenge(sponsored()))
+
+	// A client configured to push skips every sponsored offer it would push.
+	hash, err := New(Config{ChainID: 42431, PrivateKey: testPrivateKey, RPC: &mockRPC{chainID: 42431}, CredentialType: tempo.CredentialTypeHash})
+	require.NoError(t, err)
+	assert.False(t, hash.CanHandleChallenge(sponsored(tempo.ChargeModePush, tempo.ChargeModePull)))
+	assert.False(t, hash.CanHandleChallenge(sponsored()))
+}
+
+// A Zone client keeps a sponsored push-only offer it pays from the Zone,
+// which uses no fee payer.
+func TestCanHandleChallengeKeepsSponsoredZoneChallenge(t *testing.T) {
+	t.Parallel()
+
+	method, _ := newZoneMethod(t, &zoneTestRPC{mode: "ok"}, zoneTestChainID, nil)
+	challenge := zoneTermsChallenge(t, time.Now().Add(5*time.Minute), "first", func(p *tempo.ChargeRequestParams) {
+		p.FeePayer = true
+		p.SupportedModes = []tempo.ChargeMode{tempo.ChargeModePush}
 	})
-	require.NoError(t, err)
-	challenge := buildChallenge(t, tempo.ChargeRequestParams{
-		Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431, FeePayer: true,
+	assert.True(t, method.CanHandleChallenge(challenge))
+
+	// One that expires before a new withdrawal can settle, and too soon to
+	// sponsor, is left for another offer.
+	soon := zoneTermsChallenge(t, time.Now().Add(5*time.Second), "soon", func(p *tempo.ChargeRequestParams) {
+		p.FeePayer = true
 	})
-	credential, err := method.CreateCredential(context.Background(), challenge)
-	require.NoError(t, err)
-	assert.Equal(t, string(tempo.CredentialTypeHash), credential.Payload["type"])
-	require.Len(t, rpc.sentRawTxs, 1)
-	tx, err := deserializeTestTx(rpc.sentRawTxs[0])
-	require.NoError(t, err)
-	assert.False(t, tx.AwaitingFeePayer)
-	assert.Equal(t, common.HexToAddress(testCurrency), tx.FeeToken)
+	assert.False(t, method.CanHandleChallenge(soon))
 }
 
 // Without a configured CredentialType the client pulls, and pushes when the

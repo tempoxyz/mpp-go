@@ -6,6 +6,8 @@ package paymentctx
 import (
 	"context"
 	"errors"
+
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
 // ErrSettlementPending is matched, with errors.Is, by an error a method
@@ -63,3 +65,40 @@ func RetryPending[T any](ctx context.Context, attempts int, create func() (T, er
 		pending = err
 	}
 }
+
+type authorizeKey struct{}
+
+// WithAuthorize returns ctx carrying fn, the client's spending approval for
+// the Challenge being paid, which a method that implements Authorizer calls
+// itself just before it makes a new payment. A nil fn hides any approval ctx
+// already carries, so a payment made with a context derived from another
+// payment's never runs that payment's approval.
+func WithAuthorize(ctx context.Context, fn func(context.Context) error) context.Context {
+	if fn == nil && ctx.Value(authorizeKey{}) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, authorizeKey{}, fn)
+}
+
+// Authorize runs the approval WithAuthorize set on ctx, and returns nil when
+// there is none. The approval gets ctx without itself, so a payment it makes
+// in turn is not approved by it.
+func Authorize(ctx context.Context) error {
+	if fn, ok := ctx.Value(authorizeKey{}).(func(context.Context) error); ok && fn != nil {
+		return fn(WithAuthorize(ctx, nil))
+	}
+	return nil
+}
+
+// Authorizer is implemented by a payment method that can resume a payment it
+// already made (such as a Zone withdrawal still settling), and that calls
+// Authorize before every new payment, never for a resumed one. For a
+// Challenge ResumesPayment reports it would resume, the client leaves the
+// approval to the method rather than running it before the Credential is
+// created; for any other Challenge it runs the approval itself first.
+type Authorizer interface {
+	ResumesPayment(Marker, *mpp.Challenge) bool
+}
+
+// Marker keeps Authorizer to methods in this module.
+type Marker struct{}

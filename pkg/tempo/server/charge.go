@@ -555,6 +555,12 @@ func (i *Intent) validateHash(
 	if request.MethodDetails.Memo != "" {
 		return mpp.ErrVerificationFailed("hash credentials are not accepted when methodDetails.memo is set")
 	}
+	// A sponsored charge is paid only with a transaction the fee payer
+	// co-signs (req-tempo-charge-031): a hash names a transaction the client
+	// broadcast and paid fees for itself.
+	if request.MethodDetails.FeePayer {
+		return mpp.ErrVerificationFailed("hash credentials are not accepted when methodDetails.feePayer is true")
+	}
 	if source == nil {
 		return mpp.ErrInvalidPayload("hash credential must include a source")
 	}
