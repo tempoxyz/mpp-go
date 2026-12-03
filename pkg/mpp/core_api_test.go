@@ -187,10 +187,10 @@ func TestCheckExpires(t *testing.T) {
 func TestComputeAndVerifyBodyDigest(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "sha-256=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", ComputeBodyDigest(nil))
+	assert.Equal(t, "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:", ComputeBodyDigest(nil))
 	body := []byte(`{"amount":"1"}`)
 	digest := ComputeBodyDigest(body)
-	assert.Equal(t, "sha-256=", digest[:len("sha-256=")])
+	assert.Equal(t, "sha-256=:", digest[:len("sha-256=:")])
 	assert.True(t, VerifyBodyDigest(digest, body))
 	assert.False(t, VerifyBodyDigest(digest, []byte(`{"amount":"2"}`)))
 	assert.False(t, VerifyBodyDigest("", body))

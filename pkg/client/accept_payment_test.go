@@ -82,7 +82,7 @@ func TestResolvePaymentPreferences(t *testing.T) {
 			assert.Equal(t, tt.wantHeader, header)
 			qualities := make([]float64, len(preferences))
 			for i, preference := range preferences {
-				qualities[i] = preference.quality
+				qualities[i] = preference.Quality
 			}
 			assert.Equal(t, tt.wantQuality, qualities)
 		})
@@ -100,15 +100,15 @@ func TestParseAcceptPayment(t *testing.T) {
 		{
 			name:       "single capability",
 			header:     "tempo/charge",
-			want:       []paymentPreference{{method: "tempo", intent: "charge", quality: 1, specificity: 2}},
+			want:       []paymentPreference{{Method: "tempo", Intent: "charge", Quality: 1, Specificity: 2}},
 			normalized: "tempo/charge",
 		},
 		{
 			name:   "whitespace wildcards and q-values",
 			header: " stripe/charge ; q = 0.25 , */session ; q=0 ",
 			want: []paymentPreference{
-				{method: "stripe", intent: "charge", quality: 0.25, specificity: 2},
-				{method: "*", intent: "session", quality: 0, index: 1, specificity: 1},
+				{Method: "stripe", Intent: "charge", Quality: 0.25, Specificity: 2},
+				{Method: "*", Intent: "session", Quality: 0, Index: 1, Specificity: 1},
 			},
 			normalized: "stripe/charge;q=0.25, */session;q=0",
 		},
@@ -116,9 +116,9 @@ func TestParseAcceptPayment(t *testing.T) {
 			name:   "specific opt out",
 			header: "tempo/*;q=1, tempo/charge;q=0, stripe/*;q=0.5",
 			want: []paymentPreference{
-				{method: "tempo", intent: "*", quality: 1, specificity: 1},
-				{method: "tempo", intent: "charge", quality: 0, index: 1, specificity: 2},
-				{method: "stripe", intent: "*", quality: 0.5, index: 2, specificity: 1},
+				{Method: "tempo", Intent: "*", Quality: 1, Specificity: 1},
+				{Method: "tempo", Intent: "charge", Quality: 0, Index: 1, Specificity: 2},
+				{Method: "stripe", Intent: "*", Quality: 0.5, Index: 2, Specificity: 1},
 			},
 			normalized: "tempo/*, tempo/charge;q=0, stripe/*;q=0.5",
 		},
@@ -126,15 +126,15 @@ func TestParseAcceptPayment(t *testing.T) {
 			name:   "quoted extensions and case-insensitive q",
 			header: `tempo/charge;profile="a,b;c";Q=0, stripe/charge`,
 			want: []paymentPreference{
-				{method: "tempo", intent: "charge", quality: 0, specificity: 2},
-				{method: "stripe", intent: "charge", quality: 1, index: 1, specificity: 2},
+				{Method: "tempo", Intent: "charge", Quality: 0, Specificity: 2},
+				{Method: "stripe", Intent: "charge", Quality: 1, Index: 1, Specificity: 2},
 			},
 			normalized: "tempo/charge;q=0, stripe/charge",
 		},
 		{
 			name:       "custom HTTP tokens",
 			header:     "Custom/pre_authorize",
-			want:       []paymentPreference{{method: "Custom", intent: "pre_authorize", quality: 1, specificity: 2}},
+			want:       []paymentPreference{{Method: "Custom", Intent: "pre_authorize", Quality: 1, Specificity: 2}},
 			normalized: "Custom/pre_authorize",
 		},
 		{name: "empty", header: "", wantErr: true},
@@ -145,7 +145,11 @@ func TestParseAcceptPayment(t *testing.T) {
 		{name: "missing parameter value", header: "tempo/charge;q", wantErr: true},
 		{name: "invalid parameter name", header: "tempo/charge;bad name=value", wantErr: true},
 		{name: "unterminated quote", header: `tempo/charge;profile="unterminated`, wantErr: true},
-		{name: "trailing comma", header: "tempo/charge,", wantErr: true},
+		{
+			name: "trailing comma", header: "tempo/charge,",
+			want:       []paymentPreference{{Method: "tempo", Intent: "charge", Quality: 1, Specificity: 2}},
+			normalized: "tempo/charge",
+		},
 		{name: "conflicting duplicate q", header: "tempo/charge;q=0;q=1", wantErr: true},
 	}
 
@@ -159,45 +163,6 @@ func TestParseAcceptPayment(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 			assert.Equal(t, tt.normalized, serializeAcceptPayment(got))
-		})
-	}
-}
-
-func TestSplitHeaderList(t *testing.T) {
-	tests := []struct {
-		name    string
-		header  string
-		want    []string
-		wantErr bool
-	}{
-		{
-			name:   "simple list",
-			header: "tempo/charge, stripe/charge",
-			want:   []string{"tempo/charge", "stripe/charge"},
-		},
-		{
-			name:   "quoted comma and semicolon",
-			header: `tempo/charge;profile="a,b;c", stripe/charge`,
-			want:   []string{`tempo/charge;profile="a,b;c"`, "stripe/charge"},
-		},
-		{
-			name:   "escaped quote before comma",
-			header: `tempo/charge;profile="a\",b", stripe/charge`,
-			want:   []string{`tempo/charge;profile="a\",b"`, "stripe/charge"},
-		},
-		{name: "unterminated quote", header: `tempo/charge;profile="a,b`, wantErr: true},
-		{name: "dangling quoted escape", header: `tempo/charge;profile="a\`, wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := splitHeaderList(tt.header)
-			if tt.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -224,7 +189,7 @@ func TestBestPaymentPreference(t *testing.T) {
 			preference, ok := bestPaymentPreference(&mpp.Challenge{Method: tt.method, Intent: tt.intent}, preferences)
 			assert.Equal(t, tt.wantMatch, ok)
 			if ok {
-				assert.Equal(t, tt.want, preference.quality)
+				assert.Equal(t, tt.want, preference.Quality)
 			}
 		})
 	}
@@ -606,7 +571,7 @@ func TestTransportPrepareRequest(t *testing.T) {
 			preference, ok := bestPaymentPreference(&mpp.Challenge{Method: "tempo", Intent: "charge"}, preferences)
 			assert.Equal(t, tt.wantMatch, ok)
 			if ok {
-				assert.Equal(t, tt.wantQuality, preference.quality)
+				assert.Equal(t, tt.wantQuality, preference.Quality)
 			}
 		})
 	}

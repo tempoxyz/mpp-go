@@ -9,7 +9,14 @@ import (
 func TestComputeBodyDigest_Known(t *testing.T) {
 	// SHA-256 of "hello" = LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=, in
 	// standard (not URL-safe) base64.
-	assert.Equal(t, "sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=", ComputeBodyDigest([]byte("hello")))
+	assert.Equal(t, "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:", ComputeBodyDigest([]byte("hello")))
+}
+
+func TestVerifyBodyDigestWithoutColons(t *testing.T) {
+	// Earlier releases and other SDKs issue the digest without the Byte
+	// Sequence colons; verification keeps accepting it.
+	assert.True(t, VerifyBodyDigest("sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=", []byte("hello")))
+	assert.False(t, VerifyBodyDigest("sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=", []byte("changed")))
 }
 
 func TestVerifyBodyDigest(t *testing.T) {

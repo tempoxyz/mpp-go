@@ -235,7 +235,9 @@ func setPaymentReceiptForStatus(header http.Header, status int, receipt string) 
 // Realm (the realm its ID binds):
 //
 //   - err nil: the initial 402 Payment Required offering challenges, with
-//     Cache-Control: no-store. Without challenges it is a 500 internal
+//     Cache-Control: no-store and an application/problem+json
+//     payment-required body (mpp.ErrPaymentRequired for the first
+//     challenge's description). Without challenges it is a 500 internal
 //     payment error, since the server issued no offers.
 //   - err non-nil: err as RFC 9457 application/problem+json. A PaymentError
 //     is written with its own status; any other error is a 500 internal
@@ -259,8 +261,9 @@ func WritePaymentResponse(w http.ResponseWriter, err error, challenges ...*mpp.C
 			return
 		}
 		setAuthenticateHeaders(w.Header(), headers)
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusPaymentRequired)
+		// The 402 carries a payment-required problem as its body, as mppx
+		// sends it, so a client that reads only the body learns why.
+		writeProblem(w, mpp.ErrPaymentRequired(challenges[0].Realm, challenges[0].Description))
 		return
 	}
 	if len(challenges) > 0 && !IsPaymentOutcomeUnknown(err) {

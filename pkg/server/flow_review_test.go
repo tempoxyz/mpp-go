@@ -38,7 +38,7 @@ func TestChargeRequestServeHTTPSetsReceiptBeforeResource(t *testing.T) {
 	unpaid := httptest.NewRecorder()
 	handler.ServeHTTP(unpaid, httptest.NewRequest(http.MethodGet, "/premium", nil))
 	require.Equal(t, http.StatusPaymentRequired, unpaid.Code)
-	assert.Empty(t, unpaid.Body.String())
+	assert.Contains(t, unpaid.Body.String(), string(mpp.ErrorTypePaymentRequired))
 	challenge, err := mpp.ParseChallenge(unpaid.Header().Get(mpp.HeaderWWWAuthenticate))
 	require.NoError(t, err)
 

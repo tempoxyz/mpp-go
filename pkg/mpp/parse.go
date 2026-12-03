@@ -798,12 +798,9 @@ func receiptFromFields(data map[string]any) (*Receipt, error) {
 	if tsRaw == "" {
 		return nil, fmt.Errorf("mpp: receipt missing timestamp")
 	}
-	ts, err := time.Parse(time.RFC3339Nano, strings.Replace(tsRaw, "Z", "+00:00", 1))
+	ts, err := parseReceiptTimestamp(tsRaw)
 	if err != nil {
-		ts, err = time.Parse(time.RFC3339, tsRaw)
-		if err != nil {
-			return nil, fmt.Errorf("mpp: invalid receipt timestamp: %w", err)
-		}
+		return nil, fmt.Errorf("mpp: invalid receipt timestamp: %w", err)
 	}
 
 	var externalID string
@@ -855,6 +852,7 @@ func receiptFromFields(data map[string]any) (*Receipt, error) {
 		Extensions:          extensions,
 		emptyExternalID:     emptyExternalID,
 		emptySubscriptionID: emptySubscriptionID,
+		rawTimestamp:        tsRaw,
 	}, nil
 }
 
@@ -934,11 +932,39 @@ func FormatReceiptWithError(r *Receipt) (string, error) {
 	return header, nil
 }
 
+// receiptTimestamp returns the RFC 3339 timestamp a Payment-Receipt carries
+// for r. A parsed receipt keeps the text it was given while Timestamp still
+// holds that instant, as mppx keeps a method's timestamp string. Otherwise a
+// whole second is written without a fraction ("2026-01-01T00:00:00Z") and
+// any other instant with milliseconds ("2026-01-01T00:00:00.123Z"), the
+// form of JavaScript's Date.toISOString that mppx methods use.
+func receiptTimestamp(r *Receipt) string {
+	if r.rawTimestamp != "" {
+		if ts, err := parseReceiptTimestamp(r.rawTimestamp); err == nil && ts.Equal(r.Timestamp) {
+			return r.rawTimestamp
+		}
+	}
+	ts := r.Timestamp.UTC()
+	if ts.Nanosecond() == 0 {
+		return ts.Format("2006-01-02T15:04:05Z")
+	}
+	return ts.Format("2006-01-02T15:04:05.000Z")
+}
+
+// parseReceiptTimestamp parses a Payment-Receipt timestamp (RFC 3339).
+func parseReceiptTimestamp(raw string) (time.Time, error) {
+	ts, err := time.Parse(time.RFC3339Nano, strings.Replace(raw, "Z", "+00:00", 1))
+	if err != nil {
+		return time.Parse(time.RFC3339, raw)
+	}
+	return ts, nil
+}
+
 // receiptFields returns the canonical Payment-Receipt JSON fields of r.
 func receiptFields(r *Receipt) map[string]any {
 	data := map[string]any{
 		"status":    r.Status,
-		"timestamp": r.Timestamp.UTC().Format("2006-01-02T15:04:05.000Z"),
+		"timestamp": receiptTimestamp(r),
 		"reference": r.Reference,
 	}
 	if r.Method != "" {

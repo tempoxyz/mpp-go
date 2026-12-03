@@ -20,6 +20,7 @@ import (
 	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/bodydigest"
 	"github.com/tempoxyz/mpp-go/pkg/internal/challengemeta"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
 	"github.com/tempoxyz/mpp-go/pkg/internal/tempoproof"
@@ -489,7 +490,7 @@ func zoneWithdrawalTerms(challenge *mpp.Challenge, zoneID uint32) string {
 		}
 	}
 	encoded, err := json.Marshal(map[string]any{
-		"digest":  challenge.Digest,
+		"digest":  bodydigest.Normalize(challenge.Digest),
 		"intent":  challenge.Intent,
 		"meta":    meta,
 		"method":  challenge.Method,
