@@ -519,6 +519,16 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 			return nil, fmt.Errorf("tempo client: challenge sets methodDetails.memo but does not allow pull mode")
 		}
 	}
+	// Servers refuse hash credentials for a sponsored charge
+	// (req-tempo-charge-031), so never push and pay into a rejection.
+	if request.MethodDetails.FeePayer {
+		if credentialType == tempo.CredentialTypeHash {
+			return nil, fmt.Errorf("tempo client: hash (push) credentials are not supported for a challenge with methodDetails.feePayer")
+		}
+		if !request.Allows(tempo.CredentialTypeTransaction) {
+			return nil, fmt.Errorf("tempo client: challenge sets methodDetails.feePayer but does not allow pull mode")
+		}
+	}
 	if !request.Allows(credentialType) {
 		return nil, fmt.Errorf("tempo client: credential type %q is not allowed for this challenge", credentialType)
 	}
@@ -776,12 +786,49 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	if request.Amount != "0" && request.MethodDetails.Memo != "" && !request.Allows(tempo.CredentialTypeTransaction) {
 		return false
 	}
+	// Likewise a sponsored charge is paid only with a transaction credential
+	// (req-tempo-charge-031), or from a Zone, whose withdrawal uses no fee
+	// payer: skip one this method would answer by push, so a transport can
+	// pay another offer.
+	if request.Amount != "0" && request.MethodDetails.FeePayer {
+		if m.mayPayFromZone(challenge, request) {
+			return true
+		}
+		if !request.Allows(tempo.CredentialTypeTransaction) || m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
+			return false
+		}
+	}
 	if !request.MethodDetails.FeePayer || request.Amount == "0" ||
 		m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
 		return true
 	}
 	_, err = sponsoredValidBefore(challenge.Expires, m.clock())
 	return !errors.Is(err, ErrSponsoredChallengeExpiresTooSoon)
+}
+
+// mayPayFromZone reports whether createCredential would pay challenge from
+// the configured Zone, as paysFromZone decides without reading the chain: it
+// resumes an outstanding withdrawal, or a new one can settle before expiry.
+func (m *Method) mayPayFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest) bool {
+	if m.zone == nil || request.Amount == "0" {
+		return false
+	}
+	if m.credentialType != "" && m.credentialType != tempo.CredentialTypeHash {
+		return false
+	}
+	if chainID := request.MethodDetails.ChainID; chainID != nil && *chainID != m.zone.parentChainID {
+		return false
+	}
+	if request.MethodDetails.Memo != "" ||
+		!request.Allows(tempo.CredentialTypeZone) ||
+		!tempo.ZoneAccepted(request.MethodDetails.Zones, m.zone.id) ||
+		len(request.MethodDetails.Splits) > 0 {
+		return false
+	}
+	if _, withdrawal, err := m.findZoneWithdrawal(challenge); withdrawal != nil || err != nil {
+		return true
+	}
+	return !m.expired(challenge.Expires) && m.settlesBeforeExpiry(challenge.Expires)
 }
 
 // resolveCredentialType returns the credential type to pay request with:
@@ -792,8 +839,9 @@ func (m *Method) resolveCredentialType(request tempo.ChargeRequest) tempo.Creden
 	if m.credentialType != "" {
 		return m.credentialType
 	}
-	// A challenge with methodDetails.memo is paid only by pull.
-	if request.MethodDetails.Memo != "" || request.Allows(tempo.CredentialTypeTransaction) {
+	// A challenge with methodDetails.memo or methodDetails.feePayer is paid
+	// only by pull.
+	if request.MethodDetails.Memo != "" || request.MethodDetails.FeePayer || request.Allows(tempo.CredentialTypeTransaction) {
 		return tempo.CredentialTypeTransaction
 	}
 	if request.MethodDetails.SupportedModes[0] == tempo.ChargeModePush {

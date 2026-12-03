@@ -4,6 +4,7 @@ package chargeserver
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -160,6 +161,13 @@ func (m *Method) BuildChargeRequest(params mppserver.ChargeParams) (map[string]a
 			return nil, err
 		}
 	}
+	// Only a pull (transaction) credential is sponsored, and servers refuse
+	// hash credentials for a sponsored charge (req-tempo-charge-031), so a
+	// push-only route never advertises sponsorship: its clients broadcast and
+	// pay fees themselves.
+	if feePayer && isPushOnly(modes) {
+		feePayer = false
+	}
 	zones := params.Zones
 	if zones == nil {
 		zones = m.zones
@@ -258,6 +266,12 @@ func modesWithoutPush(modes []tempo.ChargeMode) ([]tempo.ChargeMode, error) {
 		return nil, fmt.Errorf("tempo server: ChargeParams.Memo cannot be combined with push-only SupportedModes; push (hash) credentials need the Challenge's attribution memo, so allow pull mode or leave Memo empty")
 	}
 	return pull, nil
+}
+
+// isPushOnly reports whether modes allow push (hash) credentials and not
+// pull (transaction) credentials. Empty modes allow both.
+func isPushOnly(modes []tempo.ChargeMode) bool {
+	return len(modes) > 0 && !slices.Contains(modes, tempo.ChargeModePull)
 }
 
 func resolvedModes(requestModes, defaultModes []tempo.ChargeMode) []tempo.ChargeMode {
