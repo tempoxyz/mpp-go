@@ -61,7 +61,7 @@ func resolvePaymentPreferences(methods []Method, configured PaymentPreferences) 
 }
 
 func parseAcceptPayment(header string) ([]paymentPreference, error) {
-	return acceptpayment.Parse(header)
+	return acceptpayment.ParseClient(header)
 }
 
 func bestPaymentPreference(challenge *mpp.Challenge, preferences []paymentPreference) (paymentPreference, bool) {

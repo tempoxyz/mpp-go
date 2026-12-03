@@ -533,6 +533,17 @@ func TestTransportPrepareRequest(t *testing.T) {
 			wantSameInput: true,
 		},
 		{
+			name:          "explicit header past 64 entries keeps its opt-outs",
+			methods:       []Method{tempo},
+			configured:    PaymentPreferences{"tempo/charge": 1},
+			explicit:      strings.Repeat("stripe/charge, ", 64) + "tempo/charge;q=0",
+			hasExplicit:   true,
+			wantHeader:    strings.Repeat("stripe/charge, ", 64) + "tempo/charge;q=0",
+			wantQuality:   0,
+			wantMatch:     true,
+			wantSameInput: true,
+		},
+		{
 			name:          "no capabilities leaves request unchanged",
 			wantSameInput: true,
 		},
