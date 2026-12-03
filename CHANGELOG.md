@@ -1,5 +1,25 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.12.0`
+
+### Minor Changes
+
+- Changed the output format of `ComputeBodyDigest` to RFC 9530's `sha-256=:<base64>:`; verification still accepted the old colonless form. Unpaid 402 responses gained an `application/problem+json` body, and receipts preserved parsed timestamps and omitted milliseconds for whole-second timestamps.
+- Before you upgrade any replica to this release, run 0.8.0 or later on every replica: 0.7.0 and earlier rejected the new digests. (by @brendanjryan, [#353](https://github.com/tempoxyz/mpp-go/pull/353))
+
+### Patch Changes
+
+- Fixed `ParseChallenge` to reject unquoted auth-param values that are empty or not tokens, as mppx does. (by @brendanjryan, [#342](https://github.com/tempoxyz/mpp-go/pull/342))
+- Added client spending options that work with any payment method, as mppx's `maxPayment` and `authorize`: `client.WithMaxPayment` caps each payment per network and asset, and `client.WithAuthorize` approves each payment from its `Requirement`, both before any Credential is created; a refusal fails with `*client.PaymentLimitExceededError` or the hook's error. (by @brendanjryan, [#356](https://github.com/tempoxyz/mpp-go/pull/356))
+- Updated the Dependabot auto-merge workflow to the current shared mpp-tools workflow. (by @brendanjryan, [#352](https://github.com/tempoxyz/mpp-go/pull/352))
+- Tempo charge servers rejected hash (push) credentials for a challenge with `methodDetails.feePayer` true and stopped advertising sponsorship on push-only routes; the Tempo client stopped pushing for a sponsored challenge, and still paid one from a Zone.
+- Before upgrading, drain outstanding sponsored Challenges: wait past their expiry, plus `ZoneCredentialGrace` on routes that accept Zones. An upgraded server rejects a hash credential for a sponsored Challenge an older server issued, and on a sponsored push-only route also a Zone credential (its Challenge no longer matches the route), after the payer has already sent its transfer or withdrawal. Upgrading every replica at once does not avoid this. (by @brendanjryan, [#357](https://github.com/tempoxyz/mpp-go/pull/357))
+- Linked the package documentation to mpp.dev/sdk/go. (by @brendanjryan, [#349](https://github.com/tempoxyz/mpp-go/pull/349))
+- Linked the client, server and tempo package docs to mpp.dev/sdk/go. (by @brendanjryan, [#350](https://github.com/tempoxyz/mpp-go/pull/350))
+- Fixed Tempo charge servers to accept a push (hash) payment batched with payments for other challenges of the same realm, counting a split without this challenge's attribution memo only when the source's transfers pay no other challenge. Fixed Tempo charge clients to pay a challenge with `methodDetails.memo` by pull and to refuse a hash or Zone payment for it. (by @brendanjryan, [#347](https://github.com/tempoxyz/mpp-go/pull/347))
+- Added `server.WithPreviousSecretKeys` (and `VerifyParams.PreviousSecretKeys`) so Challenges issued before a secret rotation still verify, as mppx's secret key list does. Added HTTPS-only mode, mppx's `requireHttps`: `server.WithRequireHTTPS` answers plain-HTTP payment requests with 400 and no Challenge, `client.WithRequireHTTPS` refuses to pay for a non-HTTPS, non-loopback URL with `client.ErrHTTPSRequired`, and both default to the `MPP_REQUIRE_HTTPS` environment variable. (by @brendanjryan, [#355](https://github.com/tempoxyz/mpp-go/pull/355))
+- Servers now order their 402 offers by the request's `Accept-Payment` q-values and drop offers it gives `q=0` or does not match, as mppx does; a missing or malformed header, or one that accepts no offer, still returns every offer in server order. (by @brendanjryan, [#354](https://github.com/tempoxyz/mpp-go/pull/354))
+
 ## `github.com/tempoxyz/mpp-go@0.11.0`
 
 ### Minor Changes
