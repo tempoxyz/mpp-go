@@ -165,6 +165,7 @@ func TestPushOnlyChargeIsNotSponsored(t *testing.T) {
 		{name: "push only", modes: []tempo.ChargeMode{tempo.ChargeModePush}, want: false},
 		{name: "push and pull", modes: []tempo.ChargeMode{tempo.ChargeModePush, tempo.ChargeModePull}, want: true},
 		{name: "default modes", want: true},
+		{name: "pull only", modes: []tempo.ChargeMode{tempo.ChargeModePull}, want: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -174,8 +175,10 @@ func TestPushOnlyChargeIsNotSponsored(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, request.MethodDetails.FeePayer)
 			if tt.want {
-				// A sponsored route never advertises push.
-				assert.Equal(t, []tempo.ChargeMode{tempo.ChargeModePull}, request.MethodDetails.SupportedModes)
+				// A sponsored route keeps its configured modes, as in mppx, so a
+				// Challenge issued before this server was upgraded still matches
+				// the route; clients pull for a sponsored Challenge.
+				assert.Equal(t, tt.modes, request.MethodDetails.SupportedModes)
 			}
 		})
 	}

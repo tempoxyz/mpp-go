@@ -172,16 +172,6 @@ func (m *Method) BuildChargeRequest(params mppserver.ChargeParams) (map[string]a
 	if zones == nil {
 		zones = m.zones
 	}
-	// A sponsored route that takes both never advertises push either: a
-	// client that pushed would broadcast before the server refuses its hash
-	// credential. Push stays when Zones are accepted, since a zone credential
-	// is a push payment and uses no fee payer.
-	if feePayer && (zones == nil || (!zones.Any && len(zones.IDs) == 0)) {
-		modes, err = modesWithoutPush(modes)
-		if err != nil {
-			return nil, err
-		}
-	}
 	request, err := tempo.NormalizeChargeRequest(tempo.ChargeRequestParams{
 		Amount:         params.Amount,
 		Currency:       currency,
