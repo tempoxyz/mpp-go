@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.12.1`
+
+### Patch Changes
+
+- Added `PaymentError.WithRetryAfter`, so servers can send a `Retry-After` header telling clients when to retry a temporary payment failure. (by @brendanjryan, [#351](https://github.com/tempoxyz/mpp-go/pull/351))
+
 ## `github.com/tempoxyz/mpp-go@0.12.0`
 
 ### Minor Changes
