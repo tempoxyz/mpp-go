@@ -791,7 +791,7 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	// payer: skip one this method would answer by push, so a transport can
 	// pay another offer.
 	if request.Amount != "0" && request.MethodDetails.FeePayer {
-		if m.mayPayFromZone(request) {
+		if m.mayPayFromZone(challenge, request) {
 			return true
 		}
 		if !request.Allows(tempo.CredentialTypeTransaction) || m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
@@ -806,10 +806,10 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	return !errors.Is(err, ErrSponsoredChallengeExpiresTooSoon)
 }
 
-// mayPayFromZone reports whether createCredential would pay request from the
-// configured Zone, as paysFromZone decides before it reads the chain and any
-// outstanding withdrawal.
-func (m *Method) mayPayFromZone(request tempo.ChargeRequest) bool {
+// mayPayFromZone reports whether createCredential would pay challenge from
+// the configured Zone, as paysFromZone decides without reading the chain: it
+// resumes an outstanding withdrawal, or a new one can settle before expiry.
+func (m *Method) mayPayFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest) bool {
 	if m.zone == nil || request.Amount == "0" {
 		return false
 	}
@@ -819,10 +819,16 @@ func (m *Method) mayPayFromZone(request tempo.ChargeRequest) bool {
 	if chainID := request.MethodDetails.ChainID; chainID != nil && *chainID != m.zone.parentChainID {
 		return false
 	}
-	return request.MethodDetails.Memo == "" &&
-		request.Allows(tempo.CredentialTypeZone) &&
-		tempo.ZoneAccepted(request.MethodDetails.Zones, m.zone.id) &&
-		len(request.MethodDetails.Splits) == 0
+	if request.MethodDetails.Memo != "" ||
+		!request.Allows(tempo.CredentialTypeZone) ||
+		!tempo.ZoneAccepted(request.MethodDetails.Zones, m.zone.id) ||
+		len(request.MethodDetails.Splits) > 0 {
+		return false
+	}
+	if _, withdrawal, err := m.findZoneWithdrawal(challenge); withdrawal != nil || err != nil {
+		return true
+	}
+	return !m.expired(challenge.Expires) && m.settlesBeforeExpiry(challenge.Expires)
 }
 
 // resolveCredentialType returns the credential type to pay request with:

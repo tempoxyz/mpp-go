@@ -753,6 +753,13 @@ func TestCanHandleChallengeKeepsSponsoredZoneChallenge(t *testing.T) {
 		p.SupportedModes = []tempo.ChargeMode{tempo.ChargeModePush}
 	})
 	assert.True(t, method.CanHandleChallenge(challenge))
+
+	// One that expires before a new withdrawal can settle, and too soon to
+	// sponsor, is left for another offer.
+	soon := zoneTermsChallenge(t, time.Now().Add(5*time.Second), "soon", func(p *tempo.ChargeRequestParams) {
+		p.FeePayer = true
+	})
+	assert.False(t, method.CanHandleChallenge(soon))
 }
 
 // Without a configured CredentialType the client pulls, and pushes when the
