@@ -298,6 +298,11 @@ func ParseChallenge(header string) (*Challenge, error) {
 	}
 
 	expires := params["expires"]
+	if expires != "" {
+		if _, err := ParseExpires(expires); err != nil {
+			return nil, fmt.Errorf("mpp: invalid expires: %w", err)
+		}
+	}
 	digest := params["digest"]
 	description := params["description"]
 	rawHeader, hasHeader := params["header"]
@@ -439,6 +444,12 @@ func formatAuthenticate(c *Challenge, realm string, strict bool) (string, error)
 	} {
 		if err := add(param.key, param.value, param.required); err != nil {
 			return "", err
+		}
+	}
+
+	if strict && c.Expires != "" {
+		if _, err := ParseExpires(c.Expires); err != nil {
+			return "", fmt.Errorf("mpp: invalid expires: %w", err)
 		}
 	}
 

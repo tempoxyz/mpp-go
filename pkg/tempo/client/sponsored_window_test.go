@@ -152,14 +152,18 @@ func TestCreateCredentialUnsponsoredShortChallengeStillSigns(t *testing.T) {
 		Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431,
 	})
 	require.NoError(t, err)
-	challenge := mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request.Map(), mpp.WithExpires(mpp.ExpiresIn(10*time.Second)))
+	expires := mpp.ExpiresIn(10 * time.Second)
+	challenge := mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request.Map(), mpp.WithExpires(expires))
 
 	credential, err := method.CreateCredential(context.Background(), challenge)
 	require.NoError(t, err)
 	signature, _ := credential.Payload["signature"].(string)
 	tx, err := deserializeTestTx(signature)
 	require.NoError(t, err)
-	require.Zero(t, tx.ValidBefore)
+	expiry, err := mpp.ParseExpires(expires)
+	require.NoError(t, err)
+	require.NotZero(t, tx.ValidBefore)
+	require.LessOrEqual(t, tx.ValidBefore, uint64(expiry.Unix()+1))
 }
 
 // fakeClock is a manually advanced clock for sponsored validity tests.
