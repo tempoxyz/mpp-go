@@ -430,7 +430,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			return nil, err
 		}
-		retry.Header.Set(selected.challenge.CredentialHeader(), authorization)
+		setPaymentCredential(retry.Header, selected.challenge.CredentialHeader(), authorization)
 		request = retry
 		sentCredential = key
 		sent, sentChallenge, sentCred = true, selected.challenge, cred
@@ -485,6 +485,70 @@ func (e *PaymentOutcomeUnknownError) Unwrap() error { return e.Err }
 func (e *PaymentOutcomeUnknownError) Timeout() bool {
 	var timeout interface{ Timeout() bool }
 	return errors.As(e.Err, &timeout) && timeout.Timeout()
+}
+
+// setPaymentCredential attaches a Payment credential to the field name, as
+// mppx's setCredentialHeader does. It first drops the Payment members of
+// Authorization and Payment-Authorization (field names in any case), so a
+// retry never carries a stale credential in the field the new Challenge does
+// not select. Other members, such as an application's Bearer token, are kept.
+func setPaymentCredential(header http.Header, name, value string) {
+	for key, values := range header {
+		if !strings.EqualFold(key, mpp.HeaderAuthorization) && !strings.EqualFold(key, mpp.HeaderPaymentAuthorization) {
+			continue
+		}
+		var kept []string
+		changed := false
+		for _, v := range values {
+			rest, removed := withoutPaymentMembers(v)
+			if !removed {
+				kept = append(kept, v)
+				continue
+			}
+			changed = true
+			if rest != "" {
+				kept = append(kept, rest)
+			}
+		}
+		if !changed {
+			continue
+		}
+		if len(kept) == 0 {
+			delete(header, key)
+		} else {
+			header[key] = kept
+		}
+	}
+	header.Set(name, value)
+}
+
+// withoutPaymentMembers removes the Payment members of a credential field
+// value, matched as servers match them (comma-separated, scheme compared case
+// insensitively). removed reports whether the value held any.
+func withoutPaymentMembers(value string) (rest string, removed bool) {
+	members := strings.Split(value, ",")
+	kept := make([]string, 0, len(members))
+	for _, member := range members {
+		member = strings.Trim(member, " \t")
+		if isPaymentMember(member) {
+			removed = true
+			continue
+		}
+		if member != "" {
+			kept = append(kept, member)
+		}
+	}
+	if !removed {
+		return value, false
+	}
+	return strings.Join(kept, ", "), true
+}
+
+// isPaymentMember reports whether member uses the Payment scheme.
+func isPaymentMember(member string) bool {
+	n := len(mpp.SchemePayment)
+	return len(member) >= n && strings.EqualFold(member[:n], mpp.SchemePayment) &&
+		(len(member) == n || member[n] == ' ' || member[n] == '\t')
 }
 
 // callerCredential reports whether header carries a Payment credential the
