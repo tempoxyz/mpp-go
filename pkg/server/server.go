@@ -517,6 +517,10 @@ type ChargeResult struct {
 
 	// err is the error returned with this result, written by ServeHTTP.
 	err error
+	// recovered is set when Receipt is that of an earlier settlement of the
+	// same Credential for the same request: no new payment happened, so
+	// PaymentSucceeded is not called again.
+	recovered bool
 }
 
 // IsChallenge returns true if the result is a 402 challenge. A nil result is
@@ -712,6 +716,7 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		Challenge:  result.Challenge,
 		Credential: result.Credential,
 		Receipt:    result.Receipt,
+		recovered:  result.recovered,
 	}
 	if result.Challenge != nil {
 		challenges, offerErr := chargeOfferChallenges(ctx, verifyParams, requests, selected, result.Challenge)

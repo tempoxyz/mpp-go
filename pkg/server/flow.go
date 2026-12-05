@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/acceptpayment"
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -80,7 +81,24 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 			f.acceptPayment, _ = acceptpayment.Parse(header)
 		}
 	}
-	return f.run(r.Context(), credential, source, ScopeFromHTTPRequest(r, ""), body)
+	// The request a payment pays for, so that the same Credential sent
+	// again for it can recover the payment (see paymentreplay.Applies).
+	ctx := paymentreplay.WithRequest(r.Context(), paymentreplay.Request{Method: r.Method, URL: requestURL(r)})
+	return f.run(ctx, credential, source, ScopeFromHTTPRequest(r, ""), body)
+}
+
+// requestURL identifies the resource r requests: its host and request target
+// (path and query).
+func requestURL(r *http.Request) string {
+	host := r.Host
+	target := r.RequestURI
+	if r.URL != nil {
+		if host == "" {
+			host = r.URL.Host
+		}
+		target = r.URL.RequestURI()
+	}
+	return strings.ToLower(host) + target
 }
 
 // requiresHTTPS reports whether any offer's Mpp is in HTTPS-only mode.
