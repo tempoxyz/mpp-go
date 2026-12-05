@@ -19,7 +19,8 @@ type VerifyParams struct {
 	// DisableChallengeNonce issues Challenges without the random, HMAC-bound
 	// _mpp_nonce that by default makes every issued Challenge unique.
 	// Verification accepts Challenges with and without a nonce either way.
-	// Mpp.Charge sets it for a handler created WithChallengeNonce(false).
+	// Mpp.Charge sets it for a handler created WithChallengeNonce(false). See
+	// WithChallengeNonce for the credentials Tempo charge then rejects.
 	DisableChallengeNonce bool
 	// Authorization is the incoming Authorization header value.
 	Authorization string
