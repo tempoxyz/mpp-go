@@ -498,6 +498,13 @@ func (i *Intent) validateCredential(
 		}
 		return nil, mpp.ErrInvalidPayload(fmt.Sprintf("credential type %q is not allowed for this challenge", payload.Type))
 	}
+	// Push (hash, zone) and proof credentials are bound only to the challenge
+	// ID. Without a per-issuance nonce every requester of the route holds that
+	// ID and could redeem someone else's payment, so, as in mppx, only pull
+	// (transaction) credentials are accepted for such a challenge.
+	if payload.Type != tempo.CredentialTypeTransaction && !hasChallengeNonce(credential.Challenge) {
+		return nil, mpp.ErrInvalidChallenge(credential.Challenge.ID, fmt.Sprintf("%s credentials need a challenge with a nonce", payload.Type))
+	}
 	if payload.Type == tempo.CredentialTypeZone {
 		// Check what the challenge allows before any RPC, as mppx does.
 		if !tempo.ZoneAccepted(request.MethodDetails.Zones, payload.ZoneID) {
@@ -697,7 +704,9 @@ func (i *Intent) validateZone(
 	}
 	memo := hexutil.Encode(withdrawal.Memo[:])
 	if !tempo.VerifyAttributionServer(memo, credential.Challenge.Realm) || !tempo.VerifyAttributionChallenge(memo, credential.Challenge.ID) {
-		return mpp.ErrCredentialReplayed("memo is not bound to this challenge")
+		// As in mppx, a push payment without this challenge's attribution memo
+		// fails verification.
+		return mpp.ErrVerificationFailed("memo is not bound to this challenge")
 	}
 	// The withdrawal's attribution memo names this challenge, so no other
 	// challenge accepts it and its replay key may expire with the challenge.
@@ -2187,6 +2196,18 @@ func matchTransfers(actual []decodedTransfer, expected []expectedTransfer, realm
 		}
 	}
 	return true
+}
+
+// hasChallengeNonce reports whether a credential's challenge carries a
+// per-issuance nonce (challengemeta.NonceKey, or the legacy
+// challengemeta.LegacyNonceKey) in the opaque metadata its HMAC covers, as
+// mppx's ChallengeMeta.hasNonce.
+func hasChallengeNonce(challenge mpp.ChallengeEcho) bool {
+	_, ok := challenge.Opaque[challengemeta.NonceKey]
+	if !ok {
+		_, ok = challenge.Opaque[challengemeta.LegacyNonceKey]
+	}
+	return ok
 }
 
 // errPushMemoNotBound rejects a push payment whose transfer carries an

@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -31,7 +29,7 @@ type relayCall struct {
 }
 
 func relayTestCredential(payload map[string]any) *mpp.Credential {
-	challenge := mpptest.NewChallenge(
+	challenge := nonceChallenge(
 		"test-secret-key-minimum-32-byte-secret",
 		"api.example.com",
 		tempo.MethodName,

@@ -350,6 +350,14 @@ challenge collisions; they do not make leaked complete credentials safe.
 Low-level challenge constructors remain deterministic, so custom issuance must
 supply its own unique, authenticated context.
 
+Tempo charge accepts push (hash, Zone) and proof credentials only for a
+Challenge whose opaque metadata carries `_mpp_nonce` (or the legacy
+`_mppx_nonce`), and accepts pull (transaction) credentials either way, as
+mppx does. `Mpp.Charge` and `VerifyOrChallenge` add the nonce. If you build
+Tempo charge Challenges with `mpp.NewChallengeWithError`, add 16 random bytes,
+base64url without padding, under `_mpp_nonce` with `mpp.WithMeta`, or offer
+only pull mode; zero-amount charges, paid only with a proof, need the nonce.
+
 Verification accepts Challenges with `_mpp_nonce`, with the legacy
 `_mppx_nonce` that earlier mpp-go releases issued, and with no nonce, so
 existing Challenges remain valid until their original expiry. Turn issuance off

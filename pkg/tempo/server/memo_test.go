@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
@@ -424,7 +423,7 @@ func testPullSettledHashCannotPayAnotherChallengeAsPush(t *testing.T, feePayer b
 		transferLog(request.Currency, sender, request.Recipient, amount, ""),
 		transferLog(request.Currency, sender, request.Recipient, amount, serverMemo),
 	}}
-	other := mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, pushRequest.Map(),
+	other := nonceChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, pushRequest.Map(),
 		mpp.WithExpires(mpp.ExpiresIn(10*time.Minute)))
 	require.NotEqual(t, pull.Challenge.ID, other.ID)
 	push := other.NewCredential(
