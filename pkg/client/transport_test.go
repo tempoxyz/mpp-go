@@ -402,11 +402,10 @@ func TestTransport_RoundTrip_402ExpiredChallenge(t *testing.T) {
 func TestTransport_RoundTrip_402UnparseableExpiresIsSkipped(t *testing.T) {
 	// A challenge whose expires cannot be parsed must not be paid: the issuing
 	// server would itself reject the resulting credential.
-	challenge := mpptest.NewChallenge("secret", "realm", "tempo", "payment", nil,
-		mpp.WithExpires("not-a-timestamp"))
+	challenge := mpptest.NewChallenge("secret", "realm", "tempo", "payment", nil)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenge))
+		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenge)+`, expires="not-a-timestamp"`)
 		w.WriteHeader(http.StatusPaymentRequired)
 		w.Write([]byte("bad expires"))
 	}))
