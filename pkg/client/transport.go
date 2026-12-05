@@ -491,7 +491,8 @@ func (e *PaymentOutcomeUnknownError) Timeout() bool {
 // mppx's setCredentialHeader does. It first drops the Payment members of
 // Authorization and Payment-Authorization (field names in any case), so a
 // retry never carries a stale credential in the field the new Challenge does
-// not select. Other members, such as an application's Bearer token, are kept.
+// not select; that field's other members, such as an application's Bearer
+// token, are kept. The selected field is replaced by the new credential.
 func setPaymentCredential(header http.Header, name, value string) {
 	for key, values := range header {
 		if !strings.EqualFold(key, mpp.HeaderAuthorization) && !strings.EqualFold(key, mpp.HeaderPaymentAuthorization) {
@@ -523,20 +524,19 @@ func setPaymentCredential(header http.Header, name, value string) {
 }
 
 // withoutPaymentMembers removes the Payment members of a credential field
-// value, matched as servers match them (comma-separated, scheme compared case
-// insensitively). removed reports whether the value held any.
+// value, split as servers split them (mpp.SplitAuthenticate, so a comma inside
+// a quoted auth-param does not start a member) with the scheme compared case
+// insensitively. Other members are kept unchanged. removed reports whether the
+// value held any.
 func withoutPaymentMembers(value string) (rest string, removed bool) {
-	members := strings.Split(value, ",")
+	members := mpp.SplitAuthenticate(value)
 	kept := make([]string, 0, len(members))
 	for _, member := range members {
-		member = strings.Trim(member, " \t")
 		if isPaymentMember(member) {
 			removed = true
 			continue
 		}
-		if member != "" {
-			kept = append(kept, member)
-		}
+		kept = append(kept, member)
 	}
 	if !removed {
 		return value, false
