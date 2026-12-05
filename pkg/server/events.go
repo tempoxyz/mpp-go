@@ -32,6 +32,10 @@ type Events struct {
 	// issued and can be serialized, never for an offer that is not returned.
 	ChallengeCreated func(ctx context.Context, challenge *mpp.Challenge)
 	// PaymentSucceeded is called after a Credential is verified and settled.
+	// It is not called again when the same Credential, sent again for the
+	// same request, recovers the Receipt of that settlement.
+	// Do non-idempotent fulfillment here rather than in the paid handler,
+	// which a recovery runs again.
 	PaymentSucceeded func(ctx context.Context, credential *mpp.Credential, receipt *mpp.Receipt)
 	// PaymentFailed is called when a submitted Credential is rejected or
 	// cannot be settled. credential is nil when it could not be parsed.
@@ -64,7 +68,8 @@ func (m *Mpp) emitCharge(ctx context.Context, authorization string, result *Char
 	if challenges && challengesDelivered(err, result.offers()) {
 		m.challengesCreated(ctx, result.offers())
 	}
-	if err == nil && result.Challenge == nil && result.Credential != nil {
+	// A recovered Receipt reports a payment PaymentSucceeded already saw.
+	if err == nil && result.Challenge == nil && result.Credential != nil && !result.recovered {
 		if hook := m.events.PaymentSucceeded; hook != nil {
 			safeCall(func() { hook(ctx, result.Credential, result.Receipt) })
 		}

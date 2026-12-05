@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/challengemeta"
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -66,6 +67,10 @@ type VerifyResult struct {
 	Credential *mpp.Credential
 	// Receipt acknowledges successful verification.
 	Receipt *mpp.Receipt
+
+	// recovered is set when Receipt is that of an earlier settlement of the
+	// same Credential for the same request, recovered without settling again.
+	recovered bool
 }
 
 // IsChallenge reports whether the result is a Challenge the client must
@@ -255,15 +260,49 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 	if err := verifyBodyDigest(echoed.ID, echoed.Digest, params.Body); err != nil {
 		return challengeResultError(challenge, err)
 	}
+	// A Credential sent again after its payment settled for this same
+	// request, such as when its response was lost, gets the original
+	// Receipt once instead of settling again (see paymentreplay.Applies).
+	replayRequest, recoverable := paymentreplay.Applies(ctx, echoed)
+	recoverer, _ := params.Intent.(paymentreplay.Recoverer)
+	recoverable = recoverable && recoverer != nil
+	recoverPayment := func() *VerifyResult {
+		if !recoverable {
+			return nil
+		}
+		receipt := recoverer.TakeSettledPayment(ctx, credential, replayRequest)
+		if receipt == nil {
+			return nil
+		}
+		return &VerifyResult{Credential: credential, Receipt: receipt, recovered: true}
+	}
+
 	// 7. Check expiry once the credential is known to be bound to this
-	// route, as the core specification orders the checks.
+	// route, as the core specification orders the checks, unless this same
+	// Credential already paid for this request.
 	if credentialExpired(params.Intent, credential, expiresTime, time.Now()) {
+		if recovered := recoverPayment(); recovered != nil {
+			return recovered, nil
+		}
 		return challengeResultError(challenge, mpp.ErrPaymentExpired(echoed.Expires))
 	}
 
 	// 9. Dispatch split intents through Broadcast and legacy intents through Verify.
-	receipt, err := broadcastCredential(ctx, params.Intent, credential, params.Request)
+	broadcastCtx := ctx
+	if recoverable {
+		broadcastCtx = paymentreplay.WithRecoverable(ctx, replayRequest)
+	}
+	receipt, err := broadcastCredential(broadcastCtx, params.Intent, credential, params.Request)
 	if err != nil {
+		// A duplicate of a Credential whose payment already settled for this
+		// request gets that payment's Receipt once instead of the replay
+		// error, or the expiry error when its Challenge expired while it was
+		// being verified.
+		if errors.Is(err, mpp.ErrorTypeInvalidChallenge) || errors.Is(err, mpp.ErrorTypePaymentExpired) {
+			if recovered := recoverPayment(); recovered != nil {
+				return recovered, nil
+			}
+		}
 		var pe *mpp.PaymentError
 		if errors.As(err, &pe) {
 			if pe.Status != http.StatusPaymentRequired {
