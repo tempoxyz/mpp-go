@@ -609,7 +609,7 @@ func (i *Intent) validateHash(
 	if skipped {
 		for _, transfer := range matched {
 			if !transfer.hasMemo || !binding.bound(transfer.memo) {
-				return errPushMemoNotBound()
+				return errMemoNotBound()
 			}
 		}
 	}
@@ -900,6 +900,24 @@ func (i *Intent) validateTransaction(
 		}
 		if err := i.rejectUsedCredential(ctx, tempo.ChargeStoreKey(hash.Hex()), "transaction hash already used"); err != nil {
 			return err
+		}
+		// Anyone holding the client's signed transaction can submit it, so
+		// only this challenge's attribution memo ties its settlement to this
+		// challenge: an unsponsored transaction must carry it on some
+		// transfer, as in mppx. A route with a methodDetails.memo, which
+		// clients pay on the primary transfer in its place, keeps the check
+		// in broadcastTransaction that refuses a transaction someone else
+		// submitted first. A transaction this server already broadcast for
+		// this challenge, whose outcome was unknown, is recovered under the
+		// rules it was first sent with.
+		if !validated.challengeBound && request.MethodDetails.Memo == "" {
+			own, err := i.isOwnBroadcast(ctx, hash.Hex(), credential.Challenge.ID)
+			if err != nil {
+				return err
+			}
+			if !own {
+				return errMemoNotBound()
+			}
 		}
 		// A transaction already on chain pays only when this server
 		// broadcast it for this challenge (see rejectIncludedTransaction).
@@ -1739,6 +1757,16 @@ func isBroadcastRefused(err error) bool {
 // returned so the retry settles it. A failed lookup fails too: only a
 // transaction seen not yet on chain here may be recovered after its
 // broadcast returns an error.
+// isOwnBroadcast reports whether this server recorded broadcasting the
+// transaction with hash for challengeID (see recordBroadcast).
+func (i *Intent) isOwnBroadcast(ctx context.Context, hash, challengeID string) (bool, error) {
+	recorded, exists, err := i.store.Get(ctx, broadcastStoreKey(hash))
+	if err != nil {
+		return false, err
+	}
+	return exists && recorded == challengeID, nil
+}
+
 func (i *Intent) rejectIncludedTransaction(ctx context.Context, rpc tempo.RPCClient, hash, challengeID string) (map[string]any, error) {
 	response, err := rpc.SendRequest(ctx, "eth_getTransactionReceipt", hash)
 	if err != nil || response.CheckError() != nil {
@@ -2039,9 +2067,9 @@ func expectedPushTransfers(request tempo.ChargeRequest) []expectedTransfer {
 }
 
 // expectedTransfers returns the transfers a pull (transaction) credential's
-// transaction must make. The server broadcasts the client's own signed
-// transaction, which the chain refuses to include twice, so the attribution
-// memo is optional there.
+// transaction must make. Each transfer's attribution memo is optional here;
+// validateTransaction then requires one bound to the challenge on some
+// transfer of an unsponsored transaction without a methodDetails.memo.
 func expectedTransfers(request tempo.ChargeRequest) []expectedTransfer {
 	transfers := make([]expectedTransfer, 0, len(request.MethodDetails.Splits)+1)
 	primaryAmount, _ := new(big.Int).SetString(request.Amount, 10)
@@ -2189,10 +2217,10 @@ func matchTransfers(actual []decodedTransfer, expected []expectedTransfer, realm
 	return true
 }
 
-// errPushMemoNotBound rejects a push payment whose transfer carries an
-// attribution memo for another challenge, or none where this challenge's is
-// required.
-func errPushMemoNotBound() error {
+// errMemoNotBound rejects a payment whose transfer carries an attribution
+// memo for another challenge, or none where this challenge's is required:
+// a push payment, or an unsponsored pull payment (validateTransaction).
+func errMemoNotBound() error {
 	return mpp.ErrVerificationFailed("transaction memo is not bound to this challenge")
 }
 
@@ -2258,7 +2286,7 @@ func matchPushTransfers(actual []decodedTransfer, expected []expectedTransfer, b
 		}
 		if match == -1 {
 			if unbound {
-				return nil, false, errPushMemoNotBound()
+				return nil, false, errMemoNotBound()
 			}
 			return nil, false, mpp.ErrVerificationFailed("transaction receipt does not satisfy the charge request")
 		}
