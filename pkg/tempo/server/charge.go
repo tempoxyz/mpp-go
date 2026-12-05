@@ -155,6 +155,13 @@ type IntentConfig struct {
 	// issues, since earlier releases claimed transaction hashes only until
 	// the expiry. It can't be combined with a Relay.
 	//
+	// Set it once no replica on an earlier release verifies credentials with
+	// the same secret and Store, as mppx requires: such a replica refuses a
+	// late zone credential for a challenge this release marked, and with
+	// ExpireReplayKeys holds a transaction hash claim only ten minutes past
+	// the expiry, which clock skew between it and this verifier could let a
+	// late hash credential outlive.
+	//
 	// Replay keys outlast it: they are kept forever, or with ExpireReplayKeys
 	// until ten minutes after the longest grace (MaxCredentialGrace) ends.
 	CredentialGrace time.Duration
