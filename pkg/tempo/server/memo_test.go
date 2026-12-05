@@ -2,6 +2,7 @@ package chargeserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -161,7 +162,8 @@ func TestChargeFlow_PullRetryWithBodyDigestSettlesOwnBroadcastWithoutAttribution
 			}
 			credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
 			require.NoError(t, err)
-			config := IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc}
+			store := &failBroadcastGetStore{MemoryStore: tempo.NewMemoryStore()}
+			config := IntentConfig{Store: store, RPC: rpc}
 			if sponsored {
 				config.FeePayerPrivateKey = feePayerKey
 			}
@@ -175,18 +177,47 @@ func TestChargeFlow_PullRetryWithBodyDigestSettlesOwnBroadcastWithoutAttribution
 
 			credential.Challenge.Digest = mpp.ComputeBodyDigest([]byte(`{"prompt":"hello"}`))
 			rpc.onCall = drainedBalanceCall
-			receipt, err := intent.Verify(ctx, credential, request.Map())
-			require.NoError(t, err)
-			assert.Equal(t, mustTxHash(rpc.sentRawTxs[0]), receipt.Reference)
+
+			// A failed read of the record is returned as is, not as a
+			// mismatch that would send a fresh challenge.
+			store.fail = true
+			_, err = intent.Verify(ctx, credential, request.Map())
+			require.ErrorIs(t, err, errBroadcastGet)
+			store.fail = false
 
 			// The record names this challenge only.
 			other := *credential
 			other.Challenge.ID = "other-challenge"
 			_, err = intent.Verify(ctx, &other, request.Map())
 			assert.ErrorContains(t, err, "does not contain a matching Tempo transfer")
+
+			receipt, err := intent.Verify(ctx, credential, request.Map())
+			require.NoError(t, err)
+			assert.Equal(t, mustTxHash(rpc.sentRawTxs[0]), receipt.Reference)
+
+			// Settlement removed the record; a resend of the same credential
+			// is answered as a replay, not as a mismatch.
+			_, err = intent.Verify(ctx, credential, request.Map())
+			assert.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+			assert.ErrorContains(t, err, "already used")
 			assert.Len(t, rpc.sentRawTxs, 1)
 		})
 	}
+}
+
+var errBroadcastGet = errors.New("broadcast record read failed")
+
+// failBroadcastGetStore fails reads of broadcast records while fail is set.
+type failBroadcastGetStore struct {
+	*tempo.MemoryStore
+	fail bool
+}
+
+func (s *failBroadcastGetStore) Get(ctx context.Context, key string) (string, bool, error) {
+	if s.fail && strings.HasPrefix(key, tempo.ReplayKeyPrefix+"broadcast:") {
+		return "", false, errBroadcastGet
+	}
+	return s.MemoryStore.Get(ctx, key)
 }
 
 // A challenge that configures this realm's attribution memo for another
