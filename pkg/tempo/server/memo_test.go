@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
@@ -163,6 +164,25 @@ func TestChargeFlow_PrimaryAttributionMemoIsRequiredForUnsponsoredPull(t *testin
 		require.NoError(t, err)
 		_, err = intent.Verify(ctx, credential, request.Map())
 		assert.ErrorContains(t, err, "memo is not bound to this challenge")
+	})
+
+	t.Run("transaction already on chain is a replay", func(t *testing.T) {
+		// A transaction without the attribution memo that is already on
+		// chain, and that this server did not broadcast, is answered as a
+		// replay (invalid-challenge) before the memo check, so the client
+		// does not pay a fresh Challenge for it.
+		rpc := newMockRPC(request)
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+		require.NoError(t, err)
+		rpc.onGetReceipt = func(hash string) (*temporpc.JSONRPCResponse, error) {
+			return &temporpc.JSONRPCResponse{Result: map[string]any{"transactionHash": hash, "status": "0x1"}}, nil
+		}
+		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+		assert.ErrorContains(t, err, "transaction is already on chain")
+		assert.Empty(t, rpc.sentRawTxs)
 	})
 
 	// A pushed transfer carrying a challenge's methodDetails.memo does not

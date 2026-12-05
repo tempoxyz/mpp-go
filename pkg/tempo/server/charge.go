@@ -901,6 +901,15 @@ func (i *Intent) validateTransaction(
 		if err := i.rejectUsedCredential(ctx, tempo.ChargeStoreKey(hash.Hex()), "transaction hash already used"); err != nil {
 			return err
 		}
+		// A transaction already on chain pays only when this server
+		// broadcast it for this challenge (see rejectIncludedTransaction).
+		// Answer it as a replay before the memo check and the simulation,
+		// which would fail on its spent nonce with a less useful error, and
+		// skip both for a transaction Broadcast recovers from its receipt.
+		included, err := i.rejectIncludedTransaction(ctx, validated.rpc, hash.Hex(), credential.Challenge.ID)
+		if err != nil {
+			return err
+		}
 		// Anyone holding the client's signed transaction can submit it, so
 		// only this challenge's attribution memo ties its settlement to this
 		// challenge: an unsponsored transaction must carry it on some
@@ -910,7 +919,7 @@ func (i *Intent) validateTransaction(
 		// submitted first. A transaction this server already broadcast for
 		// this challenge, whose outcome was unknown, is recovered under the
 		// rules it was first sent with.
-		if !validated.challengeBound && request.MethodDetails.Memo == "" {
+		if included == nil && !validated.challengeBound && request.MethodDetails.Memo == "" {
 			own, err := i.isOwnBroadcast(ctx, hash.Hex(), credential.Challenge.ID)
 			if err != nil {
 				return err
@@ -918,15 +927,6 @@ func (i *Intent) validateTransaction(
 			if !own {
 				return errMemoNotBound()
 			}
-		}
-		// A transaction already on chain pays only when this server
-		// broadcast it for this challenge (see rejectIncludedTransaction).
-		// Answer it before the simulation, which would fail on its spent
-		// nonce with a less useful error, and skip the simulation for a
-		// transaction Broadcast recovers from its receipt.
-		included, err := i.rejectIncludedTransaction(ctx, validated.rpc, hash.Hex(), credential.Challenge.ID)
-		if err != nil {
-			return err
 		}
 		if included == nil {
 			if err := simulateTransactionExecution(ctx, validated.rpc, tx); err != nil {
