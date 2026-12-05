@@ -108,6 +108,38 @@ func TestChargeFlow_PrimaryAttributionMemoIsOptionalForPull(t *testing.T) {
 	assert.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
 }
 
+// A challenge with a body digest binds the body only through a transaction
+// that names it, so a pull transaction must carry its attribution memo.
+func TestChargeFlow_PullAttributionMemoIsRequiredWithBodyDigest(t *testing.T) {
+	ctx := context.Background()
+	request := buildRequest(t, false, nil)
+	digest := mpp.ComputeBodyDigest([]byte(`{"prompt":"hello"}`))
+
+	t.Run("transaction without attribution memo", func(t *testing.T) {
+		rpc := newMockRPC(request)
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+		require.NoError(t, err)
+		credential.Challenge.Digest = digest
+		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		assert.ErrorContains(t, err, "does not contain a matching Tempo transfer")
+	})
+
+	t.Run("transaction with attribution memo", func(t *testing.T) {
+		rpc := newMockRPC(request)
+		challenge := buildChallenge(t, request)
+		challenge.Digest = digest
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, challenge)
+		require.NoError(t, err)
+		require.Equal(t, digest, credential.Challenge.Digest)
+		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.NoError(t, err)
+	})
+}
+
 // A challenge that configures this realm's attribution memo for another
 // challenge as its methodDetails.memo must not accept the payment bound to
 // that challenge, whose replay key may have expired.
