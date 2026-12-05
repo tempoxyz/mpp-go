@@ -2,6 +2,7 @@ package chargeserver
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
@@ -138,6 +140,53 @@ func TestChargeFlow_PullAttributionMemoIsRequiredWithBodyDigest(t *testing.T) {
 		_, err = intent.Verify(ctx, credential, request.Map())
 		require.NoError(t, err)
 	})
+}
+
+// A transaction an earlier release broadcast for a digest challenge without
+// its attribution memo, whose receipt wait failed, still settles on retry:
+// this server recorded broadcasting it for that challenge.
+func TestChargeFlow_PullRetryWithBodyDigestSettlesOwnBroadcastWithoutAttributionMemo(t *testing.T) {
+	for name, sponsored := range map[string]bool{"unsponsored": false, "sponsored": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			request := buildRequest(t, sponsored, nil)
+			rpc := newMockRPC(request)
+			failReceiptFetch := true
+			rpc.onGetReceipt = func(hash string) (*temporpc.JSONRPCResponse, error) {
+				if failReceiptFetch && len(rpc.sentRawTxs) > 0 {
+					failReceiptFetch = false
+					return nil, fmt.Errorf("temporary receipt rpc failure")
+				}
+				return &temporpc.JSONRPCResponse{Result: rpc.receipts[hash]}, nil
+			}
+			credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+			require.NoError(t, err)
+			config := IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc}
+			if sponsored {
+				config.FeePayerPrivateKey = feePayerKey
+			}
+			intent, err := NewIntent(config)
+			require.NoError(t, err)
+
+			// Broadcast as a release without the body digest rule did.
+			_, err = intent.Verify(ctx, credential, request.Map())
+			require.ErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
+			require.Len(t, rpc.sentRawTxs, 1)
+
+			credential.Challenge.Digest = mpp.ComputeBodyDigest([]byte(`{"prompt":"hello"}`))
+			rpc.onCall = drainedBalanceCall
+			receipt, err := intent.Verify(ctx, credential, request.Map())
+			require.NoError(t, err)
+			assert.Equal(t, mustTxHash(rpc.sentRawTxs[0]), receipt.Reference)
+
+			// The record names this challenge only.
+			other := *credential
+			other.Challenge.ID = "other-challenge"
+			_, err = intent.Verify(ctx, &other, request.Map())
+			assert.ErrorContains(t, err, "does not contain a matching Tempo transfer")
+			assert.Len(t, rpc.sentRawTxs, 1)
+		})
+	}
 }
 
 // A challenge that configures this realm's attribution memo for another
