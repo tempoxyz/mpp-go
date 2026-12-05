@@ -154,13 +154,20 @@ func nextChallengeStart(header string, start int) int {
 	if end == start || end >= len(header) {
 		return -1
 	}
-	if header[end] == '=' {
+	if header[end] != ' ' && header[end] != '\t' {
 		return -1
 	}
-	if header[end] == ' ' || header[end] == '\t' {
-		return start
+	// Whitespace may come before an auth-param's "=" (RFC 9110 §11.2), so a
+	// token followed by spaces or tabs and then "=" is a parameter of the
+	// current scheme, not a new one.
+	next := end
+	for next < len(header) && (header[next] == ' ' || header[next] == '\t') {
+		next++
 	}
-	return -1
+	if next < len(header) && header[next] == '=' {
+		return -1
+	}
+	return start
 }
 
 func isAuthParamKeyChar(ch byte) bool {

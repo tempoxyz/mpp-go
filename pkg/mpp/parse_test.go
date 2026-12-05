@@ -80,6 +80,11 @@ func TestSplitAuthenticate(t *testing.T) {
 			header: `Digest realm="example", token68=abc123, ` + payment,
 			want:   []string{`Digest realm="example", token68=abc123`, payment},
 		},
+		{
+			name:   "auth param with whitespace before = does not start a new scheme",
+			header: "Digest username=\"alice\", Payment\t=on, realm =\"r\", " + payment,
+			want:   []string{"Digest username=\"alice\", Payment\t=on, realm =\"r\"", payment},
+		},
 	}
 
 	for _, tt := range tests {
