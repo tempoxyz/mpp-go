@@ -484,13 +484,13 @@ func newZoneGraceSetup(t *testing.T, grace time.Duration) zoneSetup {
 	t.Helper()
 	rpc := &zoneRPC{}
 	method, err := New(Config{
-		RPC:                 rpc,
-		Store:               tempo.NewMemoryStore(),
-		Currencies:          []string{testCurrency},
-		Recipient:           zoneTestMerchant,
-		ChainID:             tempo.ChainIDModerato,
-		Zones:               &tempo.Zones{IDs: []uint32{zoneTestID}},
-		ZoneCredentialGrace: grace,
+		RPC:             rpc,
+		Store:           tempo.NewMemoryStore(),
+		Currencies:      []string{testCurrency},
+		Recipient:       zoneTestMerchant,
+		ChainID:         tempo.ChainIDModerato,
+		Zones:           &tempo.Zones{IDs: []uint32{zoneTestID}},
+		CredentialGrace: grace,
 	})
 	require.NoError(t, err)
 	return zoneSetup{rpc: rpc, method: method}
@@ -616,7 +616,7 @@ func TestZoneCredentialGraceMarksIssuedChallenges(t *testing.T) {
 		value, ok := result.Challenge.Opaque[expiryGraceKey]
 		assert.Equal(t, want, ok, grace)
 		if want {
-			assert.Equal(t, "1", value)
+			assert.Equal(t, "2", value)
 		}
 	}
 }
@@ -625,13 +625,13 @@ func TestZoneCredentialGraceMarksIssuedChallenges(t *testing.T) {
 func TestZoneCredentialGraceRejectedWithRelay(t *testing.T) {
 	t.Parallel()
 	_, err := New(Config{
-		Currencies:          []string{testCurrency},
-		Recipient:           zoneTestMerchant,
-		ChainID:             tempo.ChainIDModerato,
-		Relay:               &RelayConfig{APIBaseURL: "https://relay.example.com", APIKey: "key"},
-		ZoneCredentialGrace: time.Minute,
+		Currencies:      []string{testCurrency},
+		Recipient:       zoneTestMerchant,
+		ChainID:         tempo.ChainIDModerato,
+		Relay:           &RelayConfig{APIBaseURL: "https://relay.example.com", APIKey: "key"},
+		CredentialGrace: time.Minute,
 	})
-	assert.ErrorContains(t, err, "ZoneCredentialGrace is not supported with Relay")
+	assert.ErrorContains(t, err, "CredentialGrace is not supported with Relay")
 }
 
 // With expiring replay keys, a zone withdrawal's claim is held through the
@@ -642,14 +642,14 @@ func TestZoneReplayClaimCoversFullGrace(t *testing.T) {
 		rpc := &zoneRPC{}
 		store := &expiringRecordingStore{MemoryStore: tempo.NewMemoryStore(), expiries: map[string]time.Time{}}
 		method, err := New(Config{
-			RPC:                 rpc,
-			Store:               store,
-			ExpireReplayKeys:    true,
-			Currencies:          []string{testCurrency},
-			Recipient:           zoneTestMerchant,
-			ChainID:             tempo.ChainIDModerato,
-			Zones:               &tempo.Zones{IDs: []uint32{zoneTestID}},
-			ZoneCredentialGrace: grace,
+			RPC:              rpc,
+			Store:            store,
+			ExpireReplayKeys: true,
+			Currencies:       []string{testCurrency},
+			Recipient:        zoneTestMerchant,
+			ChainID:          tempo.ChainIDModerato,
+			Zones:            &tempo.Zones{IDs: []uint32{zoneTestID}},
+			CredentialGrace:  grace,
 		})
 		require.NoError(t, err)
 		s := zoneSetup{rpc: rpc, method: method}
@@ -659,7 +659,7 @@ func TestZoneReplayClaimCoversFullGrace(t *testing.T) {
 		require.NoError(t, err, grace)
 		expires, err := parseExpires(challenge.Expires)
 		require.NoError(t, err)
-		want := expires.Add(replayClaimExpiryGrace + MaxZoneCredentialGrace)
+		want := expires.Add(replayClaimExpiryGrace + MaxCredentialGrace)
 		require.NotEmpty(t, store.expiries, grace)
 		for key, expiresAt := range store.expiries {
 			assert.Truef(t, expiresAt.Equal(want), "%s expires at %s, want %s", key, expiresAt, want)
@@ -667,7 +667,8 @@ func TestZoneReplayClaimCoversFullGrace(t *testing.T) {
 	}
 }
 
-// Only zone credentials get the grace.
+// For a challenge marked by an earlier release, only zone credentials get
+// the grace.
 func TestZoneCredentialGraceOnlyForZoneCredentials(t *testing.T) {
 	t.Parallel()
 	s := newZoneGraceSetup(t, time.Minute)
@@ -691,18 +692,18 @@ func TestZoneCredentialGraceOnlyForZoneCredentials(t *testing.T) {
 
 func TestZoneCredentialGraceValidation(t *testing.T) {
 	t.Parallel()
-	for _, grace := range []time.Duration{-time.Millisecond, MaxZoneCredentialGrace + time.Millisecond} {
+	for _, grace := range []time.Duration{-time.Millisecond, MaxCredentialGrace + time.Millisecond} {
 		_, err := New(Config{
-			RPC:                 &zoneRPC{},
-			Store:               tempo.NewMemoryStore(),
-			Currencies:          []string{testCurrency},
-			Recipient:           zoneTestMerchant,
-			ChainID:             tempo.ChainIDModerato,
-			ZoneCredentialGrace: grace,
+			RPC:             &zoneRPC{},
+			Store:           tempo.NewMemoryStore(),
+			Currencies:      []string{testCurrency},
+			Recipient:       zoneTestMerchant,
+			ChainID:         tempo.ChainIDModerato,
+			CredentialGrace: grace,
 		})
-		assert.ErrorContains(t, err, "ZoneCredentialGrace", grace)
+		assert.ErrorContains(t, err, "CredentialGrace", grace)
 	}
-	assert.NotNil(t, newZoneGraceSetup(t, MaxZoneCredentialGrace).method)
+	assert.NotNil(t, newZoneGraceSetup(t, MaxCredentialGrace).method)
 }
 
 // A settlement redeemed by its zone credential is then refused as a hash

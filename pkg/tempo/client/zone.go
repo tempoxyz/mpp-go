@@ -953,7 +953,7 @@ func (m *Method) createZoneCredential(ctx context.Context, rpc tempo.RPCClient, 
 			// The credential pays once: a later challenge with the same
 			// terms is a new payment. One made after its challenge expired
 			// is accepted only by a server that grants a grace period
-			// (ZoneCredentialGrace), so the withdrawal stays for a retry of
+			// (CredentialGrace), so the withdrawal stays for a retry of
 			// its own challenge, which would otherwise pay again, and a
 			// later challenge for its terms fails closed even after its
 			// redemption window ends. Expiry cannot undo a settled payment.

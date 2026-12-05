@@ -868,8 +868,9 @@ func TestTransport_PayRedirects_RefusesBrokenRedirectChain(t *testing.T) {
 	require.NoError(t, transport.validatePaymentOrigin(sameOrigin, candidate))
 }
 
-// A push credential's payment is already on chain: a 402 to it is final,
-// and the Transport never pays again.
+// A push credential's payment is already on chain: a 402 offering a new
+// Challenge to it is not paid again, and the Transport returns the payment to
+// reconcile, as mppx does.
 func TestTransport_RoundTrip_DoesNotRepayAfterHashCredential(t *testing.T) {
 	testDoesNotRepayAfterPushCredential(t, map[string]any{"type": "hash", "hash": "0x01"})
 }
@@ -901,10 +902,76 @@ func testDoesNotRepayAfterPushCredential(t *testing.T, payload map[string]any) {
 	require.NoError(t, err)
 
 	resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
+	assert.Nil(t, resp)
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	require.NotNil(t, unknown.Challenge)
+	assert.Equal(t, challenges[0].ID, unknown.Challenge.ID)
+	assert.Same(t, cred, unknown.Credential)
+	assert.Equal(t, "0x01", unknown.TransactionHash)
+	assert.Equal(t, 2, callCount)
+	assert.Equal(t, 1, method.calls)
+}
+
+// A 402 without a new Challenge answering a push credential is the server's
+// answer, returned as before.
+func TestTransport_RoundTrip_ReturnsPushCredential402WithoutChallenge(t *testing.T) {
+	var challenge *mpp.Challenge
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		if callCount == 1 {
+			w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenge))
+		} else {
+			w.Header().Set("Payment-Receipt", "receipt")
+		}
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte("settled"))
+	}))
+	defer srv.Close()
+	challenge = challengeForURL(t, srv.URL, "tempo", nil)
+	cred := newTestCredential("tempo")
+	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	method := &mockMethod{name: "tempo", cred: cred}
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+
+	resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
-
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
 	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
+	assert.Equal(t, "receipt", resp.Header.Get("Payment-Receipt"))
+	assert.Equal(t, "settled", string(body))
 	assert.Equal(t, 2, callCount)
+	assert.Equal(t, 1, method.calls)
+}
+
+// Through Client.Do, the error keeps the push payment's transaction hash.
+func TestClient_Do_DoesNotRepayAfterPushCredential(t *testing.T) {
+	var challenges []*mpp.Challenge
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer srv.Close()
+	challenges = []*mpp.Challenge{
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
+	}
+	cred := newTestCredential("tempo")
+	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	method := &mockMethod{name: "tempo", cred: cred}
+
+	resp, err := New([]Method{method}).Get(context.Background(), srv.URL)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	assert.Equal(t, "0x01", unknown.TransactionHash)
 	assert.Equal(t, 1, method.calls)
 }

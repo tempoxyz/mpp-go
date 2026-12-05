@@ -28,7 +28,7 @@ import (
 const DefaultSettlementTimeout = 60 * time.Second
 
 // RedemptionGrace is the longest a server accepts a zone credential after its
-// challenge expires (its ZoneCredentialGrace), and so how long after the
+// challenge expires (its CredentialGrace), and so how long after the
 // expiry a client still resumes the challenge's withdrawal, as mppx's
 // Zone.redemptionGraceMs.
 const RedemptionGrace = 5 * time.Minute

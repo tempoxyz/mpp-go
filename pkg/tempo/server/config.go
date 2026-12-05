@@ -75,9 +75,13 @@ type Config struct {
 	// ExpireReplayKeys lets replay keys expire after their challenge; see
 	// IntentConfig.ExpireReplayKeys for when that is safe.
 	ExpireReplayKeys bool
-	// ZoneCredentialGrace keeps accepting zone credentials for a while after
-	// their challenge expires, for withdrawals that settled before it; see
-	// IntentConfig.ZoneCredentialGrace. It is zero by default.
+	// CredentialGrace keeps accepting hash and zone credentials for a while
+	// after their challenge expires, for payments that settled before it; see
+	// IntentConfig.CredentialGrace. It is zero by default.
+	CredentialGrace time.Duration
+	// ZoneCredentialGrace sets CredentialGrace when CredentialGrace is zero.
+	//
+	// Deprecated: Use CredentialGrace, which also covers hash credentials.
 	ZoneCredentialGrace time.Duration
 	// Relay delegates credential validation and finalization to Tempo API or
 	// a compatible MPP relay. It cannot be combined with Intent.
@@ -98,9 +102,9 @@ func New(config Config) (*Method, error) {
 		return nil, fmt.Errorf("tempo server: Config.Intent cannot be combined with Relay; the relay verifies credentials")
 	}
 	// A relay verifies credentials itself, without the check that a late
-	// zone credential settled before its challenge expired.
-	if config.Relay != nil && config.ZoneCredentialGrace != 0 {
-		return nil, fmt.Errorf("tempo server: ZoneCredentialGrace is not supported with Relay")
+	// hash or zone credential settled before its challenge expired.
+	if config.Relay != nil && resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace) != 0 {
+		return nil, fmt.Errorf("tempo server: CredentialGrace is not supported with Relay")
 	}
 	if _, err := resolveCurrencies(config.Currencies, config.ChainID); err != nil {
 		return nil, err
@@ -124,18 +128,18 @@ func New(config Config) (*Method, error) {
 			buildIntent = newIntent
 		}
 		intent, err := buildIntent(IntentConfig{
-			RPC:                 config.RPC,
-			RPCURL:              config.RPCURL,
-			FeePayerSigner:      config.FeePayerSigner,
-			FeePayerPrivateKey:  config.FeePayerPrivateKey,
-			AllowedFeeTokens:    config.AllowedFeeTokens,
-			FeePayerPolicy:      config.FeePayerPolicy,
-			FeeToken:            config.FeeToken,
-			FeePayerURL:         config.FeePayerURL,
-			HostedFeePayer:      config.HostedFeePayer,
-			Store:               config.Store,
-			ExpireReplayKeys:    config.ExpireReplayKeys,
-			ZoneCredentialGrace: config.ZoneCredentialGrace,
+			RPC:                config.RPC,
+			RPCURL:             config.RPCURL,
+			FeePayerSigner:     config.FeePayerSigner,
+			FeePayerPrivateKey: config.FeePayerPrivateKey,
+			AllowedFeeTokens:   config.AllowedFeeTokens,
+			FeePayerPolicy:     config.FeePayerPolicy,
+			FeeToken:           config.FeeToken,
+			FeePayerURL:        config.FeePayerURL,
+			HostedFeePayer:     config.HostedFeePayer,
+			Store:              config.Store,
+			ExpireReplayKeys:   config.ExpireReplayKeys,
+			CredentialGrace:    resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace),
 		})
 		if err != nil {
 			return nil, err

@@ -16,8 +16,29 @@ const LegacyNonceKey = "_mppx_nonce"
 // ChallengeMeta.withExpiryGrace. The Challenge HMAC binds it.
 const ExpiryGraceKey = "_mppx_expiry_grace"
 
-// ExpiryGraceValue is the value of ExpiryGraceKey on a marked Challenge.
-const ExpiryGraceValue = "1"
+// ExpiryGraceValue is the value of ExpiryGraceKey this release issues, as
+// mppx. Earlier releases issued LegacyExpiryGraceValue and held only Zone
+// withdrawal claims through the grace, so only this value grants the grace to
+// hash credentials.
+const ExpiryGraceValue = "2"
+
+// LegacyExpiryGraceValue is the value of ExpiryGraceKey earlier releases
+// issued, still accepted for zone credentials.
+const LegacyExpiryGraceValue = "1"
+
+// HasExpiryGrace reports whether opaque carries the expiry grace marker, from
+// this or an earlier release.
+func HasExpiryGrace(opaque map[string]string) bool {
+	value := opaque[ExpiryGraceKey]
+	return value == ExpiryGraceValue || value == LegacyExpiryGraceValue
+}
+
+// HasHashExpiryGrace reports whether opaque carries the expiry grace marker
+// this release issues, which earlier releases never did: only such a
+// Challenge's transaction hash claims last through the grace.
+func HasHashExpiryGrace(opaque map[string]string) bool {
+	return opaque[ExpiryGraceKey] == ExpiryGraceValue
+}
 
 // ReservedKeys are the keys issuance sets on its own. They are not part of
 // the terms a Challenge asks to pay: two Challenges that differ only in them
