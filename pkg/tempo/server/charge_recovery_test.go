@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -214,6 +215,36 @@ func TestChargeRecovery_AfterExpiry(t *testing.T) {
 
 	assert.Len(t, s.rpc.sentRawTxs, 2)
 	assert.Equal(t, 2, s.successes)
+}
+
+func TestChargeRecovery_SponsoredUnderTighterFeePolicy(t *testing.T) {
+	rpc := newMockRPC(buildRequest(t, true, nil))
+	store := tempo.NewMemoryStore()
+	newPayment := func(policy *FeePayerPolicy) *server.Mpp {
+		method, err := New(Config{
+			RPC: rpc, Store: store, Recipient: testRecipient, Currencies: []string{testCurrency}, ChainID: 42431,
+			FeePayerPrivateKey: feePayerKey, FeePayerPolicy: policy,
+		})
+		require.NoError(t, err)
+		payment, err := server.New(method, testRealm, recoverySecret)
+		require.NoError(t, err)
+		return payment
+	}
+	s := &recoverySetup{rpc: rpc, store: store, payment: newPayment(nil)}
+	credential := s.credential(t, http.MethodGet, "/paid", "", "")
+	first := s.paid(t, http.MethodGet, "/paid", "", credential)
+
+	// A replica sharing the Store now sponsors less than the settled
+	// transaction declared: the same Credential still recovers its Receipt.
+	s.payment = newPayment(&FeePayerPolicy{MaxTotalFee: big.NewInt(1)})
+	again := s.paid(t, http.MethodGet, "/paid", "", credential)
+	assert.Equal(t, first.Reference, again.Reference)
+	assert.Len(t, rpc.sentRawTxs, 1)
+
+	// A new transaction is held to the tighter policy.
+	other := s.credential(t, http.MethodGet, "/paid", "", "")
+	err := s.rejected(t, http.MethodGet, "/paid", "", other)
+	assert.ErrorContains(t, err, "sponsor policy")
 }
 
 func TestChargeRecovery_ChallengeWithoutNonceNotRecovered(t *testing.T) {

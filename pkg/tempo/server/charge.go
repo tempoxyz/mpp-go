@@ -836,6 +836,18 @@ func (i *Intent) validateTransaction(
 	tx.From = sender
 
 	if request.MethodDetails.FeePayer {
+		// Answer a sponsored transaction that already settled as a replay
+		// before the fee token and sponsor policy checks, which may have
+		// changed since it settled, as mppx claims its hash before applying
+		// the fee payer policy: a lost response then still recovers its
+		// Receipt. Broadcast still claims the hash atomically.
+		clientTxHash, err := sponsoredTransactionHash(tx, sender)
+		if err != nil {
+			return mpp.ErrMalformedCredential("failed to hash fee payer transaction")
+		}
+		if err := i.rejectUsedCredential(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), "sponsored transaction already used"); err != nil {
+			return err
+		}
 		var policy FeePayerPolicy
 		if i.usesHostedFeePayer() {
 			// A hosted fee payer picks the fee token; only an explicit
