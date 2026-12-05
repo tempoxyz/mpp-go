@@ -271,6 +271,9 @@ func WithRequireHTTPS(enabled bool) Option {
 // It is enabled by default, as in every MPP SDK. Verification accepts
 // Challenges with and without a nonce either way, and ignores _mpp_nonce and
 // the legacy _mppx_nonce when it matches opaque metadata against the route's.
+// Without a nonce, Tempo charge accepts only pull (transaction) credentials and
+// rejects push (hash, zone) and proof credentials, as mppx does with
+// challengeNonce: false, so set its supported modes to pull.
 func WithChallengeNonce(enabled bool) Option {
 	return func(m *Mpp) {
 		m.noChallengeNonce = !enabled
