@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1127,4 +1128,73 @@ func TestTransport_RoundTrip_ReportsPushCredentialWhenOriginRejected(t *testing.
 	assert.Equal(t, "0x01", unknown.TransactionHash)
 	assert.Equal(t, 2, callCount)
 	assert.Equal(t, 1, method.calls)
+}
+
+// When the request carrying a push credential fails without a response, or
+// the server reports payment-outcome-unknown, the error still names the push
+// payment's transaction; a pull credential names none.
+func TestTransport_RoundTrip_UnknownOutcomeNamesPushTransaction(t *testing.T) {
+	problem := `{"type":"https://paymentauth.org/problems/payment-outcome-unknown","status":402}`
+	for _, tc := range []struct {
+		name     string
+		payload  map[string]any
+		problem  bool
+		wantHash string
+	}{
+		{name: "hash credential, network error", payload: map[string]any{"type": "hash", "hash": "0x01"}, wantHash: "0x01"},
+		{name: "zone credential, network error", payload: map[string]any{"type": "zone", "hash": "0x01", "senderTag": "0x02", "zoneId": 3}, wantHash: "0x01"},
+		{name: "hash credential, outcome unknown", payload: map[string]any{"type": "hash", "hash": "0x01"}, problem: true, wantHash: "0x01"},
+		{name: "zone credential, outcome unknown", payload: map[string]any{"type": "zone", "hash": "0x01", "senderTag": "0x02", "zoneId": 3}, problem: true, wantHash: "0x01"},
+		{name: "transaction credential, network error", payload: map[string]any{"type": "transaction", "signature": "0x03", "hash": "0x01"}},
+		{name: "transaction credential, outcome unknown", payload: map[string]any{"type": "transaction", "signature": "0x03", "hash": "0x01"}, problem: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			challenge := challengeForURL(t, "http://api.example.com", "tempo", nil)
+			networkErr := errors.New("connection reset")
+			inner := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				header := http.Header{}
+				header.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(challenge))
+				if req.Header.Get(mpp.HeaderAuthorization) == "" {
+					return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+				}
+				if !tc.problem {
+					return nil, networkErr
+				}
+				header.Set("Content-Type", "application/problem+json")
+				return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: io.NopCloser(strings.NewReader(problem)), Request: req}, nil
+			})
+			cred := newTestCredential("tempo")
+			cred.Payload = tc.payload
+			method := &mockMethod{name: "tempo", cred: cred}
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+			require.NoError(t, err)
+
+			_, err = newTestTransport([]Method{method}, inner).RoundTrip(req)
+			var unknown *PaymentOutcomeUnknownError
+			require.ErrorAs(t, err, &unknown)
+			assert.Same(t, cred, unknown.Credential)
+			assert.Equal(t, tc.wantHash, unknown.TransactionHash)
+			assert.Equal(t, 1, method.calls)
+		})
+	}
+}
+
+// A push credential the caller set keeps its transaction hash when the
+// request carrying it fails without a response.
+func TestTransport_RoundTrip_UnknownOutcomeNamesCallerPushTransaction(t *testing.T) {
+	challenge := challengeForURL(t, "http://api.example.com", "tempo", nil)
+	cred := &mpp.Credential{Challenge: challenge.ToEcho(), Payload: map[string]any{"type": "hash", "hash": "0xabc"}}
+	authorization, err := mpp.FormatCredential(cred)
+	require.NoError(t, err)
+	inner := roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("connection reset") })
+	method := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+	req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+	require.NoError(t, err)
+	req.Header.Set(mpp.HeaderAuthorization, authorization)
+
+	_, err = newTestTransport([]Method{method}, inner).RoundTrip(req)
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	assert.Equal(t, "0xabc", unknown.TransactionHash)
+	assert.Zero(t, method.calls)
 }

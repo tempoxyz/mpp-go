@@ -231,9 +231,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				// The server may have settled the payment before the
 				// connection failed: retrying could pay twice.
 				unknown := &PaymentOutcomeUnknownError{
-					Challenge:  sentChallenge,
-					Credential: sentCred,
-					Err:        err,
+					Challenge:       sentChallenge,
+					Credential:      sentCred,
+					Err:             err,
+					TransactionHash: pushedTransactionHash(sentCred),
 				}
 				if state := paymentStateFrom(req.Context()); state != nil {
 					state.mu.Lock()
@@ -256,7 +257,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				drainAndClose(resp.Body)
 				unknown := &PaymentOutcomeUnknownError{
 					Challenge: sentChallenge, Credential: sentCred,
-					Err: problem,
+					Err: problem, TransactionHash: pushedTransactionHash(sentCred),
 				}
 				if state := paymentStateFrom(req.Context()); state != nil {
 					state.mu.Lock()
@@ -490,8 +491,9 @@ type PaymentOutcomeUnknownError struct {
 	// Err is the error the paid request failed with: for a 402 answering a
 	// push credential, its problem details, or nil when it carries none.
 	Err error
-	// TransactionHash is the hash of the transaction a push credential named,
-	// which the client broadcast before sending it; empty otherwise.
+	// TransactionHash is the hash of the transaction a push credential named
+	// (a hash or zone credential, already broadcast before it was sent),
+	// whichever way the outcome became unknown; empty otherwise.
 	TransactionHash string
 }
 
@@ -1116,8 +1118,11 @@ func pushedPaymentUnknown(req *http.Request, resp *http.Response, challenge *mpp
 }
 
 // pushedTransactionHash returns the hash of the transaction a push credential
-// names.
+// names, or "" when credential is nil or not a push credential.
 func pushedTransactionHash(credential *mpp.Credential) string {
+	if credential == nil || !isPushCredential(credential) {
+		return ""
+	}
 	hash, _ := credential.Payload["hash"].(string)
 	return hash
 }
