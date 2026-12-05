@@ -2,6 +2,8 @@ package chargeserver
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
@@ -106,6 +109,115 @@ func TestChargeFlow_PrimaryAttributionMemoIsOptionalForPull(t *testing.T) {
 	require.NoError(t, err)
 	_, err = intent.Verify(ctx, credential, request.Map())
 	assert.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+}
+
+// A challenge with a body digest binds the body only through a transaction
+// that names it, so a pull transaction must carry its attribution memo.
+func TestChargeFlow_PullAttributionMemoIsRequiredWithBodyDigest(t *testing.T) {
+	ctx := context.Background()
+	request := buildRequest(t, false, nil)
+	digest := mpp.ComputeBodyDigest([]byte(`{"prompt":"hello"}`))
+
+	t.Run("transaction without attribution memo", func(t *testing.T) {
+		rpc := newMockRPC(request)
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+		require.NoError(t, err)
+		credential.Challenge.Digest = digest
+		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		assert.ErrorContains(t, err, "does not contain a matching Tempo transfer")
+	})
+
+	t.Run("transaction with attribution memo", func(t *testing.T) {
+		rpc := newMockRPC(request)
+		challenge := buildChallenge(t, request)
+		challenge.Digest = digest
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, challenge)
+		require.NoError(t, err)
+		require.Equal(t, digest, credential.Challenge.Digest)
+		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.NoError(t, err)
+	})
+}
+
+// A transaction an earlier release broadcast for a digest challenge without
+// its attribution memo, whose receipt wait failed, still settles on retry:
+// this server recorded broadcasting it for that challenge.
+func TestChargeFlow_PullRetryWithBodyDigestSettlesOwnBroadcastWithoutAttributionMemo(t *testing.T) {
+	for name, sponsored := range map[string]bool{"unsponsored": false, "sponsored": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			request := buildRequest(t, sponsored, nil)
+			rpc := newMockRPC(request)
+			failReceiptFetch := true
+			rpc.onGetReceipt = func(hash string) (*temporpc.JSONRPCResponse, error) {
+				if failReceiptFetch && len(rpc.sentRawTxs) > 0 {
+					failReceiptFetch = false
+					return nil, fmt.Errorf("temporary receipt rpc failure")
+				}
+				return &temporpc.JSONRPCResponse{Result: rpc.receipts[hash]}, nil
+			}
+			credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+			require.NoError(t, err)
+			store := &failBroadcastGetStore{MemoryStore: tempo.NewMemoryStore()}
+			config := IntentConfig{Store: store, RPC: rpc}
+			if sponsored {
+				config.FeePayerPrivateKey = feePayerKey
+			}
+			intent, err := NewIntent(config)
+			require.NoError(t, err)
+
+			// Broadcast as a release without the body digest rule did.
+			_, err = intent.Verify(ctx, credential, request.Map())
+			require.ErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
+			require.Len(t, rpc.sentRawTxs, 1)
+
+			credential.Challenge.Digest = mpp.ComputeBodyDigest([]byte(`{"prompt":"hello"}`))
+			rpc.onCall = drainedBalanceCall
+
+			// A failed read of the record is returned as is, not as a
+			// mismatch that would send a fresh challenge.
+			store.fail = true
+			_, err = intent.Verify(ctx, credential, request.Map())
+			require.ErrorIs(t, err, errBroadcastGet)
+			store.fail = false
+
+			// The record names this challenge only.
+			other := *credential
+			other.Challenge.ID = "other-challenge"
+			_, err = intent.Verify(ctx, &other, request.Map())
+			assert.ErrorContains(t, err, "does not contain a matching Tempo transfer")
+
+			receipt, err := intent.Verify(ctx, credential, request.Map())
+			require.NoError(t, err)
+			assert.Equal(t, mustTxHash(rpc.sentRawTxs[0]), receipt.Reference)
+
+			// Settlement removed the record; a resend of the same credential
+			// is answered as a replay, not as a mismatch.
+			_, err = intent.Verify(ctx, credential, request.Map())
+			assert.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+			assert.ErrorContains(t, err, "already used")
+			assert.Len(t, rpc.sentRawTxs, 1)
+		})
+	}
+}
+
+var errBroadcastGet = errors.New("broadcast record read failed")
+
+// failBroadcastGetStore fails reads of broadcast records while fail is set.
+type failBroadcastGetStore struct {
+	*tempo.MemoryStore
+	fail bool
+}
+
+func (s *failBroadcastGetStore) Get(ctx context.Context, key string) (string, bool, error) {
+	if s.fail && strings.HasPrefix(key, tempo.ReplayKeyPrefix+"broadcast:") {
+		return "", false, errBroadcastGet
+	}
+	return s.MemoryStore.Get(ctx, key)
 }
 
 // A challenge that configures this realm's attribution memo for another
