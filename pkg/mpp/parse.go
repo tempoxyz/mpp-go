@@ -151,16 +151,28 @@ func nextChallengeStart(header string, start int) int {
 	for end < len(header) && isTokenChar(header[end]) {
 		end++
 	}
-	if end == start || end >= len(header) {
+	if end == start {
 		return -1
 	}
-	if header[end] == '=' {
-		return -1
-	}
-	if header[end] == ' ' || header[end] == '\t' {
+	// A bare scheme (no token68 or auth-params) ends at a comma or at the
+	// end of the field; an auth-param always has an "=".
+	if end >= len(header) || header[end] == ',' {
 		return start
 	}
-	return -1
+	if header[end] != ' ' && header[end] != '\t' {
+		return -1
+	}
+	// Whitespace may come before an auth-param's "=" (RFC 9110 §11.2), so a
+	// token followed by spaces or tabs and then "=" is a parameter of the
+	// current scheme, not a new one.
+	next := end
+	for next < len(header) && (header[next] == ' ' || header[next] == '\t') {
+		next++
+	}
+	if next < len(header) && header[next] == '=' {
+		return -1
+	}
+	return start
 }
 
 func isAuthParamKeyChar(ch byte) bool {
