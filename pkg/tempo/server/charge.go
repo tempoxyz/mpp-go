@@ -143,25 +143,52 @@ type IntentConfig struct {
 	// (no memo, another memo or a server-set methodDetails.memo) is not bound
 	// to it, so its replay keys are still kept forever.
 	ExpireReplayKeys bool
-	// ZoneCredentialGrace is how long after its challenge expires a zone
-	// credential is still accepted, for a withdrawal that settled on Tempo
-	// before the challenge expired, as mppx's zoneCredentialGraceMs. It lets a
-	// payer whose withdrawal settled late in the challenge's lifetime redeem
-	// it on retry. Other credential types get no grace. It must be between
-	// zero (the default) and MaxZoneCredentialGrace (5 minutes). With it set,
-	// issued challenges carry the HMAC-bound _mppx_expiry_grace marker, and
-	// only a challenge carrying it gets the grace. It can't be combined with
-	// a Relay.
+	// CredentialGrace is how long after its challenge expires a hash or zone
+	// credential is still accepted, for a transaction or withdrawal that
+	// settled on Tempo before the challenge expired, as mppx's
+	// credentialGraceMs. It lets a payer whose payment settled late in the
+	// challenge's lifetime redeem it on retry instead of paying again. Other
+	// credential types get no grace. It must be between zero (the default)
+	// and MaxCredentialGrace (5 minutes). With it set, issued challenges carry
+	// the HMAC-bound _mppx_expiry_grace marker, and only a challenge carrying
+	// it gets the grace: a hash credential only for the marker this release
+	// issues, since earlier releases claimed transaction hashes only until
+	// the expiry. It can't be combined with a Relay.
+	//
+	// Set it once no replica on an earlier release verifies credentials with
+	// the same secret and Store, as mppx requires: such a replica refuses a
+	// late zone credential for a challenge this release marked, and with
+	// ExpireReplayKeys holds a transaction hash claim only ten minutes past
+	// the expiry, which clock skew between it and this verifier could let a
+	// late hash credential outlive.
 	//
 	// Replay keys outlast it: they are kept forever, or with ExpireReplayKeys
-	// until ten minutes after the grace ends.
+	// until ten minutes after the longest grace (MaxCredentialGrace) ends.
+	CredentialGrace time.Duration
+	// ZoneCredentialGrace sets CredentialGrace when CredentialGrace is zero.
+	//
+	// Deprecated: Use CredentialGrace, which also covers hash credentials.
 	ZoneCredentialGrace time.Duration
 }
 
-// MaxZoneCredentialGrace is the longest ZoneCredentialGrace a verifier
-// accepts, and how long after a challenge's expiry a Zone client stops
-// resuming its withdrawal.
-const MaxZoneCredentialGrace = zone.RedemptionGrace
+// MaxCredentialGrace is the longest CredentialGrace a verifier accepts, and
+// how long after a challenge's expiry a Zone client stops resuming its
+// withdrawal.
+const MaxCredentialGrace = zone.RedemptionGrace
+
+// MaxZoneCredentialGrace is MaxCredentialGrace.
+//
+// Deprecated: Use MaxCredentialGrace.
+const MaxZoneCredentialGrace = MaxCredentialGrace
+
+// resolveCredentialGrace returns the configured credential grace:
+// credentialGrace when set, else the deprecated zoneCredentialGrace.
+func resolveCredentialGrace(credentialGrace, zoneCredentialGrace time.Duration) time.Duration {
+	if credentialGrace != 0 {
+		return credentialGrace
+	}
+	return zoneCredentialGrace
+}
 
 // Intent verifies Tempo charge Credentials and returns Receipts.
 type Intent struct {
@@ -181,8 +208,8 @@ type Intent struct {
 	// expireReplayKeys claims replay keys with tempo.ExpiringStore; see
 	// IntentConfig.ExpireReplayKeys.
 	expireReplayKeys bool
-	// zoneCredentialGrace is IntentConfig.ZoneCredentialGrace.
-	zoneCredentialGrace time.Duration
+	// credentialGrace is IntentConfig.CredentialGrace.
+	credentialGrace time.Duration
 	// rpcClients holds the RPC clients built from URLs, so each is built
 	// once rather than per credential.
 	rpcClients *rpccache.Cache
@@ -197,34 +224,54 @@ var (
 )
 
 // ExpiryGrace returns how long after its challenge expires credential is
-// still accepted: IntentConfig.ZoneCredentialGrace for a zone credential,
-// whose settlement validateZone then requires to predate the expiry, and
-// none for every other credential type.
+// still accepted: IntentConfig.CredentialGrace for a hash or zone
+// credential, whose transaction validateHash or validateZone then requires to
+// predate the expiry, and none for every other credential type.
 func (i *Intent) ExpiryGrace(credential *mpp.Credential) time.Duration {
-	if credential == nil || i.zoneCredentialGrace <= 0 || !isZoneCredential(credential) {
+	if credential == nil || i.credentialGrace <= 0 {
 		return 0
 	}
 	// Only a challenge issued with the grace on carries the marker, bound by
 	// its HMAC: one issued without it, by an earlier release whose replay
-	// claims end at the expiry or with no grace, gets none.
-	if credential.Challenge.Opaque[expiryGraceKey] != challengemeta.ExpiryGraceValue {
-		return 0
+	// claims end at the expiry or with no grace, gets none. A hash credential
+	// gets none for the marker an earlier release issued, since that release
+	// claimed transaction hashes only until the expiry.
+	opaque := credential.Challenge.Opaque
+	switch {
+	case isZoneCredential(credential) && challengemeta.HasExpiryGrace(opaque):
+		return i.credentialGrace
+	case isHashCredential(credential) && challengemeta.HasHashExpiryGrace(opaque):
+		return i.credentialGrace
 	}
-	return i.zoneCredentialGrace
+	return 0
 }
 
 // IssuesExpiryGrace reports whether the challenges issued for this intent
 // carry the expiry grace marker (_mppx_expiry_grace) that ExpiryGrace
-// requires: whenever IntentConfig.ZoneCredentialGrace is set. It implements
+// requires: whenever IntentConfig.CredentialGrace is set. It implements
 // server.ExpiryGraceIssuer.
 func (i *Intent) IssuesExpiryGrace() bool {
-	return i.zoneCredentialGrace > 0
+	return i.credentialGrace > 0
 }
 
 // expiryGraceKey is the opaque metadata key of the expiry grace marker that
 // server.Mpp sets on challenges issued for an intent whose IssuesExpiryGrace
 // reports true, as mppx's _mppx_expiry_grace.
 const expiryGraceKey = challengemeta.ExpiryGraceKey
+
+// isProofCredential reports whether credential is a zero-amount proof, whose
+// replay key is its challenge ID rather than a transaction hash.
+func isProofCredential(credential *mpp.Credential) bool {
+	kind, _ := credential.Payload["type"].(string)
+	return kind == string(tempo.CredentialTypeProof)
+}
+
+// isHashCredential reports whether credential pays with a transaction the
+// client broadcast itself.
+func isHashCredential(credential *mpp.Credential) bool {
+	kind, _ := credential.Payload["type"].(string)
+	return kind == string(tempo.CredentialTypeHash)
+}
 
 // isZoneCredential reports whether credential pays with a Zone withdrawal.
 func isZoneCredential(credential *mpp.Credential) bool {
@@ -282,8 +329,9 @@ func newIntent(config IntentConfig) (*Intent, error) {
 		}
 		feePayerSigner = resolved
 	}
-	if config.ZoneCredentialGrace < 0 || config.ZoneCredentialGrace > MaxZoneCredentialGrace {
-		return nil, fmt.Errorf("tempo server: ZoneCredentialGrace must be between 0 and %s", MaxZoneCredentialGrace)
+	credentialGrace := resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace)
+	if credentialGrace < 0 || credentialGrace > MaxCredentialGrace {
+		return nil, fmt.Errorf("tempo server: CredentialGrace must be between 0 and %s", MaxCredentialGrace)
 	}
 	store := config.Store
 	if config.ExpireReplayKeys {
@@ -332,18 +380,18 @@ func newIntent(config IntentConfig) (*Intent, error) {
 		}
 	}
 	return &Intent{
-		rpc:                 config.RPC,
-		rpcURL:              config.RPCURL,
-		rpcClients:          new(rpccache.Cache),
-		feePayerSigner:      feePayerSigner,
-		feePayerPolicy:      feePayerPolicy,
-		feeTokens:           feeTokens,
-		feeToken:            feeToken,
-		hostedFeePayer:      hosted,
-		sponsorPolicy:       resolveSponsorPolicy(config),
-		store:               store,
-		expireReplayKeys:    config.ExpireReplayKeys,
-		zoneCredentialGrace: config.ZoneCredentialGrace,
+		rpc:              config.RPC,
+		rpcURL:           config.RPCURL,
+		rpcClients:       new(rpccache.Cache),
+		feePayerSigner:   feePayerSigner,
+		feePayerPolicy:   feePayerPolicy,
+		feeTokens:        feeTokens,
+		feeToken:         feeToken,
+		hostedFeePayer:   hosted,
+		sponsorPolicy:    resolveSponsorPolicy(config),
+		store:            store,
+		expireReplayKeys: config.ExpireReplayKeys,
+		credentialGrace:  credentialGrace,
 	}, nil
 }
 
@@ -578,6 +626,10 @@ func (i *Intent) validateHash(
 	if err := i.rejectUsedCredential(ctx, tempo.ChargeStoreKey(validated.payload.Hash), "transaction hash already used"); err != nil {
 		return err
 	}
+	// Refuse a credential past its grace before any RPC.
+	if err := validateChallengeExpiry(credential, i.ExpiryGrace(credential)); err != nil {
+		return err
+	}
 	receiptMap, err := fetchReceipt(ctx, validated.rpc, validated.payload.Hash)
 	if err != nil {
 		return err
@@ -612,6 +664,11 @@ func (i *Intent) validateHash(
 				return errPushMemoNotBound()
 			}
 		}
+	}
+	// A credential presented after its challenge expired is accepted only for
+	// a transaction mined before then; see IntentConfig.CredentialGrace.
+	if err := validateSettledBeforeExpiry(ctx, validated.rpc, credential, receiptMap, i.clock()); err != nil {
+		return err
 	}
 	// The primary transfer carries this challenge's attribution memo.
 	validated.challengeBound = true
@@ -704,15 +761,15 @@ func (i *Intent) validateZone(
 	validated.challengeBound = true
 	// A credential presented after its challenge expired is accepted only for
 	// a withdrawal that settled before then; see
-	// IntentConfig.ZoneCredentialGrace.
-	return validateZoneSettledBeforeExpiry(ctx, validated.rpc, credential, receipt, i.clock())
+	// IntentConfig.CredentialGrace.
+	return validateSettledBeforeExpiry(ctx, validated.rpc, credential, receipt, i.clock())
 }
 
-// validateZoneSettledBeforeExpiry rejects a zone credential presented after
-// its challenge expired unless the block of its settlement receipt was
-// produced before the expiry. A credential presented before the expiry needs
-// no lookup.
-func validateZoneSettledBeforeExpiry(ctx context.Context, rpc tempo.RPCClient, credential *mpp.Credential, receipt map[string]any, now time.Time) error {
+// validateSettledBeforeExpiry rejects a hash or zone credential presented
+// after its challenge expired unless the block of its transaction's receipt
+// was produced before the expiry. A credential presented before the expiry
+// needs no lookup.
+func validateSettledBeforeExpiry(ctx context.Context, rpc tempo.RPCClient, credential *mpp.Credential, receipt map[string]any, now time.Time) error {
 	expiresValue := credential.Challenge.Expires
 	expires, err := parseExpires(expiresValue)
 	if err != nil || now.Before(expires) {
@@ -1542,12 +1599,15 @@ func (i *Intent) claimReplayKey(ctx context.Context, credential *mpp.Credential,
 	if store, ok := i.store.(tempo.ExpiringStore); ok && i.expireReplayKeys && validated.challengeBound {
 		if expiresAt, ok := replayClaimExpiry(credential); ok {
 			// Held through the grace too, while the credential can still be
-			// presented. A zone withdrawal is held through the longest grace
-			// any verifier may grant, not only this one's, so a verifier with
-			// a longer grace on the same store can't accept it again.
+			// presented. A zone withdrawal, and a transaction hash paying a
+			// challenge issued with this release's grace marker, is held
+			// through the longest grace any verifier may grant, not only
+			// this one's, so a late hash credential, or a verifier with a
+			// longer grace on the same store, can't accept it again.
 			grace := i.ExpiryGrace(credential)
-			if isZoneCredential(credential) {
-				grace = MaxZoneCredentialGrace
+			if isZoneCredential(credential) ||
+				(!isProofCredential(credential) && challengemeta.HasHashExpiryGrace(credential.Challenge.Opaque)) {
+				grace = MaxCredentialGrace
 			}
 			return store.PutIfAbsentUntil(ctx, key, value, expiresAt.Add(grace))
 		}
@@ -1568,7 +1628,7 @@ func (i *Intent) claimReplayKey(ctx context.Context, credential *mpp.Credential,
 // claimReplayKey keeps those keys forever. The challenge ID is an HMAC over
 // the challenge's expiry, which server.Mpp verifies before settlement, and
 // credentials are only accepted before that expiry (a zone credential until
-// IntentConfig.ZoneCredentialGrace after it, which claimReplayKey adds), so
+// IntentConfig.CredentialGrace after it, which claimReplayKey adds), so
 // after it no challenge can accept the same bound proof, transaction or hash
 // again. The grace absorbs clock skew between verifier replicas and the
 // store.

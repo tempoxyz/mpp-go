@@ -182,9 +182,11 @@ func TestTransport_OnChallenge_NotCalledForReusedCredential(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
 	resp, err := tr.RoundTrip(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
+	// The resent hash credential is still refused at the retry limit: the
+	// payment it names is the one to reconcile.
+	assert.Nil(t, resp)
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
 	assert.Equal(t, defaultMaxPaymentRetries+1, calls)
 	assert.Equal(t, 1, hookCalls, "the same challenge must not be approved twice")
 	assert.Equal(t, 1, method.calls)
