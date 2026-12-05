@@ -81,6 +81,41 @@ func TestTransport_RoundTrip_KeepsAuthParamNamedPayment(t *testing.T) {
 	assert.True(t, strings.HasPrefix(retry.Get(mpp.HeaderPaymentAuthorization), "Payment "))
 }
 
+// TestTransport_RoundTrip_KeepsBareSchemeAfterStaleCredential pays a Challenge
+// that selects Payment-Authorization while Authorization holds a stale
+// Payment credential followed by a bare scheme: the retry drops only the
+// Payment member and keeps the bare scheme in Authorization.
+func TestTransport_RoundTrip_KeepsBareSchemeAfterStaleCredential(t *testing.T) {
+	challenge := challengeForURL(t, "http://api.example.com", "tempo", map[string]any{"amount": "1"},
+		mpp.WithHeader(mpp.HeaderPaymentAuthorization))
+	var retry http.Header
+	calls := 0
+	inner := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			header := http.Header{}
+			header.Set("WWW-Authenticate", mpptest.FormatChallenge(challenge))
+			return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody}, nil
+		}
+		retry = req.Header.Clone()
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+	})
+	stale, err := mpp.FormatCredential(newTestCredential("tempo"))
+	require.NoError(t, err)
+	method := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+	req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", stale+", ConnectionAuth")
+
+	resp, err := newTestTransport([]Method{method}, inner).RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, 2, calls)
+	assert.Equal(t, []string{"ConnectionAuth"}, retry.Values("Authorization"))
+	assert.True(t, strings.HasPrefix(retry.Get(mpp.HeaderPaymentAuthorization), "Payment "))
+}
+
 func TestSetPaymentCredential(t *testing.T) {
 	tests := []struct {
 		name                      string
@@ -149,6 +184,20 @@ func TestSetPaymentCredential(t *testing.T) {
 			header:          http.Header{"Authorization": {"Digest username=\"alice\", Payment\t=on, realm=\"r\", nonce=\"n\", Payment stale"}},
 			field:           "Payment-Authorization",
 			wantAuth:        []string{"Digest username=\"alice\", Payment\t=on, realm=\"r\", nonce=\"n\""},
+			wantPaymentAuth: []string{"Payment fresh"},
+		},
+		{
+			name:            "a bare scheme after a Payment member is kept",
+			header:          http.Header{"Authorization": {"Payment stale, ConnectionAuth"}},
+			field:           "Payment-Authorization",
+			wantAuth:        []string{"ConnectionAuth"},
+			wantPaymentAuth: []string{"Payment fresh"},
+		},
+		{
+			name:            "a bare scheme before a Payment member is kept",
+			header:          http.Header{"Authorization": {"ConnectionAuth, Payment stale"}},
+			field:           "Payment-Authorization",
+			wantAuth:        []string{"ConnectionAuth"},
 			wantPaymentAuth: []string{"Payment fresh"},
 		},
 		{

@@ -151,8 +151,13 @@ func nextChallengeStart(header string, start int) int {
 	for end < len(header) && isTokenChar(header[end]) {
 		end++
 	}
-	if end == start || end >= len(header) {
+	if end == start {
 		return -1
+	}
+	// A bare scheme (no token68 or auth-params) ends at a comma or at the
+	// end of the field; an auth-param always has an "=".
+	if end >= len(header) || header[end] == ',' {
+		return start
 	}
 	if header[end] != ' ' && header[end] != '\t' {
 		return -1
