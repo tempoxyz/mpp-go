@@ -502,6 +502,11 @@ func (p ChargeParams) challengeMeta() (map[string]string, error) {
 }
 
 // ChargeResult is either a Challenge or a verified (Credential, Receipt) pair.
+// When the same Credential is sent again for the same request after its
+// payment settled (its response was lost), the result carries the earlier
+// Receipt and the paid handler runs again to rebuild the response, as in
+// mppx; do work that must happen once per payment in Events.PaymentSucceeded,
+// which a recovery does not call.
 type ChargeResult struct {
 	// Challenge is returned when the client still needs to satisfy the payment.
 	// With several offers it is the offer the submitted Credential echoed, or

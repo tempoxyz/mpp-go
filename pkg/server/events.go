@@ -34,6 +34,8 @@ type Events struct {
 	// PaymentSucceeded is called after a Credential is verified and settled.
 	// It is not called again when the same Credential, sent again for the
 	// same request, recovers the Receipt of that settlement.
+	// Do non-idempotent fulfillment here rather than in the paid handler,
+	// which a recovery runs again.
 	PaymentSucceeded func(ctx context.Context, credential *mpp.Credential, receipt *mpp.Receipt)
 	// PaymentFailed is called when a submitted Credential is rejected or
 	// cannot be settled. credential is nil when it could not be parsed.
