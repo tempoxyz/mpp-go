@@ -798,11 +798,8 @@ func (i *Intent) validateTransaction(
 		return mpp.ErrInvalidPayload("failed to deserialize transaction payload")
 	}
 	transfers, ok := transactionTransfers(tx, request)
-	if !ok {
+	if !ok || !matchTransfers(transfers, expectedTransactionTransfers(request, credential.Challenge.Digest), credential.Challenge.Realm, credential.Challenge.ID) {
 		return mpp.ErrInvalidPayload("transaction does not contain a matching Tempo transfer")
-	}
-	if err := i.matchTransactionTransfers(ctx, tx, transfers, request, credential); err != nil {
-		return err
 	}
 	validated.challengeBound = boundToChallenge(transfers, credential.Challenge.Realm, credential.Challenge.ID)
 
@@ -922,77 +919,6 @@ func (i *Intent) validateTransaction(
 	validated.sender = sender
 	validated.tx = tx
 	return nil
-}
-
-// matchTransactionTransfers matches a pull transaction's transfers against
-// the charge. A transaction this server already broadcast for this challenge
-// (recordBroadcast), such as one an earlier release sent before its receipt
-// wait failed, is matched under the rules it was first sent with, which did
-// not require the attribution memo for a body digest; its retry then settles
-// from the receipt. A transaction matching only those rules that was already
-// settled is answered as a replay, and a failed Store read is returned as is,
-// so neither is answered with a fresh challenge.
-func (i *Intent) matchTransactionTransfers(ctx context.Context, tx *tempotx.Tx, transfers []decodedTransfer, request tempo.ChargeRequest, credential *mpp.Credential) error {
-	realm, challengeID := credential.Challenge.Realm, credential.Challenge.ID
-	if matchTransfers(transfers, expectedTransactionTransfers(request, credential.Challenge.Digest), realm, challengeID) {
-		return nil
-	}
-	mismatch := mpp.ErrInvalidPayload("transaction does not contain a matching Tempo transfer")
-	if credential.Challenge.Digest == "" || !matchTransfers(transfers, expectedTransfers(request), realm, challengeID) {
-		return mismatch
-	}
-	sponsored := request.MethodDetails.FeePayer
-	broadcastKey, replayKey, ok := transactionStoreKeys(tx, sponsored)
-	if !ok {
-		return mismatch
-	}
-	recorded, exists, err := i.store.Get(ctx, broadcastKey)
-	if err != nil {
-		return err
-	}
-	if sponsored {
-		recorded, _, _ = strings.Cut(recorded, " ")
-	}
-	if exists && recorded == challengeID {
-		return nil
-	}
-	reason := "transaction hash already used"
-	if sponsored {
-		reason = "sponsored transaction already used"
-	}
-	if err := i.rejectUsedCredential(ctx, replayKey, reason); err != nil {
-		return err
-	}
-	return mismatch
-}
-
-// transactionStoreKeys returns tx's broadcast record key (recordBroadcast)
-// and replay key: by its canonical hash, or for a sponsored transaction by
-// its sender-signed hash. It reports false when tx cannot be hashed.
-func transactionStoreKeys(tx *tempotx.Tx, sponsored bool) (broadcastKey, replayKey string, ok bool) {
-	sender, err := verifyTransactionSender(tx)
-	if err != nil {
-		return "", "", false
-	}
-	if sponsored {
-		clientHash, err := sponsoredTransactionHash(tx, sender)
-		if err != nil {
-			return "", "", false
-		}
-		return broadcastSponsoredStoreKey(clientHash), tempo.ChargeSponsoredTransactionStoreKey(clientHash), true
-	}
-	serialized, err := tempotx.Serialize(tx, nil)
-	if err == nil {
-		serialized, err = canonicalBroadcastTransaction(serialized)
-	}
-	if err != nil {
-		return "", "", false
-	}
-	hash, err := tempotx.ComputeHash(serialized)
-	if err != nil {
-		return "", "", false
-	}
-	return broadcastStoreKey(hash.Hex()), tempo.ChargeStoreKey(hash.Hex()), true
 }
 
 // rejectUsedCredential reads replay state without claiming it, so replays are
