@@ -84,7 +84,7 @@ func serve(c *ginfw.Context, result *server.ChargeResult, err error) {
 	// The payment has settled: a receipt that cannot be formatted is left
 	// out rather than failing the request.
 	receipt, _ := mpp.FormatReceiptWithError(result.Receipt)
-	ctx := server.ContextWithPayment(c.Request.Context(), result.Credential, result.Receipt)
+	ctx := server.ContextWithIdentity(server.ContextWithPayment(c.Request.Context(), result.Credential, result.Receipt), result)
 	c.Request = c.Request.WithContext(ctx)
 	c.Set(credentialKey, result.Credential)
 	c.Set(receiptKey, result.Receipt)

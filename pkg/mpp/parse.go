@@ -641,7 +641,16 @@ func ParseCredential(header string) (*Credential, error) {
 		}
 	}
 
-	source := anyStr(data["source"])
+	// The source is an optional string, as in mppx: a present source of any
+	// other JSON type, null included, is rejected rather than stringified.
+	var source string
+	if sourceRaw, ok := data["source"]; ok {
+		s, isString := sourceRaw.(string)
+		if !isString {
+			return nil, fmt.Errorf("mpp: credential source must be a string")
+		}
+		source = s
+	}
 
 	return &Credential{
 		Challenge: echo,

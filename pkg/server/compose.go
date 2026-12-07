@@ -18,7 +18,7 @@ import (
 type Offer = ComposeConfig
 
 // ComposeConfig pairs an Mpp instance with the ChargeParams for one payment
-// method. Pass one or more of these to ComposeMiddleware to advertise multiple
+// method and intent (ChargeParams.Intent, charge by default). Pass one or more of these to ComposeMiddleware to advertise multiple
 // payment options on a single route. New code can use its alias Offer.
 type ComposeConfig struct {
 	Mpp    *Mpp
@@ -303,14 +303,9 @@ func composeChallengeCollectionError(malformed, collectErr error) error {
 func findEntriesByMethodIntent(entries []composedEntry, cred *mpp.Credential) []composedEntry {
 	var matched []composedEntry
 	for _, entry := range entries {
-		method := entry.mpp.method
-		if cred.Challenge.Method != method.Name() {
-			continue
+		if entry.offersMethodIntent(cred) {
+			matched = append(matched, entry)
 		}
-		if _, ok := method.Intents()[cred.Challenge.Intent]; !ok {
-			continue
-		}
-		matched = append(matched, entry)
 	}
 	return matched
 }
@@ -374,14 +369,16 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 }
 
 // offersMethodIntent reports whether the entry offers the credential's
-// method and intent.
+// method and intent: the entry's own intent (ChargeParams.Intent), not any
+// intent its method supports, so a route offering one method's charge and
+// session matches each Credential to the offer of its intent.
 func (entry composedEntry) offersMethodIntent(cred *mpp.Credential) bool {
 	method := entry.mpp.method
 	if cred.Challenge.Method != method.Name() {
 		return false
 	}
-	_, ok := method.Intents()[cred.Challenge.Intent]
-	return ok
+	intent, err := methodIntent(method, entry.params.intentName())
+	return err == nil && cred.Challenge.Intent == intent.Name()
 }
 
 // offersMethod reports whether any entry offers the credential's method,

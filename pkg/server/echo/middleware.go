@@ -92,7 +92,7 @@ func serve(c *echofw.Context, response *echofw.Response, next echofw.HandlerFunc
 
 	// The payment has settled: DeferPaymentReceipt leaves out a receipt that
 	// cannot be formatted rather than failing the request.
-	ctx := server.ContextWithPayment(c.Request().Context(), result.Credential, result.Receipt)
+	ctx := server.ContextWithIdentity(server.ContextWithPayment(c.Request().Context(), result.Credential, result.Receipt), result)
 	c.SetRequest(c.Request().WithContext(ctx))
 	c.Set(credentialKey, result.Credential)
 	c.Set(receiptKey, result.Receipt)
