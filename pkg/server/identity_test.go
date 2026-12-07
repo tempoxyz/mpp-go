@@ -363,3 +363,54 @@ func TestIdentityMixedOffersReturnsEchoedOffersRejection(t *testing.T) {
 	assert.Equal(t, IdentityForbidden, rejection.Status)
 	assert.Equal(t, http.StatusForbidden, rejection.StatusCode())
 }
+
+func TestIdentityAnyOfMemberFlagSetLaterRequiresAuth(t *testing.T) {
+	t.Parallel()
+
+	member := &IdentityVerifier{Verify: func(*http.Request) IdentityVerification {
+		return IdentityVerification{Status: IdentityValid, Value: "user-1"}
+	}}
+	other := &IdentityVerifier{Verify: func(*http.Request) IdentityVerification {
+		return IdentityVerification{Status: IdentityMissing}
+	}}
+	either := AnyOf(member, other)
+	// The first member starts reading Authorization after AnyOf was built.
+	member.ReadsAuthorization = true
+
+	payment := newTestServer(t, composeTestMethod{name: "alpha"}, composeRealm, composeSecret)
+	_, err := payment.ChargeRequest(identityRequest("", ""), ChargeParams{
+		Amount:   "1.00",
+		Identity: []*IdentityVerifier{either},
+	})
+	require.ErrorIs(t, err, errIdentityAuthorization)
+}
+
+func TestDecideIdentitySkipsDuplicateHeaderValues(t *testing.T) {
+	t.Parallel()
+
+	missing := IdentityVerification{Status: IdentityMissing, Header: http.Header{"Www-Authenticate": {"Bearer"}}}
+	rejection := decideIdentity([]IdentityVerification{missing, missing})
+	require.NotNil(t, rejection)
+	assert.Equal(t, []string{"Bearer"}, rejection.Header.Values("Www-Authenticate"))
+}
+
+func TestHasPaymentCredential(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		header http.Header
+		want   bool
+	}{
+		{"none", http.Header{}, false},
+		{"bearer only", http.Header{"Authorization": {"Bearer " + strings.Repeat("a", 20000)}}, false},
+		{"malformed payment", http.Header{"Authorization": {"Payment not-base64!!"}}, true},
+		{"payment after bearer", http.Header{"Authorization": {"Bearer good, Payment abc"}}, true},
+		{"payment authorization header", http.Header{"Payment-Authorization": {"Payment abc"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, hasPaymentCredential(tc.header))
+		})
+	}
+}

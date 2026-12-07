@@ -76,7 +76,8 @@ func ReceiptFromContext(ctx context.Context) *mpp.Receipt {
 	return v
 }
 
-// ChargeMiddleware creates an http.Handler middleware for the charge intent.
+// ChargeMiddleware creates an http.Handler middleware for the charge intent,
+// or the intent params.Intent names.
 //
 // It runs Mpp.ChargeRequest for each request with the provided ChargeParams,
 // which reads the incoming Authorization or Payment-Authorization header, body
@@ -250,8 +251,10 @@ func setPaymentReceiptForStatus(header http.Header, status int, receipt string) 
 // cannot leave a partial set of offers; it is classified by
 // ChallengeSerializationError (414 or 500). Nil challenges are skipped.
 func WritePaymentResponse(w http.ResponseWriter, err error, challenges ...*mpp.Challenge) {
-	var identityErr *IdentityError
-	if errors.As(err, &identityErr) {
+	// Only an IdentityError itself is an identity rejection: one wrapped in
+	// another error, such as an intent's PaymentError cause, is that error's
+	// detail and must not replace its problem or skip its redaction.
+	if identityErr, ok := err.(*IdentityError); ok { //nolint:errorlint // a wrapped IdentityError is not a rejection
 		// An identity rejection issues no Challenge.
 		identityErr.ServeHTTP(w, nil)
 		return

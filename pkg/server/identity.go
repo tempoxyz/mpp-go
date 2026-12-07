@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -115,6 +116,24 @@ func AnyOf(first, second *IdentityVerifier, more ...*IdentityVerifier) *Identity
 	return &IdentityVerifier{ReadsAuthorization: reads, members: members}
 }
 
+// readsAuthorization reports whether v or any AnyOf member, at any depth,
+// reads Authorization now: a member's flag set after AnyOf was built still
+// counts.
+func (v *IdentityVerifier) readsAuthorization() bool {
+	if v == nil {
+		return false
+	}
+	if v.ReadsAuthorization {
+		return true
+	}
+	for _, member := range v.members {
+		if member.readsAuthorization() {
+			return true
+		}
+	}
+	return false
+}
+
 // IdentityError is an identity rejection: the response an HTTP flow returns
 // when an offer's identity verifiers reject the request. No Challenge is
 // issued and no Payment credential is verified or settled.
@@ -136,9 +155,13 @@ func (e *IdentityError) Error() string {
 }
 
 // StatusCode returns the HTTP status code of the rejection: 401 for missing
-// or invalid, 403 for forbidden and 503 for unavailable.
+// or invalid, 403 for forbidden, 503 for unavailable and 500 for any other
+// status.
 func (e *IdentityError) StatusCode() int {
-	return identityStatusCodes[e.Status]
+	if code, ok := identityStatusCodes[e.Status]; ok {
+		return code
+	}
+	return http.StatusInternalServerError
 }
 
 // ServeHTTP writes the rejection as mppx does: Cache-Control: no-store and
@@ -157,7 +180,7 @@ func (e *IdentityError) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	if code != http.StatusForbidden {
 		header.Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(code)
-		_, _ = w.Write([]byte(e.Reason))
+		_, _ = w.Write([]byte(e.Reason)) //nolint:gosec // G705: served as text/plain, as mppx sends the reason
 		return
 	}
 	detail := e.Reason
@@ -284,7 +307,11 @@ func decideIdentity(outcomes []IdentityVerification) *IdentityError {
 		normalized := normalizeIdentity(outcome)
 		for name, values := range normalized.Header {
 			for _, value := range values {
-				header.Add(name, value)
+				// A verifier reached twice, such as one shared by two AnyOf
+				// members, sends its challenge once.
+				if !slices.Contains(header.Values(name), value) {
+					header.Add(name, value)
+				}
 			}
 		}
 		if winner == nil || rank(normalized.Status) < rank(winner.Status) {
@@ -350,7 +377,7 @@ func verifyIdentity(entries []composedEntry, r *http.Request) (identityOutcome, 
 			if err := checkIdentityVerifier(verifier); err != nil {
 				return identityOutcome{}, err
 			}
-			if verifier.ReadsAuthorization && !entry.mpp.requiresAuth {
+			if verifier.readsAuthorization() && !entry.mpp.requiresAuth {
 				return identityOutcome{}, errIdentityAuthorization
 			}
 			hasIdentity = true
@@ -388,8 +415,14 @@ func verifyIdentity(entries []composedEntry, r *http.Request) (identityOutcome, 
 func hasPaymentCredential(header http.Header) bool {
 	for _, name := range []string{mpp.HeaderAuthorization, mpp.HeaderPaymentAuthorization} {
 		for _, value := range header.Values(name) {
-			if credential, err := mpp.FindPaymentAuthorizationStrict(value); err != nil || credential != "" {
-				return true
+			// Any Payment scheme counts, even in a header the strict
+			// extractor refuses (oversized or with several credentials); an
+			// oversized header of another scheme carries none.
+			for _, item := range mpp.SplitAuthenticate(value) {
+				name, _, _ := strings.Cut(strings.TrimSpace(item), " ")
+				if strings.EqualFold(name, mpp.SchemePayment) {
+					return true
+				}
 			}
 		}
 	}
