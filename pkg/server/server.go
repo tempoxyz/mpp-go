@@ -329,6 +329,21 @@ func isNilMethod(method Method) bool {
 	return false
 }
 
+// methodIntent returns the intent method registers under name. The key must
+// equal the intent's Name: Charge signs Name into the Challenge, and
+// ValidateCredential and BroadcastCredential look the intent up by that signed
+// name, so a key that differs would verify Credentials with another intent.
+func methodIntent(method Method, name string) (Intent, error) {
+	intent, ok := method.Intents()[name]
+	if !ok || intent == nil {
+		return nil, fmt.Errorf("method %q does not support %s intent", method.Name(), name)
+	}
+	if got := intent.Name(); got != name {
+		return nil, fmt.Errorf("method %q registers intent %q under key %q: keys must equal the intent's Name", method.Name(), got, name)
+	}
+	return intent, nil
+}
+
 // Realm returns the WWW-Authenticate realm used by this payment handler.
 func (m *Mpp) Realm() string {
 	return m.realm
@@ -391,6 +406,12 @@ func (m *Mpp) VerifyCredential(ctx context.Context, credential *mpp.Credential) 
 // the framework adapters set them from the HTTP request; set them yourself
 // only when calling Charge for another transport.
 type ChargeParams struct {
+	// Intent is the method intent this offer is for, such as "session", and
+	// the key Charge looks up in the method's Intents. Empty means charge.
+	// Offers of an intent other than charge carry the generic request built
+	// from Amount, Currency, Recipient, ExternalID, FeePayer and ChainID:
+	// ChargeRequestBuilder and ChargeOffersBuilder build charge requests only.
+	Intent string
 	// Authorization is the incoming Authorization header value. ChargeRequest
 	// sets it from the request.
 	Authorization string
@@ -458,6 +479,15 @@ type ChargeParams struct {
 	// ScopeFromHTTPRequest and WithDefaultScope). Setting both to different
 	// values is a server error.
 	MppxScope string
+}
+
+// intentName returns the method intent the params are for: Intent, or
+// charge when it is empty.
+func (p ChargeParams) intentName() string {
+	if p.Intent == "" {
+		return mpp.IntentCharge
+	}
+	return p.Intent
 }
 
 // mppxScopeKey is the reserved opaque metadata key of the route scope, as in
@@ -566,7 +596,7 @@ func (r *ChargeResult) offers() []*mpp.Challenge {
 
 // buildChargeRequest produces the canonical request map for a charge operation.
 func (m *Mpp) buildChargeRequest(params ChargeParams) (map[string]any, error) {
-	if builder, ok := m.method.(ChargeRequestBuilder); ok {
+	if builder, ok := m.method.(ChargeRequestBuilder); ok && params.intentName() == mpp.IntentCharge {
 		request, err := builder.BuildChargeRequest(params)
 		if err != nil {
 			return nil, err
@@ -596,7 +626,7 @@ func (m *Mpp) buildChargeRequest(params ChargeParams) (map[string]any, error) {
 // a charge operation.
 func (m *Mpp) buildChargeRequests(params ChargeParams) ([]map[string]any, error) {
 	builder, ok := m.method.(ChargeOffersBuilder)
-	if !ok {
+	if !ok || params.intentName() != mpp.IntentCharge {
 		request, err := m.buildChargeRequest(params)
 		if err != nil {
 			return nil, err
@@ -640,8 +670,8 @@ func selectChargeOffer(authorization string, requests []map[string]any) int {
 	return 0
 }
 
-// Charge handles a charge intent with human-readable amounts, for any
-// transport: params carries the Credential (Authorization or
+// Charge handles a charge, or the intent params.Intent names, with
+// human-readable amounts, for any transport: params carries the Credential (Authorization or
 // PaymentAuthorization) and the request Body and MppxScope to bind. For an
 // HTTP request, ChargeRequest reads those from the request instead.
 //
@@ -667,9 +697,9 @@ func (m *Mpp) chargeWithEvents(ctx context.Context, params ChargeParams, challen
 }
 
 func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, error) {
-	intent, ok := m.method.Intents()[mpp.IntentCharge]
-	if !ok {
-		return nil, fmt.Errorf("method %q does not support charge intent", m.method.Name())
+	intent, err := methodIntent(m.method, params.intentName())
+	if err != nil {
+		return nil, err
 	}
 
 	requests, err := m.buildChargeRequests(params)
