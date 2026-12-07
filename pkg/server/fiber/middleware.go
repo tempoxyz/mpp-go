@@ -150,7 +150,8 @@ func readBody(c *fiberfw.Ctx) ([]byte, error) {
 }
 
 // httpRequest returns the net/http request the charge flow reads: the Fiber
-// request's method, path, query, headers, TLS state, body and user context.
+// request's method, path, query, headers, remote address, TLS state, body and
+// user context.
 func httpRequest(c *fiberfw.Ctx, body []byte) *http.Request {
 	r := &http.Request{
 		Method:        c.Method(),
@@ -162,6 +163,7 @@ func httpRequest(c *fiberfw.Ctx, body []byte) *http.Request {
 		Body:          io.NopCloser(bytes.NewReader(body)),
 		ContentLength: int64(len(body)),
 		Host:          string(c.Request().Host()),
+		RemoteAddr:    c.Context().RemoteAddr().String(),
 		RequestURI:    string(c.Request().RequestURI()),
 		TLS:           c.Context().TLSConnectionState(),
 	}

@@ -81,8 +81,10 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 // and a Credential that only a rejected offer issued gets the rejection.
 func (f paymentFlow) serveIdentified(r *http.Request, body []byte, identity identityOutcome) (*ChargeResult, error) {
 	credential, source, err := composePaymentCredential(f.entries, r.Header)
-	if identity.rejection != nil && err == nil && credential != "" && echoesOnly(identity, credential) {
-		return failedResult(identity.rejection)
+	if identity.rejection != nil && err == nil && credential != "" {
+		if rejection := echoedRejection(identity, credential); rejection != nil {
+			return failedResult(rejection)
+		}
 	}
 	f.entries = identity.accepted
 	if err != nil {
@@ -106,24 +108,25 @@ func (f paymentFlow) serveIdentified(r *http.Request, body []byte, identity iden
 	return f.run(r.Context(), credential, source, ScopeFromHTTPRequest(r, ""), body)
 }
 
-// echoesOnly reports whether credential echoes the method and intent of a
-// rejected offer and of no accepted one.
-func echoesOnly(identity identityOutcome, credential string) bool {
+// echoedRejection returns the rejection of the rejected offer whose method
+// and intent credential echoes, or nil when it echoes an accepted offer's or
+// none.
+func echoedRejection(identity identityOutcome, credential string) *IdentityError {
 	cred, err := mpp.ParseCredential(credential)
 	if err != nil {
-		return false
+		return nil
 	}
 	for _, entry := range identity.accepted {
 		if entry.offersMethodIntent(cred) {
-			return false
+			return nil
 		}
 	}
-	for _, entry := range identity.rejected {
+	for i, entry := range identity.rejected {
 		if entry.offersMethodIntent(cred) {
-			return true
+			return identity.rejections[i]
 		}
 	}
-	return false
+	return nil
 }
 
 // requiresHTTPS reports whether any offer's Mpp is in HTTPS-only mode.

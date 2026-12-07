@@ -333,6 +333,8 @@ type identityOutcome struct {
 	accepted []composedEntry
 	// rejected lists the other offers.
 	rejected []composedEntry
+	// rejections holds each rejected offer's rejection, in rejected's order.
+	rejections []*IdentityError
 	// rejection is the first rejected offer's rejection.
 	rejection *IdentityError
 	// values holds every valid verifier's value.
@@ -363,6 +365,7 @@ func verifyIdentity(entries []composedEntry, r *http.Request) (identityOutcome, 
 		values:   map[*IdentityVerifier]any{},
 	}
 	outcome := identityOutcome{accepted: make([]composedEntry, 0, len(entries)), values: ctx.values}
+	credential := hasPaymentCredential(r.Header)
 	for _, entry := range entries {
 		rejection := ctx.verify(entry.params.Identity)
 		entry.params.Identity = nil
@@ -370,11 +373,12 @@ func verifyIdentity(entries []composedEntry, r *http.Request) (identityOutcome, 
 			outcome.accepted = append(outcome.accepted, entry)
 			continue
 		}
+		rejection.credential = credential
 		if outcome.rejection == nil {
-			rejection.credential = hasPaymentCredential(r.Header)
 			outcome.rejection = rejection
 		}
 		outcome.rejected = append(outcome.rejected, entry)
+		outcome.rejections = append(outcome.rejections, rejection)
 	}
 	return outcome, nil
 }
