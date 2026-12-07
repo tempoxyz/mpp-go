@@ -377,8 +377,8 @@ func (entry composedEntry) offersMethodIntent(cred *mpp.Credential) bool {
 	if cred.Challenge.Method != method.Name() {
 		return false
 	}
-	intent, ok := method.Intents()[entry.params.intentName()]
-	return ok && cred.Challenge.Intent == intent.Name()
+	intent, err := methodIntent(method, entry.params.intentName())
+	return err == nil && cred.Challenge.Intent == intent.Name()
 }
 
 // offersMethod reports whether any entry offers the credential's method,

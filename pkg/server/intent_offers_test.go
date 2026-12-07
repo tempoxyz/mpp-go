@@ -158,3 +158,41 @@ func TestComposeRejectsCredentialForAnotherIntentOfTheMethod(t *testing.T) {
 	require.True(t, result.IsChallenge())
 	assert.Equal(t, mpp.IntentCharge, result.Challenge.Intent)
 }
+
+// mismatchedIntentMethod registers its session intent under the key "stream",
+// so a Challenge signed for "session" would be verified under another key.
+type mismatchedIntentMethod struct{}
+
+func (mismatchedIntentMethod) Name() string { return "tempo" }
+
+func (mismatchedIntentMethod) Intents() map[string]Intent {
+	return map[string]Intent{
+		mpp.IntentCharge:  namedTestIntent{method: "tempo", name: mpp.IntentCharge},
+		"stream":          namedTestIntent{method: "tempo", name: mpp.IntentSession},
+		mpp.IntentSession: namedTestIntent{method: "tempo", name: mpp.IntentCharge},
+	}
+}
+
+func TestMppChargeRejectsIntentKeyDifferentFromName(t *testing.T) {
+	t.Parallel()
+
+	payment := newTestServer(t, mismatchedIntentMethod{}, composeRealm, composeSecret)
+	_, err := payment.Charge(context.Background(), ChargeParams{Intent: "stream", Amount: "1000"})
+	assert.EqualError(t, err, `method "tempo" registers intent "session" under key "stream": keys must equal the intent's Name`)
+	_, err = payment.Charge(context.Background(), ChargeParams{Intent: mpp.IntentSession, Amount: "1000"})
+	assert.EqualError(t, err, `method "tempo" registers intent "charge" under key "session": keys must equal the intent's Name`)
+
+	// The charge key still matches its Name and keeps working.
+	result, err := payment.Charge(context.Background(), ChargeParams{Amount: "1000"})
+	require.NoError(t, err)
+	assert.Equal(t, mpp.IntentCharge, result.Challenge.Intent)
+}
+
+func TestComposeRejectsOfferWhoseIntentKeyDiffersFromName(t *testing.T) {
+	t.Parallel()
+
+	payment := newTestServer(t, mismatchedIntentMethod{}, composeRealm, composeSecret)
+	_, err := Compose(context.Background(), "", Offer{Mpp: payment, Params: ChargeParams{Intent: "stream", Amount: "1000"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `keys must equal the intent's Name`)
+}

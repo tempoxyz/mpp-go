@@ -329,6 +329,21 @@ func isNilMethod(method Method) bool {
 	return false
 }
 
+// methodIntent returns the intent method registers under name. The key must
+// equal the intent's Name: Charge signs Name into the Challenge, and
+// ValidateCredential and BroadcastCredential look the intent up by that signed
+// name, so a key that differs would verify Credentials with another intent.
+func methodIntent(method Method, name string) (Intent, error) {
+	intent, ok := method.Intents()[name]
+	if !ok || intent == nil {
+		return nil, fmt.Errorf("method %q does not support %s intent", method.Name(), name)
+	}
+	if got := intent.Name(); got != name {
+		return nil, fmt.Errorf("method %q registers intent %q under key %q: keys must equal the intent's Name", method.Name(), got, name)
+	}
+	return intent, nil
+}
+
 // Realm returns the WWW-Authenticate realm used by this payment handler.
 func (m *Mpp) Realm() string {
 	return m.realm
@@ -682,10 +697,9 @@ func (m *Mpp) chargeWithEvents(ctx context.Context, params ChargeParams, challen
 }
 
 func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, error) {
-	name := params.intentName()
-	intent, ok := m.method.Intents()[name]
-	if !ok {
-		return nil, fmt.Errorf("method %q does not support %s intent", m.method.Name(), name)
+	intent, err := methodIntent(m.method, params.intentName())
+	if err != nil {
+		return nil, err
 	}
 
 	requests, err := m.buildChargeRequests(params)
