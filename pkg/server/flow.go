@@ -69,6 +69,13 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 	if len(identity.accepted) == 0 {
 		// Every offer rejects the request's identity: no Challenge is
 		// issued and no Payment credential read, as mppx's route identity.
+		// A Credential that echoes one rejected offer gets that offer's
+		// rejection, as mppx calls the matched handler first.
+		if credential, _, err := composePaymentCredential(f.entries, r.Header); err == nil && credential != "" {
+			if rejection := echoedRejection(identity, credential); rejection != nil {
+				return failedResult(rejection)
+			}
+		}
 		return failedResult(identity.rejection)
 	}
 	result, err := f.serveIdentified(r, body, identity)

@@ -364,6 +364,52 @@ func TestIdentityMixedOffersReturnsEchoedOffersRejection(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rejection.StatusCode())
 }
 
+func TestIdentityAllRejectedReturnsEchoedOffersRejection(t *testing.T) {
+	t.Parallel()
+
+	// tier forbids every request without X-Tier: gold.
+	tier := &IdentityVerifier{Verify: func(r *http.Request) IdentityVerification {
+		if r.Header.Get("X-Tier") == "gold" {
+			return IdentityVerification{Status: IdentityValid}
+		}
+		return IdentityVerification{Status: IdentityForbidden, Reason: "gold tier required"}
+	}}
+	newMpp := func(name string) *Mpp {
+		payment, err := New(composeTestMethod{name: name}, composeRealm, composeSecret, WithRequiresAuth(true))
+		require.NoError(t, err)
+		return payment
+	}
+	offers := []Offer{
+		{Mpp: newMpp("alpha"), Params: ChargeParams{Amount: "1.00", Identity: []*IdentityVerifier{bearerIdentity(nil)}}},
+		{Mpp: newMpp("gamma"), Params: ChargeParams{Amount: "3.00", Identity: []*IdentityVerifier{tier}}},
+	}
+
+	r := identityRequest("Bearer good", "")
+	r.Header.Set("X-Tier", "gold")
+	issued, err := ComposeRequest(r, offers...)
+	require.NoError(t, err)
+	var gammaOffer *mpp.Challenge
+	for _, challenge := range issued.Challenges {
+		if challenge.Method == "gamma" {
+			gammaOffer = challenge
+		}
+	}
+	require.NotNil(t, gammaOffer)
+
+	// Every offer rejects this request; the Credential echoes the second, so
+	// the response is its rejection, as mppx calls the matched handler.
+	_, err = ComposeRequest(identityRequest("Bearer wrong", paymentFor(gammaOffer)), offers...)
+	var rejection *IdentityError
+	require.ErrorAs(t, err, &rejection)
+	assert.Equal(t, IdentityForbidden, rejection.Status)
+	assert.Equal(t, "gold tier required", rejection.Reason)
+
+	// Without a Credential, the first offer's rejection decides.
+	_, err = ComposeRequest(identityRequest("Bearer wrong", ""), offers...)
+	require.ErrorAs(t, err, &rejection)
+	assert.NotEqual(t, IdentityForbidden, rejection.Status)
+}
+
 func TestIdentityAnyOfMemberFlagSetLaterRequiresAuth(t *testing.T) {
 	t.Parallel()
 
