@@ -277,18 +277,12 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		// pushedByTransport reports whether the last request carried a push
 		// credential the Transport sent (a hash credential's transfer or a
-		// zone credential's withdrawal, already on chain). Every 402 answering
-		// it is reported with the transaction hash, unless it offers the same
-		// Challenge again and a round is left to resend the credential.
+		// zone credential's withdrawal, already on chain). A 402 offering a
+		// new Challenge to it is reported with the transaction hash below,
+		// even on the last round the retry limit allows.
 		pushedByTransport := sent && !callerPaid && sentCred != nil && isPushCredential(sentCred)
 		atRetryLimit := retries >= t.maxRetries
-		if pushedByTransport && (atRetryLimit || (problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge)) {
-			// No round may follow: not at the retry limit, nor after an
-			// invalid-challenge answer (possibly a replay of a settled
-			// payment), whose fresh Challenge is not paid.
-			return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
-		}
-		if atRetryLimit {
+		if atRetryLimit && !pushedByTransport {
 			return resp, nil
 		}
 
@@ -301,11 +295,6 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if len(candidates) > 0 && t.orderChallenges != nil {
 			candidates, err = t.orderCandidates(baseRequest.Context(), candidates)
 			if err != nil {
-				if pushedByTransport {
-					// Nothing new would be paid: the pushed payment is still
-					// the one to reconcile.
-					return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
-				}
 				drainAndClose(resp.Body)
 				return nil, err
 			}
@@ -314,11 +303,6 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			// A 402 answering a paid retry without a payable challenge (such
 			// as a rejected credential) is the server's final answer. A 402
 			// to the unpaid request is an error, as in mppx.
-			// After a push credential the Transport sent, the payment it
-			// names is reported instead.
-			if pushedByTransport {
-				return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
-			}
 			if sent {
 				return resp, nil
 			}
@@ -418,6 +402,11 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			return resp, nil
 		}
+		if atRetryLimit {
+			// The same Challenge is offered again, but the retry limit
+			// allows no more rounds.
+			return resp, nil
+		}
 
 		// Prepare the retry before paying for it. A credential created for a
 		// request that cannot be sent again is spent without ever reaching
@@ -479,9 +468,8 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 // set on the request itself (any header whose value uses the Payment scheme).
 // It is also returned when a push credential the Transport sent (a Tempo hash
 // or zone credential, whose payment is already on chain) is answered with a
-// 402 the Transport does not resend it for (any 402 except the same Challenge
-// offered again with a round left): paying a new Challenge would pay twice, so
-// TransactionHash names the payment to reconcile instead.
+// 402 offering a new Challenge: paying it would pay twice, so TransactionHash
+// names the payment to reconcile instead, as mppx does.
 // The server may have settled the payment, so do not blindly retry: reconcile
 // it using Challenge and Credential. It matches mppx's
 // PaymentOutcomeUnknownError.
@@ -1104,8 +1092,8 @@ func (t *Transport) configuredMethods() []Method {
 	return t.methodList
 }
 
-// pushedPaymentUnknown closes resp, a 402 answering the push credential the
-// Transport sent, and returns the
+// pushedPaymentUnknown closes resp, a 402 offering a new Challenge to the
+// push credential the Transport sent, and returns the
 // *PaymentOutcomeUnknownError naming its transaction, recorded on req's
 // payment state. The body is closed without draining it, so a server that
 // stalls it can't hold back the error.
