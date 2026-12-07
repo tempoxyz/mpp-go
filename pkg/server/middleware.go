@@ -76,7 +76,8 @@ func ReceiptFromContext(ctx context.Context) *mpp.Receipt {
 	return v
 }
 
-// ChargeMiddleware creates an http.Handler middleware for the charge intent.
+// ChargeMiddleware creates an http.Handler middleware for the charge intent,
+// or the intent params.Intent names.
 //
 // It runs Mpp.ChargeRequest for each request with the provided ChargeParams,
 // which reads the incoming Authorization or Payment-Authorization header, body
