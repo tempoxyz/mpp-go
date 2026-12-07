@@ -391,6 +391,14 @@ func (m *Mpp) VerifyCredential(ctx context.Context, credential *mpp.Credential) 
 // the framework adapters set them from the HTTP request; set them yourself
 // only when calling Charge for another transport.
 type ChargeParams struct {
+	// Identity lists the route identity verifiers this offer requires, as
+	// mppx's route identity: an HTTP flow (ChargeMiddleware,
+	// ComposeMiddleware, ChargeRequest, ComposeRequest and the Gin, Echo and
+	// Fiber adapters) runs them, each once per request, before it issues a
+	// Challenge or reads a Payment credential, and answers a rejection with
+	// 401, 403 or 503 instead of a 402. Charge, Compose and the MCP
+	// transport return an error when it is set.
+	Identity []*IdentityVerifier
 	// Authorization is the incoming Authorization header value. ChargeRequest
 	// sets it from the request.
 	Authorization string
@@ -517,6 +525,8 @@ type ChargeResult struct {
 
 	// err is the error returned with this result, written by ServeHTTP.
 	err error
+	// identity holds the values the request's identity verifiers verified.
+	identity map[*IdentityVerifier]any
 }
 
 // IsChallenge returns true if the result is a 402 challenge. A nil result is
@@ -667,6 +677,11 @@ func (m *Mpp) chargeWithEvents(ctx context.Context, params ChargeParams, challen
 }
 
 func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, error) {
+	if len(params.Identity) > 0 {
+		// Only an HTTP flow verifies route identity, and it clears Identity
+		// before it charges.
+		return nil, errIdentityTransport
+	}
 	intent, ok := m.method.Intents()[mpp.IntentCharge]
 	if !ok {
 		return nil, fmt.Errorf("method %q does not support charge intent", m.method.Name())

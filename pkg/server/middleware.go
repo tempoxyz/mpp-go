@@ -250,6 +250,12 @@ func setPaymentReceiptForStatus(header http.Header, status int, receipt string) 
 // cannot leave a partial set of offers; it is classified by
 // ChallengeSerializationError (414 or 500). Nil challenges are skipped.
 func WritePaymentResponse(w http.ResponseWriter, err error, challenges ...*mpp.Challenge) {
+	var identityErr *IdentityError
+	if errors.As(err, &identityErr) {
+		// An identity rejection issues no Challenge.
+		identityErr.ServeHTTP(w, nil)
+		return
+	}
 	challenges = nonNilChallenges(challenges)
 	if err == nil {
 		if len(challenges) == 0 {

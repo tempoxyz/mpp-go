@@ -108,7 +108,7 @@ func handle(c *fiberfw.Ctx, charge func(*http.Request) (*server.ChargeResult, er
 	// The payment has settled: a receipt that cannot be formatted is left
 	// out rather than failing the request.
 	receipt, _ := mpp.FormatReceiptWithError(result.Receipt)
-	ctx := server.ContextWithPayment(c.UserContext(), result.Credential, result.Receipt)
+	ctx := server.ContextWithIdentity(server.ContextWithPayment(c.UserContext(), result.Credential, result.Receipt), result)
 	c.SetUserContext(ctx)
 	c.Locals(credentialKey, result.Credential)
 	c.Locals(receiptKey, result.Receipt)

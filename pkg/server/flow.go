@@ -40,6 +40,7 @@ func (f paymentFlow) middleware() func(http.Handler) http.Handler {
 				result.ServeHTTP(w, r)
 				return
 			}
+			r = r.WithContext(ContextWithIdentity(r.Context(), result))
 			serveVerified(next, w, r, result.Credential, result.Receipt)
 		})
 	}
@@ -61,7 +62,29 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 		// over plain HTTP, as mppx's requireHttps.
 		return failedResult(mpp.ErrBadRequest("Payment requires HTTPS"))
 	}
+	identity, err := verifyIdentity(f.entries, r)
+	if err != nil {
+		return failedResult(err)
+	}
+	if len(identity.accepted) == 0 {
+		// Every offer rejects the request's identity: no Challenge is
+		// issued and no Payment credential read, as mppx's route identity.
+		return failedResult(identity.rejection)
+	}
+	result, err := f.serveIdentified(r, body, identity)
+	result.identity = identity.values
+	return result, err
+}
+
+// serveIdentified runs the flow for an HTTP request whose identity some
+// offers accept: only those offers issue Challenges and accept Credentials,
+// and a Credential that only a rejected offer issued gets the rejection.
+func (f paymentFlow) serveIdentified(r *http.Request, body []byte, identity identityOutcome) (*ChargeResult, error) {
 	credential, source, err := composePaymentCredential(f.entries, r.Header)
+	if identity.rejection != nil && err == nil && credential != "" && echoesOnly(identity, credential) {
+		return failedResult(identity.rejection)
+	}
+	f.entries = identity.accepted
 	if err != nil {
 		// The client sent a Payment credential that cannot be read, which a
 		// direct Charge reports to PaymentFailed too.
@@ -81,6 +104,26 @@ func (f paymentFlow) serveRequest(r *http.Request) (*ChargeResult, error) {
 		}
 	}
 	return f.run(r.Context(), credential, source, ScopeFromHTTPRequest(r, ""), body)
+}
+
+// echoesOnly reports whether credential echoes the method and intent of a
+// rejected offer and of no accepted one.
+func echoesOnly(identity identityOutcome, credential string) bool {
+	cred, err := mpp.ParseCredential(credential)
+	if err != nil {
+		return false
+	}
+	for _, entry := range identity.accepted {
+		if entry.offersMethodIntent(cred) {
+			return false
+		}
+	}
+	for _, entry := range identity.rejected {
+		if entry.offersMethodIntent(cred) {
+			return true
+		}
+	}
+	return false
 }
 
 // requiresHTTPS reports whether any offer's Mpp is in HTTPS-only mode.
@@ -186,6 +229,13 @@ func (f paymentFlow) run(ctx context.Context, credential string, source credenti
 func (f paymentFlow) charge(ctx context.Context, credential string, source credentialSource, scope string, body []byte) (*ChargeResult, []*Mpp, error) {
 	if f.err != nil {
 		return failedFlow(f.err)
+	}
+	for _, entry := range f.entries {
+		if len(entry.params.Identity) > 0 {
+			// Only serveRequest verifies route identity, and it clears
+			// Identity before it runs the flow.
+			return failedFlow(errIdentityTransport)
+		}
 	}
 	if credential == "" {
 		challenges, issuers, err := collectComposeChallenges(ctx, f.entries, body, scope)
