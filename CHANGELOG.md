@@ -1,5 +1,13 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.12.2`
+
+### Patch Changes
+
+- `ParseCredential` rejects a credential whose `source` is present but not a string (including `null`), as mppx does, instead of converting it to text. (by @brendanjryan, [#368](https://github.com/tempoxyz/mpp-go/pull/368))
+- Added `ChargeParams.Intent`, so `Charge`, `ChargeMiddleware`, `Compose` and `ComposeMiddleware` serve offers of any intent the method provides, such as `session`, alongside charge offers on one route. (by @brendanjryan, [#369](https://github.com/tempoxyz/mpp-go/pull/369))
+- Added route identity verifiers: `ChargeParams.Identity` checks a request's identity before the HTTP payment flow issues a Challenge or reads a Credential, answering a rejection with 401, 403 or 503 as mppx does. `AnyOf` accepts any of several proofs, and handlers read verified values with `IdentityValueFromContext`. (by @brendanjryan, [#370](https://github.com/tempoxyz/mpp-go/pull/370))
+
 ## `github.com/tempoxyz/mpp-go@0.12.1`
 
 ### Patch Changes
