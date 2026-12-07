@@ -3,6 +3,7 @@ package server_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -136,4 +137,42 @@ func TestWritePaymentResponseRetryAfter(t *testing.T) {
 		server.WritePaymentResponse(rec, err, challenge)
 		assert.Empty(t, rec.Header().Values("Retry-After"))
 	}
+}
+
+func TestWritePaymentResponseWrappedIdentityErrorIsNotARejection(t *testing.T) {
+	t.Parallel()
+
+	identity := &server.IdentityError{Status: server.IdentityForbidden, Reason: "internal tier lookup"}
+
+	// An intent's PaymentError keeps its own problem and challenges.
+	rec := httptest.NewRecorder()
+	server.WritePaymentResponse(rec, mpp.ErrVerificationFailed("bad signature").WithCause(identity),
+		writerTestChallenge(t, "api.example.com", "tempo"))
+	assert.Equal(t, http.StatusPaymentRequired, rec.Code)
+	assert.Len(t, rec.Header().Values(mpp.HeaderWWWAuthenticate), 1)
+	assert.Equal(t, string(mpp.ErrorTypeVerificationFailed), problemType(t, rec))
+	assert.NotContains(t, rec.Body.String(), "internal tier lookup")
+
+	// Any other wrapper is still a redacted internal error.
+	rec = httptest.NewRecorder()
+	server.WritePaymentResponse(rec, fmt.Errorf("verify: %w", identity))
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, string(mpp.ErrorTypeInternalPayment), problemType(t, rec))
+	assert.NotContains(t, rec.Body.String(), "internal tier lookup")
+
+	// The IdentityError itself is the rejection.
+	rec = httptest.NewRecorder()
+	server.WritePaymentResponse(rec, identity)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Empty(t, rec.Header().Values(mpp.HeaderWWWAuthenticate))
+}
+
+func TestIdentityErrorUnknownStatusIsInternalError(t *testing.T) {
+	t.Parallel()
+
+	rejection := &server.IdentityError{Status: server.IdentityValid, Reason: "unexpected"}
+	assert.Equal(t, http.StatusInternalServerError, rejection.StatusCode())
+	rec := httptest.NewRecorder()
+	rejection.ServeHTTP(rec, nil)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 }

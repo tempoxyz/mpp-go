@@ -448,6 +448,14 @@ type ChargeParams struct {
 	// supportedModes, refuses hash credentials for it, and rejects Memo
 	// combined with push-only SupportedModes.
 	Memo string
+	// Identity lists the route identity verifiers this offer requires, as
+	// mppx's route identity: an HTTP flow (ChargeMiddleware,
+	// ComposeMiddleware, ChargeRequest, ComposeRequest and the Gin, Echo and
+	// Fiber adapters) runs them, each once per request, before it issues a
+	// Challenge or reads a Payment credential, and answers a rejection with
+	// 401, 403 or 503 instead of a 402. Charge, Compose and the MCP
+	// transport return an error when it is set.
+	Identity []*IdentityVerifier
 	// FeePayer requests the sponsored Tempo flow when the method supports it.
 	// A Tempo method with a fee payer sponsors every route without it.
 	FeePayer bool
@@ -547,6 +555,8 @@ type ChargeResult struct {
 
 	// err is the error returned with this result, written by ServeHTTP.
 	err error
+	// identity holds the values the request's identity verifiers verified.
+	identity map[*IdentityVerifier]any
 }
 
 // IsChallenge returns true if the result is a 402 challenge. A nil result is
@@ -709,6 +719,12 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 	meta, err := params.challengeMeta()
 	if err != nil {
 		return nil, err
+	}
+
+	if len(params.Identity) > 0 {
+		// Only an HTTP flow verifies route identity, and it clears Identity
+		// before it charges.
+		return nil, errIdentityTransport
 	}
 
 	// Share one expiry so every offer in a response expires together.
