@@ -115,7 +115,14 @@ func (f paymentFlow) serveIdentified(r *http.Request, body []byte, identity iden
 	}
 	// The request a payment pays for, so that the same Credential sent
 	// again for it can recover the payment (see paymentreplay.Applies).
-	ctx := paymentreplay.WithRequest(r.Context(), paymentreplay.Request{Method: r.Method, URL: requestURL(r)})
+	// A request with a verified identity is never recoverable: neither the
+	// Challenge nor the settled record binds the identity that paid, so a
+	// copy of the Credential would hand the paid response to another
+	// signed-in user.
+	ctx := r.Context()
+	if len(identity.values) == 0 {
+		ctx = paymentreplay.WithRequest(ctx, paymentreplay.Request{Method: r.Method, URL: requestURL(r)})
+	}
 	return f.run(ctx, credential, source, ScopeFromHTTPRequest(r, ""), body)
 }
 
