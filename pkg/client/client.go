@@ -244,16 +244,18 @@ func restorePaymentOutcomeUnknown(err error, state *paymentState) error {
 	if errors.As(err, &urlErr) {
 		restored := *urlErr
 		restored.Err = &PaymentOutcomeUnknownError{
-			Challenge:  recorded.Challenge,
-			Credential: recorded.Credential,
-			Err:        urlErr.Err,
+			Challenge:       recorded.Challenge,
+			Credential:      recorded.Credential,
+			Err:             urlErr.Err,
+			TransactionHash: recorded.TransactionHash,
 		}
 		return &restored
 	}
 	return &PaymentOutcomeUnknownError{
-		Challenge:  recorded.Challenge,
-		Credential: recorded.Credential,
-		Err:        err,
+		Challenge:       recorded.Challenge,
+		Credential:      recorded.Credential,
+		Err:             err,
+		TransactionHash: recorded.TransactionHash,
 	}
 }
 

@@ -418,9 +418,10 @@ const expiryGraceKey = challengemeta.ExpiryGraceKey
 // expiryGraceValue is the value of expiryGraceKey on a marked Challenge.
 const expiryGraceValue = challengemeta.ExpiryGraceValue
 
-// hasExpiryGrace reports whether opaque carries the expiry grace marker.
+// hasExpiryGrace reports whether opaque carries the expiry grace marker, from
+// this or an earlier release.
 func hasExpiryGrace(opaque map[string]string) bool {
-	return opaque[expiryGraceKey] == expiryGraceValue
+	return challengemeta.HasExpiryGrace(opaque)
 }
 
 func applicationMeta(meta map[string]string) map[string]string {

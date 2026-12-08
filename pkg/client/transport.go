@@ -231,9 +231,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				// The server may have settled the payment before the
 				// connection failed: retrying could pay twice.
 				unknown := &PaymentOutcomeUnknownError{
-					Challenge:  sentChallenge,
-					Credential: sentCred,
-					Err:        err,
+					Challenge:       sentChallenge,
+					Credential:      sentCred,
+					Err:             err,
+					TransactionHash: pushedTransactionHash(sentCred),
 				}
 				if state := paymentStateFrom(req.Context()); state != nil {
 					state.mu.Lock()
@@ -256,7 +257,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				drainAndClose(resp.Body)
 				unknown := &PaymentOutcomeUnknownError{
 					Challenge: sentChallenge, Credential: sentCred,
-					Err: problem,
+					Err: problem, TransactionHash: pushedTransactionHash(sentCred),
 				}
 				if state := paymentStateFrom(req.Context()); state != nil {
 					state.mu.Lock()
@@ -274,7 +275,14 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 
-		if retries >= t.maxRetries {
+		// pushedByTransport reports whether the last request carried a push
+		// credential the Transport sent (a hash credential's transfer or a
+		// zone credential's withdrawal, already on chain). A 402 offering a
+		// new Challenge to it is reported with the transaction hash below,
+		// even on the last round the retry limit allows.
+		pushedByTransport := sent && !callerPaid && sentCred != nil && isPushCredential(sentCred)
+		atRetryLimit := retries >= t.maxRetries
+		if atRetryLimit && !pushedByTransport {
 			return resp, nil
 		}
 
@@ -357,6 +365,11 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			break
 		}
 		if selected.challenge == nil {
+			if pushedByTransport {
+				// Only offers from another origin: none is paid, and the
+				// pushed payment is still the one to reconcile.
+				return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
+			}
 			drainAndClose(resp.Body)
 			return nil, rejected
 		}
@@ -380,9 +393,18 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if cred == nil && sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable) {
 			// A push credential's payment (a hash credential's transfer or a
 			// zone credential's withdrawal) is already on chain: resending it
-			// is safe, but paying a new challenge would pay twice. A caller's
-			// credential the client cannot parse may be one too, so the
-			// caller reconciles it rather than the client paying again.
+			// is safe, but paying a new challenge would pay twice. When the
+			// Transport sent it, it returns the transaction hash to reconcile,
+			// as mppx does. A credential the caller set, or one the client
+			// cannot parse, is the caller's to reconcile: the 402 is returned.
+			if pushedByTransport {
+				return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
+			}
+			return resp, nil
+		}
+		if atRetryLimit {
+			// The same Challenge is offered again, but the retry limit
+			// allows no more rounds.
 			return resp, nil
 		}
 
@@ -444,6 +466,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 // credential failed without a response or the server reported an unknown
 // settlement outcome. That includes a credential the caller
 // set on the request itself (any header whose value uses the Payment scheme).
+// It is also returned when a push credential the Transport sent (a Tempo hash
+// or zone credential, whose payment is already on chain) is answered with a
+// 402 offering a new Challenge: paying it would pay twice, so TransactionHash
+// names the payment to reconcile instead, as mppx does.
 // The server may have settled the payment, so do not blindly retry: reconcile
 // it using Challenge and Credential. It matches mppx's
 // PaymentOutcomeUnknownError.
@@ -462,8 +488,13 @@ type PaymentOutcomeUnknownError struct {
 	// Credential is the credential sent with the failed request, or nil
 	// when a caller-set credential cannot be parsed.
 	Credential *mpp.Credential
-	// Err is the error the paid request failed with.
+	// Err is the error the paid request failed with: for a 402 answering a
+	// push credential, its problem details, or nil when it carries none.
 	Err error
+	// TransactionHash is the hash of the transaction a push credential named
+	// (a hash or zone credential, already broadcast before it was sent),
+	// whichever way the outcome became unknown; empty otherwise.
+	TransactionHash string
 }
 
 func (e *PaymentOutcomeUnknownError) Error() string {
@@ -1124,6 +1155,41 @@ func (t *Transport) validatePaymentOrigin(req *http.Request, candidate challenge
 // configuration order.
 func (t *Transport) configuredMethods() []Method {
 	return t.methodList
+}
+
+// pushedPaymentUnknown closes resp, a 402 offering a new Challenge to the
+// push credential the Transport sent, and returns the
+// *PaymentOutcomeUnknownError naming its transaction, recorded on req's
+// payment state. The body is closed without draining it, so a server that
+// stalls it can't hold back the error.
+func pushedPaymentUnknown(req *http.Request, resp *http.Response, challenge *mpp.Challenge, credential *mpp.Credential, problem *mpp.PaymentError) error {
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	unknown := &PaymentOutcomeUnknownError{
+		Challenge:       challenge,
+		Credential:      credential,
+		TransactionHash: pushedTransactionHash(credential),
+	}
+	if problem != nil {
+		unknown.Err = problem
+	}
+	if state := paymentStateFrom(req.Context()); state != nil {
+		state.mu.Lock()
+		state.unknown = unknown
+		state.mu.Unlock()
+	}
+	return unknown
+}
+
+// pushedTransactionHash returns the hash of the transaction a push credential
+// names, or "" when credential is nil or not a push credential.
+func pushedTransactionHash(credential *mpp.Credential) string {
+	if credential == nil || !isPushCredential(credential) {
+		return ""
+	}
+	hash, _ := credential.Payload["hash"].(string)
+	return hash
 }
 
 // isPushCredential reports whether a credential names a payment the client

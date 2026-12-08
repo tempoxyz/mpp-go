@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	urlpkg "net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 
@@ -867,8 +869,9 @@ func TestTransport_PayRedirects_RefusesBrokenRedirectChain(t *testing.T) {
 	require.NoError(t, transport.validatePaymentOrigin(sameOrigin, candidate))
 }
 
-// A push credential's payment is already on chain: a 402 to it is final,
-// and the Transport never pays again.
+// A push credential's payment is already on chain: a 402 offering a new
+// Challenge to it is not paid again, and the Transport returns the payment to
+// reconcile, as mppx does.
 func TestTransport_RoundTrip_DoesNotRepayAfterHashCredential(t *testing.T) {
 	testDoesNotRepayAfterPushCredential(t, map[string]any{"type": "hash", "hash": "0x01"})
 }
@@ -900,12 +903,299 @@ func testDoesNotRepayAfterPushCredential(t *testing.T, payload map[string]any) {
 	require.NoError(t, err)
 
 	resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
+	assert.Nil(t, resp)
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	require.NotNil(t, unknown.Challenge)
+	assert.Equal(t, challenges[0].ID, unknown.Challenge.ID)
+	assert.Same(t, cred, unknown.Credential)
+	assert.Equal(t, "0x01", unknown.TransactionHash)
+	assert.Equal(t, 2, callCount)
+	assert.Equal(t, 1, method.calls)
+}
+
+// A 402 without a new Challenge answering a push credential is the server's
+// answer, returned as before.
+func TestTransport_RoundTrip_ReturnsPushCredential402WithoutChallenge(t *testing.T) {
+	var challenge *mpp.Challenge
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		if callCount == 1 {
+			w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenge))
+		} else {
+			w.Header().Set("Payment-Receipt", "receipt")
+		}
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte("settled"))
+	}))
+	defer srv.Close()
+	challenge = challengeForURL(t, srv.URL, "tempo", nil)
+	cred := newTestCredential("tempo")
+	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	method := &mockMethod{name: "tempo", cred: cred}
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+
+	resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
+	assert.Equal(t, "receipt", resp.Header.Get("Payment-Receipt"))
+	assert.Equal(t, "settled", string(body))
+	assert.Equal(t, 2, callCount)
+	assert.Equal(t, 1, method.calls)
+}
 
+// Through Client.Do, the error keeps the push payment's transaction hash.
+func TestClient_Do_DoesNotRepayAfterPushCredential(t *testing.T) {
+	var challenges []*mpp.Challenge
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer srv.Close()
+	challenges = []*mpp.Challenge{
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
+	}
+	cred := newTestCredential("tempo")
+	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	method := &mockMethod{name: "tempo", cred: cred}
+
+	resp, err := New([]Method{method}).Get(context.Background(), srv.URL)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	assert.Equal(t, "0x01", unknown.TransactionHash)
+	assert.Equal(t, 1, method.calls)
+}
+
+// On the last round the retry limit allows, a 402 offering a new Challenge to
+// the push credential the Transport sent still returns the payment to
+// reconcile, not the 402.
+func TestTransport_RoundTrip_ReportsPushCredentialAtRetryLimit(t *testing.T) {
+	var challenges []*mpp.Challenge
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer srv.Close()
+	challenges = []*mpp.Challenge{
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
+	}
+	cred := newTestCredential("tempo")
+	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	method := &mockMethod{name: "tempo", cred: cred}
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+
+	resp, err := newTestTransport([]Method{method}, nil, WithMaxRetries(1)).RoundTrip(req)
+	assert.Nil(t, resp)
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	assert.Equal(t, challenges[0].ID, unknown.Challenge.ID)
+	assert.Equal(t, "0x01", unknown.TransactionHash)
+	assert.Equal(t, 2, callCount)
+	assert.Equal(t, 1, method.calls)
+}
+
+// At the retry limit, the same Challenge offered again to a push credential
+// is not resent: the 402 is returned.
+func TestTransport_RoundTrip_ReturnsSameChallengeAtRetryLimit(t *testing.T) {
+	var challenge *mpp.Challenge
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenge))
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer srv.Close()
+	challenge = challengeForURL(t, srv.URL, "tempo", nil)
+	cred := newTestCredential("tempo")
+	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	method := &mockMethod{name: "tempo", cred: cred}
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+
+	resp, err := newTestTransport([]Method{method}, nil, WithMaxRetries(1)).RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
 	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
 	assert.Equal(t, 2, callCount)
 	assert.Equal(t, 1, method.calls)
+}
+
+// A server that stalls the body of its 402 to a push credential can't hold
+// back the payment to reconcile.
+func TestTransport_RoundTrip_ReportsPushCredentialWithStalledBody(t *testing.T) {
+	var challenges []*mpp.Challenge
+	release := make(chan struct{})
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
+		w.WriteHeader(http.StatusPaymentRequired)
+		if callCount > 1 {
+			_, _ = w.Write([]byte("partial"))
+			w.(http.Flusher).Flush()
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	challenges = []*mpp.Challenge{
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
+	}
+	cred := newTestCredential("tempo")
+	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	method := &mockMethod{name: "tempo", cred: cred}
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var unknown *PaymentOutcomeUnknownError
+		require.ErrorAs(t, err, &unknown)
+		assert.Equal(t, "0x01", unknown.TransactionHash)
+	case <-time.After(5 * time.Second):
+		t.Fatal("RoundTrip blocked on the stalled 402 body")
+	}
+}
+
+// rejectAfterFirstOrigin is a mockMethod whose origin check refuses every
+// Challenge after the first.
+type rejectAfterFirstOrigin struct {
+	mockMethod
+	checks int
+}
+
+func (m *rejectAfterFirstOrigin) ValidateOrigin(*urlpkg.URL, *mpp.Challenge) error {
+	m.checks++
+	if m.checks > 1 {
+		return fmt.Errorf("untrusted origin")
+	}
+	return nil
+}
+
+// A 402 to a push credential whose only new Challenges fail the origin check
+// still returns the payment to reconcile.
+func TestTransport_RoundTrip_ReportsPushCredentialWhenOriginRejected(t *testing.T) {
+	var challenges []*mpp.Challenge
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer srv.Close()
+	challenges = []*mpp.Challenge{
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
+		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
+	}
+	cred := newTestCredential("tempo")
+	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	method := &rejectAfterFirstOrigin{mockMethod: mockMethod{name: "tempo", cred: cred}}
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+
+	resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
+	assert.Nil(t, resp)
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	assert.Equal(t, "0x01", unknown.TransactionHash)
+	assert.Equal(t, 2, callCount)
+	assert.Equal(t, 1, method.calls)
+}
+
+// When the request carrying a push credential fails without a response, or
+// the server reports payment-outcome-unknown, the error still names the push
+// payment's transaction; a pull credential names none.
+func TestTransport_RoundTrip_UnknownOutcomeNamesPushTransaction(t *testing.T) {
+	problem := `{"type":"https://paymentauth.org/problems/payment-outcome-unknown","status":402}`
+	for _, tc := range []struct {
+		name     string
+		payload  map[string]any
+		problem  bool
+		wantHash string
+	}{
+		{name: "hash credential, network error", payload: map[string]any{"type": "hash", "hash": "0x01"}, wantHash: "0x01"},
+		{name: "zone credential, network error", payload: map[string]any{"type": "zone", "hash": "0x01", "senderTag": "0x02", "zoneId": 3}, wantHash: "0x01"},
+		{name: "hash credential, outcome unknown", payload: map[string]any{"type": "hash", "hash": "0x01"}, problem: true, wantHash: "0x01"},
+		{name: "zone credential, outcome unknown", payload: map[string]any{"type": "zone", "hash": "0x01", "senderTag": "0x02", "zoneId": 3}, problem: true, wantHash: "0x01"},
+		{name: "transaction credential, network error", payload: map[string]any{"type": "transaction", "signature": "0x03", "hash": "0x01"}},
+		{name: "transaction credential, outcome unknown", payload: map[string]any{"type": "transaction", "signature": "0x03", "hash": "0x01"}, problem: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			challenge := challengeForURL(t, "http://api.example.com", "tempo", nil)
+			networkErr := errors.New("connection reset")
+			inner := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				header := http.Header{}
+				header.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(challenge))
+				if req.Header.Get(mpp.HeaderAuthorization) == "" {
+					return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+				}
+				if !tc.problem {
+					return nil, networkErr
+				}
+				header.Set("Content-Type", "application/problem+json")
+				return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: io.NopCloser(strings.NewReader(problem)), Request: req}, nil
+			})
+			cred := newTestCredential("tempo")
+			cred.Payload = tc.payload
+			method := &mockMethod{name: "tempo", cred: cred}
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+			require.NoError(t, err)
+
+			_, err = newTestTransport([]Method{method}, inner).RoundTrip(req)
+			var unknown *PaymentOutcomeUnknownError
+			require.ErrorAs(t, err, &unknown)
+			assert.Same(t, cred, unknown.Credential)
+			assert.Equal(t, tc.wantHash, unknown.TransactionHash)
+			assert.Equal(t, 1, method.calls)
+		})
+	}
+}
+
+// A push credential the caller set keeps its transaction hash when the
+// request carrying it fails without a response.
+func TestTransport_RoundTrip_UnknownOutcomeNamesCallerPushTransaction(t *testing.T) {
+	challenge := challengeForURL(t, "http://api.example.com", "tempo", nil)
+	cred := &mpp.Credential{Challenge: challenge.ToEcho(), Payload: map[string]any{"type": "hash", "hash": "0xabc"}}
+	authorization, err := mpp.FormatCredential(cred)
+	require.NoError(t, err)
+	inner := roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("connection reset") })
+	method := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+	req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+	require.NoError(t, err)
+	req.Header.Set(mpp.HeaderAuthorization, authorization)
+
+	_, err = newTestTransport([]Method{method}, inner).RoundTrip(req)
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	assert.Equal(t, "0xabc", unknown.TransactionHash)
+	assert.Zero(t, method.calls)
 }
 
 func TestTransport_RoundTrip_TabAfterPaymentScheme(t *testing.T) {
