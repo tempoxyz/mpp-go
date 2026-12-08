@@ -18,7 +18,7 @@ import (
 type Offer = ComposeConfig
 
 // ComposeConfig pairs an Mpp instance with the ChargeParams for one payment
-// method. Pass one or more of these to ComposeMiddleware to advertise multiple
+// method and intent (ChargeParams.Intent, charge by default). Pass one or more of these to ComposeMiddleware to advertise multiple
 // payment options on a single route. New code can use its alias Offer.
 type ComposeConfig struct {
 	Mpp    *Mpp
@@ -134,7 +134,7 @@ func newComposedEntries(configs []ComposeConfig, buildRequests bool) ([]composed
 			return nil, "", fmt.Errorf("server: ComposeConfig[%d] realm %q differs from [0] realm %q", i, cfg.Mpp.realm, realm)
 		}
 		if buildRequests {
-			if _, err := cfg.Mpp.buildChargeRequests(cfg.Params); err != nil {
+			if _, err := cfg.Mpp.buildChargeRequests(cfg.Params); err != nil && !errors.Is(err, ErrOfferUnavailable) {
 				return nil, "", fmt.Errorf("server: ComposeConfig[%d] buildChargeRequest: %w", i, err)
 			}
 		}
@@ -236,6 +236,9 @@ func collectComposeChallenges(ctx context.Context, entries []composedEntry, body
 func freshComposeChallenges(ctx context.Context, entry composedEntry, body []byte, scope string) ([]*mpp.Challenge, error) {
 	params := entry.requestParams("", sourceAny, scope, body)
 	result, err := entry.mpp.chargeWithEvents(ctx, params, false)
+	if errors.Is(err, ErrOfferUnavailable) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -303,14 +306,9 @@ func composeChallengeCollectionError(malformed, collectErr error) error {
 func findEntriesByMethodIntent(entries []composedEntry, cred *mpp.Credential) []composedEntry {
 	var matched []composedEntry
 	for _, entry := range entries {
-		method := entry.mpp.method
-		if cred.Challenge.Method != method.Name() {
-			continue
+		if entry.offersMethodIntent(cred) {
+			matched = append(matched, entry)
 		}
-		if _, ok := method.Intents()[cred.Challenge.Intent]; !ok {
-			continue
-		}
-		matched = append(matched, entry)
 	}
 	return matched
 }
@@ -340,6 +338,9 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 		}
 		params := entry.requestParams(authorization, source, scope, body)
 		requests, err := entry.mpp.buildChargeRequests(params)
+		if errors.Is(err, ErrOfferUnavailable) {
+			continue
+		}
 		if err != nil {
 			return composedEntry{}, false, err
 		}
@@ -358,14 +359,19 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 	}
 
 	// Fall back to method + intent, then to method only (let Charge return
-	// the precise error with retry Challenges).
+	// the precise error with retry Challenges). An entry that offers nothing
+	// for this request can issue no retry Challenges, so it is skipped.
+	available := func(entry composedEntry) bool {
+		_, err := entry.mpp.buildChargeRequests(entry.requestParams(authorization, source, scope, body))
+		return !errors.Is(err, ErrOfferUnavailable)
+	}
 	for _, entry := range entries {
-		if source.accepts(entry.mpp) && entry.offersMethodIntent(cred) {
+		if source.accepts(entry.mpp) && entry.offersMethodIntent(cred) && available(entry) {
 			return entry, true, nil
 		}
 	}
 	for _, entry := range entries {
-		if source.accepts(entry.mpp) && cred.Challenge.Method == entry.mpp.method.Name() {
+		if source.accepts(entry.mpp) && cred.Challenge.Method == entry.mpp.method.Name() && available(entry) {
 			return entry, true, nil
 		}
 	}
@@ -374,14 +380,16 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 }
 
 // offersMethodIntent reports whether the entry offers the credential's
-// method and intent.
+// method and intent: the entry's own intent (ChargeParams.Intent), not any
+// intent its method supports, so a route offering one method's charge and
+// session matches each Credential to the offer of its intent.
 func (entry composedEntry) offersMethodIntent(cred *mpp.Credential) bool {
 	method := entry.mpp.method
 	if cred.Challenge.Method != method.Name() {
 		return false
 	}
-	_, ok := method.Intents()[cred.Challenge.Intent]
-	return ok
+	intent, err := methodIntent(method, entry.params.intentName())
+	return err == nil && cred.Challenge.Intent == intent.Name()
 }
 
 // offersMethod reports whether any entry offers the credential's method,
@@ -389,6 +397,17 @@ func (entry composedEntry) offersMethodIntent(cred *mpp.Credential) bool {
 func offersMethod(entries []composedEntry, cred *mpp.Credential) bool {
 	for _, entry := range entries {
 		if cred.Challenge.Method == entry.mpp.method.Name() {
+			return true
+		}
+	}
+	return false
+}
+
+// offersMethodFrom reports whether any entry that reads its credential from
+// source offers the credential's method.
+func offersMethodFrom(entries []composedEntry, cred *mpp.Credential, source credentialSource) bool {
+	for _, entry := range entries {
+		if source.accepts(entry.mpp) && cred.Challenge.Method == entry.mpp.method.Name() {
 			return true
 		}
 	}

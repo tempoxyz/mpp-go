@@ -8,6 +8,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -198,6 +199,13 @@ type ChargeRequestBuilder interface {
 	BuildChargeRequest(params ChargeParams) (map[string]any, error)
 }
 
+// ErrOfferUnavailable is wrapped by the error a ChargeRequestBuilder or
+// ChargeOffersBuilder returns when its method can't offer the charge, as
+// mppx's canOffer returning false: for example an amount below the payment
+// network's minimum. Compose leaves that method's offer out of the 402; Charge
+// returns the error.
+var ErrOfferUnavailable = errors.New("server: offer unavailable")
+
 // ChargeOffersBuilder lets a method issue several ordered charge offers for one
 // charge, for example one per accepted currency. Charge issues one Challenge
 // per returned request and verifies a Credential against the offer it echoes.
@@ -335,6 +343,21 @@ func isNilMethod(method Method) bool {
 	return false
 }
 
+// methodIntent returns the intent method registers under name. The key must
+// equal the intent's Name: Charge signs Name into the Challenge, and
+// ValidateCredential and BroadcastCredential look the intent up by that signed
+// name, so a key that differs would verify Credentials with another intent.
+func methodIntent(method Method, name string) (Intent, error) {
+	intent, ok := method.Intents()[name]
+	if !ok || intent == nil {
+		return nil, fmt.Errorf("method %q does not support %s intent", method.Name(), name)
+	}
+	if got := intent.Name(); got != name {
+		return nil, fmt.Errorf("method %q registers intent %q under key %q: keys must equal the intent's Name", method.Name(), got, name)
+	}
+	return intent, nil
+}
+
 // Realm returns the WWW-Authenticate realm used by this payment handler.
 func (m *Mpp) Realm() string {
 	return m.realm
@@ -397,6 +420,12 @@ func (m *Mpp) VerifyCredential(ctx context.Context, credential *mpp.Credential) 
 // the framework adapters set them from the HTTP request; set them yourself
 // only when calling Charge for another transport.
 type ChargeParams struct {
+	// Intent is the method intent this offer is for, such as "session", and
+	// the key Charge looks up in the method's Intents. Empty means charge.
+	// Offers of an intent other than charge carry the generic request built
+	// from Amount, Currency, Recipient, ExternalID, FeePayer and ChainID:
+	// ChargeRequestBuilder and ChargeOffersBuilder build charge requests only.
+	Intent string
 	// Authorization is the incoming Authorization header value. ChargeRequest
 	// sets it from the request.
 	Authorization string
@@ -433,6 +462,14 @@ type ChargeParams struct {
 	// supportedModes, refuses hash credentials for it, and rejects Memo
 	// combined with push-only SupportedModes.
 	Memo string
+	// Identity lists the route identity verifiers this offer requires, as
+	// mppx's route identity: an HTTP flow (ChargeMiddleware,
+	// ComposeMiddleware, ChargeRequest, ComposeRequest and the Gin, Echo and
+	// Fiber adapters) runs them, each once per request, before it issues a
+	// Challenge or reads a Payment credential, and answers a rejection with
+	// 401, 403 or 503 instead of a 402. Charge, Compose and the MCP
+	// transport return an error when it is set.
+	Identity []*IdentityVerifier
 	// FeePayer requests the sponsored Tempo flow when the method supports it.
 	// A Tempo method with a fee payer sponsors every route without it.
 	FeePayer bool
@@ -464,6 +501,15 @@ type ChargeParams struct {
 	// ScopeFromHTTPRequest and WithDefaultScope). Setting both to different
 	// values is a server error.
 	MppxScope string
+}
+
+// intentName returns the method intent the params are for: Intent, or
+// charge when it is empty.
+func (p ChargeParams) intentName() string {
+	if p.Intent == "" {
+		return mpp.IntentCharge
+	}
+	return p.Intent
 }
 
 // mppxScopeKey is the reserved opaque metadata key of the route scope, as in
@@ -508,6 +554,11 @@ func (p ChargeParams) challengeMeta() (map[string]string, error) {
 }
 
 // ChargeResult is either a Challenge or a verified (Credential, Receipt) pair.
+// When the same Credential is sent again for the same request after its
+// payment settled (its response was lost), the result carries the earlier
+// Receipt and the paid handler runs again to rebuild the response, as in
+// mppx; do work that must happen once per payment in Events.PaymentSucceeded,
+// which a recovery does not call.
 type ChargeResult struct {
 	// Challenge is returned when the client still needs to satisfy the payment.
 	// With several offers it is the offer the submitted Credential echoed, or
@@ -523,6 +574,12 @@ type ChargeResult struct {
 
 	// err is the error returned with this result, written by ServeHTTP.
 	err error
+	// recovered is set when Receipt is that of an earlier settlement of the
+	// same Credential for the same request: no new payment happened, so
+	// PaymentSucceeded is not called again.
+	recovered bool
+	// identity holds the values the request's identity verifiers verified.
+	identity map[*IdentityVerifier]any
 }
 
 // IsChallenge returns true if the result is a 402 challenge. A nil result is
@@ -572,7 +629,7 @@ func (r *ChargeResult) offers() []*mpp.Challenge {
 
 // buildChargeRequest produces the canonical request map for a charge operation.
 func (m *Mpp) buildChargeRequest(params ChargeParams) (map[string]any, error) {
-	if builder, ok := m.method.(ChargeRequestBuilder); ok {
+	if builder, ok := m.method.(ChargeRequestBuilder); ok && params.intentName() == mpp.IntentCharge {
 		request, err := builder.BuildChargeRequest(params)
 		if err != nil {
 			return nil, err
@@ -602,7 +659,7 @@ func (m *Mpp) buildChargeRequest(params ChargeParams) (map[string]any, error) {
 // a charge operation.
 func (m *Mpp) buildChargeRequests(params ChargeParams) ([]map[string]any, error) {
 	builder, ok := m.method.(ChargeOffersBuilder)
-	if !ok {
+	if !ok || params.intentName() != mpp.IntentCharge {
 		request, err := m.buildChargeRequest(params)
 		if err != nil {
 			return nil, err
@@ -646,8 +703,8 @@ func selectChargeOffer(authorization string, requests []map[string]any) int {
 	return 0
 }
 
-// Charge handles a charge intent with human-readable amounts, for any
-// transport: params carries the Credential (Authorization or
+// Charge handles a charge, or the intent params.Intent names, with
+// human-readable amounts, for any transport: params carries the Credential (Authorization or
 // PaymentAuthorization) and the request Body and MppxScope to bind. For an
 // HTTP request, ChargeRequest reads those from the request instead.
 //
@@ -673,9 +730,9 @@ func (m *Mpp) chargeWithEvents(ctx context.Context, params ChargeParams, challen
 }
 
 func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, error) {
-	intent, ok := m.method.Intents()[mpp.IntentCharge]
-	if !ok {
-		return nil, fmt.Errorf("method %q does not support charge intent", m.method.Name())
+	intent, err := methodIntent(m.method, params.intentName())
+	if err != nil {
+		return nil, err
 	}
 
 	requests, err := m.buildChargeRequests(params)
@@ -685,6 +742,12 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 	meta, err := params.challengeMeta()
 	if err != nil {
 		return nil, err
+	}
+
+	if len(params.Identity) > 0 {
+		// Only an HTTP flow verifies route identity, and it clears Identity
+		// before it charges.
+		return nil, errIdentityTransport
 	}
 
 	// Share one expiry so every offer in a response expires together.
@@ -718,6 +781,7 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		Challenge:  result.Challenge,
 		Credential: result.Credential,
 		Receipt:    result.Receipt,
+		recovered:  result.recovered,
 	}
 	if result.Challenge != nil {
 		challenges, offerErr := chargeOfferChallenges(ctx, verifyParams, requests, selected, result.Challenge)

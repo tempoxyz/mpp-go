@@ -1,5 +1,31 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.12.4`
+
+### Patch Changes
+
+- Added the Stripe `charge` method: `pkg/stripe/server` confirms a Shared Payment Token as a Stripe PaymentIntent, with optional Stripe Connect settlement, and `pkg/stripe/client` pays a Stripe Challenge with an SPT. Composed routes leave out an offer its method can't charge (`server.ErrOfferUnavailable`), such as a Stripe amount below Stripe's minimum. (by @brendanjryan, [86ee5b1](https://github.com/tempoxyz/mpp-go/commit/86ee5b1))
+
+## `github.com/tempoxyz/mpp-go@0.12.3`
+
+### Patch Changes
+
+- Rejected non-RFC 3339 challenge `expires` in ParseChallenge and FormatChallenge, and bounded unsponsored Tempo charge transaction `validBefore` by the challenge `expires`. (by @brendanjryan, [#360](https://github.com/tempoxyz/mpp-go/pull/360))
+
+## `github.com/tempoxyz/mpp-go@0.12.2`
+
+### Patch Changes
+
+- `ParseCredential` rejects a credential whose `source` is present but not a string (including `null`), as mppx does, instead of converting it to text. (by @brendanjryan, [#368](https://github.com/tempoxyz/mpp-go/pull/368))
+- Added `ChargeParams.Intent`, so `Charge`, `ChargeMiddleware`, `Compose` and `ComposeMiddleware` serve offers of any intent the method provides, such as `session`, alongside charge offers on one route. (by @brendanjryan, [#369](https://github.com/tempoxyz/mpp-go/pull/369))
+- Added route identity verifiers: `ChargeParams.Identity` checks a request's identity before the HTTP payment flow issues a Challenge or reads a Credential, answering a rejection with 401, 403 or 503 as mppx does. `AnyOf` accepts any of several proofs, and handlers read verified values with `IdentityValueFromContext`. (by @brendanjryan, [#370](https://github.com/tempoxyz/mpp-go/pull/370))
+
+## `github.com/tempoxyz/mpp-go@0.12.1`
+
+### Patch Changes
+
+- Added `PaymentError.WithRetryAfter`, so servers can send a `Retry-After` header telling clients when to retry a temporary payment failure. (by @brendanjryan, [#351](https://github.com/tempoxyz/mpp-go/pull/351))
+
 ## `github.com/tempoxyz/mpp-go@0.12.0`
 
 ### Minor Changes

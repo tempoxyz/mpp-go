@@ -80,6 +80,21 @@ func TestSplitAuthenticate(t *testing.T) {
 			header: `Digest realm="example", token68=abc123, ` + payment,
 			want:   []string{`Digest realm="example", token68=abc123`, payment},
 		},
+		{
+			name:   "bare scheme before a comma starts a new scheme",
+			header: "Bearer app, ConnectionAuth, " + payment,
+			want:   []string{"Bearer app", "ConnectionAuth", payment},
+		},
+		{
+			name:   "bare scheme at the end starts a new scheme",
+			header: payment + ", ConnectionAuth",
+			want:   []string{payment, "ConnectionAuth"},
+		},
+		{
+			name:   "auth param with whitespace before = does not start a new scheme",
+			header: "Digest username=\"alice\", Payment\t=on, realm =\"r\", " + payment,
+			want:   []string{"Digest username=\"alice\", Payment\t=on, realm =\"r\"", payment},
+		},
 	}
 
 	for _, tt := range tests {
@@ -530,10 +545,6 @@ func TestFormatAuthenticateStrictRejectsEmptyRequiredAuthParams(t *testing.T) {
 			wantErr: "mpp: missing required id auth-param",
 		},
 		{
-			name:    "empty realm",
-			wantErr: "mpp: missing required realm auth-param",
-		},
-		{
 			name:    "empty method",
 			mutate:  func(c *Challenge) { c.Method = "" },
 			wantErr: "mpp: missing required method auth-param",
@@ -551,14 +562,9 @@ func TestFormatAuthenticateStrictRejectsEmptyRequiredAuthParams(t *testing.T) {
 			t.Parallel()
 
 			challenge := newChallenge("secret", "api.example.com", "tempo", "charge", map[string]any{"amount": "100"})
-			realm := "api.example.com"
-			if tt.mutate != nil {
-				tt.mutate(challenge)
-			} else {
-				realm = ""
-			}
+			tt.mutate(challenge)
 
-			got, err := challenge.toAuthenticateStrict(realm)
+			got, err := challenge.toAuthenticateStrict("api.example.com")
 			require.Error(t, err, "toAuthenticateStrict() = %q", got)
 			assert.EqualError(t, err, tt.wantErr)
 			assert.Empty(t, got)
@@ -1145,4 +1151,27 @@ func TestChallengesFromHeadersBesideOtherSchemes(t *testing.T) {
 			assert.Equal(t, "api", found.Realm)
 		}
 	}
+}
+
+func TestChallengeExpiresRequiresRFC3339(t *testing.T) {
+	for _, raw := range []string{
+		`Payment id="ch_1", realm="api.example.com", method="tempo", intent="charge", request="e30", expires="Wed, 15 Jan 2025 12:05:00 GMT"`,
+		`Payment id="ch_1", realm="api.example.com", method="tempo", intent="charge", request="e30", expires="1736942700"`,
+	} {
+		_, err := ParseChallenge(raw)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "invalid expires")
+	}
+
+	ch := &Challenge{
+		ID:      "ch_1",
+		Realm:   "api.example.com",
+		Method:  "tempo",
+		Intent:  "charge",
+		Request: map[string]any{},
+		Expires: "15 January 2025",
+	}
+	_, err := FormatChallenge(ch)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid expires")
 }

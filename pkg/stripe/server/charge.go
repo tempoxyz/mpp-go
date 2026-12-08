@@ -1,0 +1,509 @@
+package chargeserver
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/url"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
+	"github.com/tempoxyz/mpp-go/pkg/server"
+	"github.com/tempoxyz/mpp-go/pkg/stripe"
+)
+
+// DefaultAPIBase is the Stripe API origin PaymentIntents are created at.
+const DefaultAPIBase = "https://api.stripe.com"
+
+// defaultPaymentMethodTypes are the payment method types a Method accepts
+// when Config.PaymentMethodTypes is empty.
+var defaultPaymentMethodTypes = []string{"card"}
+
+// defaultTimeout bounds a PaymentIntent request when Config.HTTPClient is nil.
+const defaultTimeout = 30 * time.Second
+
+// maxResponseBytes bounds the Stripe response body Verify reads.
+const maxResponseBytes = 1 << 20
+
+// metadataValueLimit is the longest metadata value, in characters, Verify
+// sends in its analytics metadata. Stripe refuses longer values.
+const metadataValueLimit = 500
+
+// Config configures a Stripe charge Method.
+type Config struct {
+	// SecretKey is the Stripe secret API key PaymentIntents are created
+	// with, such as sk_live_.... It is not the MPP server's HMAC secret key.
+	SecretKey string
+	// NetworkID is the seller's Stripe Business Network profile ID,
+	// advertised in every Challenge.
+	NetworkID string
+	// PaymentMethodTypes lists the Stripe payment method types the seller
+	// accepts. It defaults to ["card"].
+	PaymentMethodTypes []string
+	// Currency is the default three-letter ISO currency code, such as
+	// "usd". ChargeParams.Currency overrides it.
+	Currency string
+	// Decimals is the number of decimal places charge amounts are given
+	// in, for every route, including one whose ChargeParams.Currency
+	// overrides Currency: use 0 and smallest-unit amounts to charge in
+	// currencies with different scales. With Decimals 2, an Amount of "1.50" charges 150 cents; with
+	// Decimals 0, amounts are already in the currency's smallest unit.
+	Decimals int
+	// Livemode, when set, advertises whether SecretKey's account is in live
+	// mode, so a client in the other mode refuses to pay.
+	Livemode *bool
+	// Metadata is advertised in every Challenge's methodDetails.metadata,
+	// attached to the client's Shared Payment Token and copied to each
+	// PaymentIntent. Its externalId key is reserved: clients refuse
+	// Challenges that carry it, so New rejects it.
+	Metadata map[string]string
+	// Connect settles every charge as a Stripe Connect charge. It is never
+	// advertised in Challenges. ResolveConnect overrides it. New copies it,
+	// so later changes to it do not affect the Method.
+	Connect *ConnectSettlement
+	// ResolveConnect, when set, returns the Connect settlement for each
+	// verified Credential, or nil for none. An error fails verification.
+	ResolveConnect func(ctx context.Context, credential *mpp.Credential, request stripe.ChargeRequest) (*ConnectSettlement, error)
+	// APIBase overrides DefaultAPIBase, for tests and proxies.
+	APIBase string
+	// HTTPClient sends PaymentIntent requests. It defaults to a client with
+	// a 30-second timeout.
+	HTTPClient *http.Client
+}
+
+// ConnectSettlement are the server-side Stripe Connect parameters of a
+// PaymentIntent. Empty strings and nil amounts are left out.
+//
+// See https://docs.stripe.com/connect/destination-charges.
+type ConnectSettlement struct {
+	// StripeAccount is the connected account the request is made as, sent
+	// in the Stripe-Account header.
+	StripeAccount string `json:"stripeAccount,omitempty"`
+	// ApplicationFeeAmount is the platform's fee in the currency's smallest
+	// unit. It must not exceed the charge amount.
+	ApplicationFeeAmount *int64 `json:"applicationFeeAmount,omitempty"`
+	// OnBehalfOf is the connected account that is the business of record.
+	OnBehalfOf string `json:"onBehalfOf,omitempty"`
+	// TransferData creates a destination transfer from the PaymentIntent.
+	TransferData *TransferData `json:"transferData,omitempty"`
+	// TransferGroup links related charges and transfers.
+	TransferGroup string `json:"transferGroup,omitempty"`
+}
+
+// TransferData is a Stripe Connect destination transfer.
+type TransferData struct {
+	// Destination is the connected account receiving the transfer. It is
+	// required.
+	Destination string `json:"destination"`
+	// Amount is the amount transferred in the currency's smallest unit; nil
+	// transfers the charge amount less any application fee. It must not
+	// exceed the charge amount.
+	Amount *int64 `json:"amount,omitempty"`
+}
+
+// clone returns a deep copy of s, or nil for nil.
+func (s *ConnectSettlement) clone() *ConnectSettlement {
+	if s == nil {
+		return nil
+	}
+	copied := *s
+	if s.ApplicationFeeAmount != nil {
+		fee := *s.ApplicationFeeAmount
+		copied.ApplicationFeeAmount = &fee
+	}
+	if s.TransferData != nil {
+		transfer := *s.TransferData
+		if s.TransferData.Amount != nil {
+			amount := *s.TransferData.Amount
+			transfer.Amount = &amount
+		}
+		copied.TransferData = &transfer
+	}
+	return &copied
+}
+
+// Method is the Stripe charge server method.
+type Method struct {
+	intent             *Intent
+	currency           string
+	decimals           int
+	livemode           *bool
+	metadata           map[string]string
+	networkID          string
+	paymentMethodTypes []string
+}
+
+var (
+	_ server.Method               = (*Method)(nil)
+	_ server.ChargeRequestBuilder = (*Method)(nil)
+	_ server.Intent               = (*Intent)(nil)
+)
+
+// New returns a Stripe charge Method. SecretKey and NetworkID are required.
+func New(config Config) (*Method, error) {
+	if config.SecretKey == "" {
+		return nil, errors.New("stripe charge: SecretKey is required")
+	}
+	if config.NetworkID == "" {
+		return nil, errors.New("stripe charge: NetworkID is required")
+	}
+	if config.Decimals < 0 {
+		return nil, errors.New("stripe charge: Decimals must not be negative")
+	}
+	if _, ok := config.Metadata["externalId"]; ok {
+		return nil, errors.New("stripe charge: Metadata externalId is reserved; set the charge's ExternalID instead")
+	}
+	types := append([]string(nil), config.PaymentMethodTypes...)
+	if len(types) == 0 {
+		types = append([]string(nil), defaultPaymentMethodTypes...)
+	}
+	apiBase := strings.TrimRight(config.APIBase, "/")
+	if apiBase == "" {
+		apiBase = DefaultAPIBase
+	}
+	httpClient := config.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultTimeout}
+	}
+	var metadata map[string]string
+	if config.Metadata != nil {
+		metadata = make(map[string]string, len(config.Metadata))
+		for key, value := range config.Metadata {
+			metadata[key] = value
+		}
+	}
+	return &Method{
+		intent: &Intent{
+			apiBase:        apiBase,
+			connect:        config.Connect.clone(),
+			httpClient:     httpClient,
+			resolveConnect: config.ResolveConnect,
+			secretKey:      config.SecretKey,
+		},
+		currency:           config.Currency,
+		decimals:           config.Decimals,
+		livemode:           config.Livemode,
+		metadata:           metadata,
+		networkID:          config.NetworkID,
+		paymentMethodTypes: types,
+	}, nil
+}
+
+// Name returns "stripe".
+func (m *Method) Name() string { return stripe.MethodName }
+
+// Intents returns the charge intent.
+func (m *Method) Intents() map[string]server.Intent {
+	return map[string]server.Intent{stripe.IntentCharge: m.intent}
+}
+
+// BuildChargeRequest builds the request a Stripe charge Challenge carries:
+// the amount in the currency's smallest unit and the configured Stripe
+// fields under methodDetails. For an amount below Stripe's minimum charge
+// for the currency (see stripe.MinimumChargeAmount), which Stripe would
+// decline, it returns an error wrapping server.ErrOfferUnavailable, so a
+// composed route leaves the Stripe offer out, as mppx's canOffer does.
+func (m *Method) BuildChargeRequest(params server.ChargeParams) (map[string]any, error) {
+	currency := params.Currency
+	if currency == "" {
+		currency = m.currency
+	}
+	request, err := stripe.NormalizeChargeRequest(stripe.ChargeRequestParams{
+		Amount:             params.Amount,
+		Currency:           currency,
+		Decimals:           m.decimals,
+		Description:        params.Description,
+		ExternalID:         params.ExternalID,
+		Livemode:           m.livemode,
+		Metadata:           m.metadata,
+		NetworkID:          m.networkID,
+		PaymentMethodTypes: m.paymentMethodTypes,
+		Recipient:          params.Recipient,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if minimum, ok := stripe.MinimumChargeAmount(currency); ok {
+		amount, _ := new(big.Int).SetString(request["amount"].(string), 10)
+		if amount.Cmp(big.NewInt(minimum)) < 0 {
+			return nil, fmt.Errorf("stripe: amount %s is below Stripe's minimum charge of %d for %s: %w", amount, minimum, strings.ToLower(currency), server.ErrOfferUnavailable)
+		}
+	}
+	return request, nil
+}
+
+// Intent verifies Stripe charge Credentials by creating and confirming a
+// PaymentIntent with their Shared Payment Token.
+type Intent struct {
+	apiBase        string
+	connect        *ConnectSettlement
+	httpClient     *http.Client
+	resolveConnect func(ctx context.Context, credential *mpp.Credential, request stripe.ChargeRequest) (*ConnectSettlement, error)
+	secretKey      string
+}
+
+// Name returns "charge".
+func (i *Intent) Name() string { return stripe.IntentCharge }
+
+// Verify charges the Credential's Shared Payment Token for request, the
+// Challenge's verified request. It fails with invalid-payload for a missing
+// spt or a source the Challenge does not bind, invalid-challenge when the Credential's externalId differs from the
+// request's, verification-failed when Stripe refuses the PaymentIntent or
+// replays it for an earlier request, and payment-action-required when it
+// needs the buyer's action. Any other unsettled status, processing
+// included, fails with verification-failed, as in mppx.
+func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
+	payload, err := stripe.ParseCredentialPayload(credential.Payload)
+	if err != nil {
+		return nil, mpp.ErrInvalidPayload("Invalid credential payload: missing or malformed spt")
+	}
+	// A Stripe Credential names no payer: the SPT is the payment. Refuse a
+	// source, which the Challenge does not bind, so a handler never reads a
+	// buyer-chosen identity as the payer.
+	if credential.Source != "" {
+		return nil, mpp.ErrInvalidPayload("Invalid credential: a Stripe charge Credential carries no source")
+	}
+	charge, err := stripe.ParseChargeRequest(request)
+	if err != nil {
+		return nil, mpp.ErrVerificationFailed("invalid Stripe charge request").WithCause(err)
+	}
+	if charge.ExternalID != nil && (payload.ExternalID == nil || *payload.ExternalID != *charge.ExternalID) {
+		return nil, mpp.ErrInvalidChallenge(credential.Challenge.ID, "credential externalId does not match this route request")
+	}
+
+	settlement := i.connect
+	if i.resolveConnect != nil {
+		settlement, err = i.resolveConnect(ctx, credential, charge)
+		if err != nil {
+			var paymentErr *mpp.PaymentError
+			if errors.As(err, &paymentErr) {
+				return nil, err
+			}
+			return nil, mpp.ErrVerificationFailed("Stripe Connect settlement could not be resolved").WithCause(err)
+		}
+	}
+	if err := validateSettlement(charge.Amount, settlement); err != nil {
+		return nil, err
+	}
+
+	metadata := analyticsMetadata(credential.Challenge)
+	for key, value := range charge.MethodDetails.Metadata {
+		metadata[key] = value
+	}
+	intent, err := i.createPaymentIntent(ctx, credential.Challenge.ID, payload.SPT, charge, metadata, settlement)
+	if err != nil {
+		return nil, err
+	}
+	// A replayed response means this Challenge and SPT were already charged.
+	// mppx answers it with the same verification-failed error, so a
+	// Credential pays for one response only.
+	if intent.replayed {
+		return nil, mpp.ErrVerificationFailed("Payment has already been processed.")
+	}
+	switch intent.Status {
+	case "succeeded":
+	case "requires_action":
+		return nil, mpp.ErrPaymentActionRequired("Stripe PaymentIntent requires action")
+	default:
+		// mppx refuses every other status, processing included: a Credential
+		// pays for one response, and a later request never reconciles it.
+		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent status: " + intent.Status)
+	}
+	var options []mpp.ReceiptOption
+	if charge.ExternalID != nil && *charge.ExternalID != "" {
+		options = append(options, mpp.WithExternalID(*charge.ExternalID))
+	}
+	return mpp.Success(stripe.MethodName, intent.ID, options...), nil
+}
+
+type paymentIntent struct {
+	ID       string `json:"id"`
+	Status   string `json:"status"`
+	replayed bool
+}
+
+// createPaymentIntent creates and confirms a PaymentIntent with spt. The
+// idempotency key binds the Challenge ID and spt, so retrying a Credential
+// replays Stripe's first response instead of charging again.
+func (i *Intent) createPaymentIntent(
+	ctx context.Context,
+	challengeID string,
+	spt string,
+	charge stripe.ChargeRequest,
+	metadata map[string]string,
+	settlement *ConnectSettlement,
+) (*paymentIntent, error) {
+	form := url.Values{}
+	form.Set("amount", charge.Amount)
+	form.Set("automatic_payment_methods[allow_redirects]", "never")
+	form.Set("automatic_payment_methods[enabled]", "true")
+	form.Set("confirm", "true")
+	form.Set("currency", charge.Currency)
+	form.Set("shared_payment_granted_token", spt)
+	for key, value := range metadata {
+		form.Set("metadata["+key+"]", value)
+	}
+	if settlement != nil {
+		if settlement.ApplicationFeeAmount != nil {
+			form.Set("application_fee_amount", strconv.FormatInt(*settlement.ApplicationFeeAmount, 10))
+		}
+		if settlement.OnBehalfOf != "" {
+			form.Set("on_behalf_of", settlement.OnBehalfOf)
+		}
+		if settlement.TransferData != nil {
+			form.Set("transfer_data[destination]", settlement.TransferData.Destination)
+			if settlement.TransferData.Amount != nil {
+				form.Set("transfer_data[amount]", strconv.FormatInt(*settlement.TransferData.Amount, 10))
+			}
+		}
+		if settlement.TransferGroup != "" {
+			form.Set("transfer_group", settlement.TransferGroup)
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.apiBase+"/v1/payment_intents", strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed").WithCause(err)
+	}
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(i.secretKey+":")))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Idempotency-Key", "mpp_"+challengeID+"_"+spt)
+	req.Header.Set("Stripe-Version", stripe.PreviewVersion)
+	if settlement != nil && settlement.StripeAccount != "" {
+		req.Header.Set("Stripe-Account", settlement.StripeAccount)
+	}
+
+	// After the request is sent, Stripe may have confirmed the PaymentIntent
+	// even when no usable response arrives. Those failures are reported as
+	// payment-outcome-unknown so the client reconciles instead of paying
+	// again, as for an unconfirmed Tempo broadcast.
+	resp, err := i.httpClient.Do(req)
+	if err != nil {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
+	}
+	// A 5xx may come after Stripe confirmed the PaymentIntent, so its outcome
+	// is unknown; a 4xx is a refusal.
+	if resp.StatusCode >= 500 {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body)))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body))
+	}
+	var intent paymentIntent
+	if err := json.Unmarshal(body, &intent); err != nil || intent.ID == "" || intent.Status == "" {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("malformed Stripe PaymentIntent response"))
+	}
+	// https://docs.stripe.com/error-low-level#idempotency
+	intent.replayed = resp.Header.Get("Idempotent-Replayed") == "true"
+	return &intent, nil
+}
+
+// stripeErrorMessage returns Stripe's error.message, or the HTTP status when
+// the body carries none.
+func stripeErrorMessage(status int, body []byte) string {
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &parsed) == nil && parsed.Error.Message != "" {
+		return parsed.Error.Message
+	}
+	return fmt.Sprintf("HTTP %d", status)
+}
+
+// validateSettlement checks settlement against the charge amount, with
+// mppx's reasons.
+func validateSettlement(amount string, settlement *ConnectSettlement) error {
+	if settlement == nil {
+		return nil
+	}
+	paymentAmount, err := strconv.ParseInt(amount, 10, 64)
+	if err != nil || paymentAmount < 0 {
+		return mpp.ErrVerificationFailed("Stripe amount must be a non-negative integer.")
+	}
+	if err := validateAmount(settlement.ApplicationFeeAmount, paymentAmount, "applicationFeeAmount"); err != nil {
+		return err
+	}
+	if settlement.TransferData != nil {
+		if settlement.TransferData.Destination == "" {
+			return mpp.ErrVerificationFailed("Stripe Connect transferData.destination must be non-empty.")
+		}
+		if err := validateAmount(settlement.TransferData.Amount, paymentAmount, "transferData.amount"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAmount(value *int64, paymentAmount int64, name string) error {
+	if value == nil {
+		return nil
+	}
+	if *value < 0 {
+		return mpp.ErrVerificationFailed("Stripe Connect " + name + " must be a non-negative integer.")
+	}
+	if *value > paymentAmount {
+		return mpp.ErrVerificationFailed("Stripe Connect " + name + " must be less than or equal to the PaymentIntent amount.")
+	}
+	return nil
+}
+
+// analyticsMetadata identifies the PaymentIntent as an MPP payment, with the
+// keys and 500-character values mppx sends.
+func analyticsMetadata(challenge mpp.ChallengeEcho) map[string]string {
+	metadata := map[string]string{
+		"machine_payment":  "true",
+		"mpp_challenge_id": challenge.ID,
+		"mpp_sdk":          sdkIdentifier(),
+	}
+	if challenge.Intent != "" {
+		metadata["mpp_intent"] = challenge.Intent
+	}
+	for key, value := range metadata {
+		if runes := []rune(value); len(runes) > metadataValueLimit {
+			metadata[key] = string(runes[:metadataValueLimit])
+		}
+	}
+	return metadata
+}
+
+// sdkIdentifier names this SDK and its version, such as mpp-go/0.13.0, from
+// the build's module information.
+func sdkIdentifier() string {
+	const module = "github.com/tempoxyz/mpp-go"
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "mpp-go"
+	}
+	version := ""
+	if info.Main.Path == module {
+		version = info.Main.Version
+	}
+	for _, dep := range info.Deps {
+		if dep.Path == module {
+			version = dep.Version
+			if dep.Replace != nil && dep.Replace.Version != "" {
+				version = dep.Replace.Version
+			}
+		}
+	}
+	version = strings.TrimPrefix(version, "v")
+	if version == "" || version == "(devel)" {
+		return "mpp-go"
+	}
+	return "mpp-go/" + version
+}

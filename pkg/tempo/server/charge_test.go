@@ -2939,13 +2939,13 @@ func TestBroadcastOutcomeUnknownDoesNotExposeTransportDetails(t *testing.T) {
 }
 
 // A first broadcast of an unsponsored transaction without this challenge's
-// attribution memo that the node already holds was submitted by someone
-// else, such as a payer's own pending transaction copied from the mempool:
-// it is not settled, and once it lands a retry is refused as already on
-// chain.
+// attribution memo, on a route with a methodDetails.memo, that the node
+// already holds was submitted by someone else, such as a payer's own pending
+// transaction copied from the mempool: it is not settled, and once it lands
+// a retry is refused as already on chain.
 func TestChargeFlow_UnboundDuplicateFirstBroadcastIsNotSettled(t *testing.T) {
 	ctx := context.Background()
-	request := buildRequest(t, false, nil)
+	request := withMemo(buildRequest(t, false, nil), serverMemo)
 	rpc := newMockRPC(request)
 	var receipt map[string]any
 	rpc.onSend = func(raw string) (string, map[string]any, error) {
@@ -2966,9 +2966,9 @@ func TestChargeFlow_UnboundDuplicateFirstBroadcastIsNotSettled(t *testing.T) {
 		}
 		return &temporpc.JSONRPCResponse{Result: receipt}, nil
 	}
-	// The client's transfer carries a non-attribution memo, which a
-	// challenge without methodDetails.memo accepts but which binds nothing.
-	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+	// The client pays the server memo on the primary transfer, which binds
+	// nothing to this challenge.
+	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
 	require.NoError(t, err)
 	intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
 	require.NoError(t, err)

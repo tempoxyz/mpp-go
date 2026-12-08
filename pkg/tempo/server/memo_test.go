@@ -9,7 +9,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
+	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
@@ -80,22 +82,106 @@ func TestChargeFlow_PrimaryAttributionMemoIsRequiredForPush(t *testing.T) {
 	})
 }
 
-func TestChargeFlow_PrimaryAttributionMemoIsOptionalForPull(t *testing.T) {
+func TestChargeFlow_PrimaryAttributionMemoIsRequiredForUnsponsoredPull(t *testing.T) {
 	ctx := context.Background()
 	request := buildRequest(t, false, nil)
 	t.Run("transaction with non-attribution memo", func(t *testing.T) {
 		// The client carries the challenge's memo; the server verifies
-		// against a request without methodDetails.memo, which accepts a
-		// plain transfer (TestMatchTransfers_PushRequiresAttribution) or any
-		// memo but a mismatched attribution memo, because the server
-		// broadcasts the client's own signed transaction.
+		// against a request without methodDetails.memo. Anyone holding the
+		// signed transaction can submit it, so only this challenge's
+		// attribution memo ties it to this challenge: it is refused before
+		// any broadcast.
 		rpc := newMockRPC(request)
 		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
 		require.NoError(t, err)
 		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
 		require.NoError(t, err)
 		_, err = intent.Verify(ctx, credential, request.Map())
+		require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+		assert.ErrorContains(t, err, "memo is not bound to this challenge")
+		assert.Empty(t, rpc.sentRawTxs)
+	})
+
+	t.Run("transaction with attribution memo", func(t *testing.T) {
+		rpc := newMockRPC(request)
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
 		require.NoError(t, err)
+		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.NoError(t, err)
+	})
+
+	t.Run("sponsored transaction with non-attribution memo", func(t *testing.T) {
+		// The server co-signs a sponsored transaction, so no one else can
+		// submit it: the attribution memo stays optional.
+		sponsored := buildRequest(t, true, nil)
+		rpc := newMockRPC(sponsored)
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(sponsored, serverMemo)))
+		require.NoError(t, err)
+		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc, FeePayerPrivateKey: feePayerKey})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, sponsored.Map())
+		require.NoError(t, err)
+	})
+
+	t.Run("own earlier broadcast is recovered", func(t *testing.T) {
+		// A transaction this server already broadcast for this challenge,
+		// whose outcome was unknown, settles on retry under the rules it was
+		// first sent with.
+		rpc := newMockRPC(request)
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+		require.NoError(t, err)
+		signature, ok := credential.Payload["signature"].(string)
+		require.True(t, ok)
+		serialized, err := canonicalBroadcastTransaction(signature)
+		require.NoError(t, err)
+		hash, err := tempotx.ComputeHash(serialized)
+		require.NoError(t, err)
+		store := tempo.NewMemoryStore()
+		_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash.Hex()), credential.Challenge.ID)
+		require.NoError(t, err)
+		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.NoError(t, err)
+
+		// Another challenge's record does not count.
+		rpc = newMockRPC(request)
+		credential, err = newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+		require.NoError(t, err)
+		signature, ok = credential.Payload["signature"].(string)
+		require.True(t, ok)
+		serialized, err = canonicalBroadcastTransaction(signature)
+		require.NoError(t, err)
+		hash, err = tempotx.ComputeHash(serialized)
+		require.NoError(t, err)
+		store = tempo.NewMemoryStore()
+		_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash.Hex()), "another-challenge")
+		require.NoError(t, err)
+		intent, err = NewIntent(IntentConfig{Store: store, RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		assert.ErrorContains(t, err, "memo is not bound to this challenge")
+	})
+
+	t.Run("transaction already on chain is a replay", func(t *testing.T) {
+		// A transaction without the attribution memo that is already on
+		// chain, and that this server did not broadcast, is answered as a
+		// replay (invalid-challenge) before the memo check, so the client
+		// does not pay a fresh Challenge for it.
+		rpc := newMockRPC(request)
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
+		require.NoError(t, err)
+		rpc.onGetReceipt = func(hash string) (*temporpc.JSONRPCResponse, error) {
+			return &temporpc.JSONRPCResponse{Result: map[string]any{"transactionHash": hash, "status": "0x1"}}, nil
+		}
+		intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+		assert.ErrorContains(t, err, "transaction is already on chain")
+		assert.Empty(t, rpc.sentRawTxs)
 	})
 
 	// A pushed transfer carrying a challenge's methodDetails.memo does not
@@ -279,13 +365,6 @@ func TestBuildChargeRequestCarriesMemo(t *testing.T) {
 
 func TestReplayClaimsPersistWithoutChallengeBoundMemo(t *testing.T) {
 	ctx := context.Background()
-	request := buildRequest(t, false, nil)
-	newIntent := func(rpc *mockRPC) (*Intent, *expiringRecordingStore) {
-		store := &expiringRecordingStore{MemoryStore: tempo.NewMemoryStore(), expiries: map[string]time.Time{}}
-		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc, ExpireReplayKeys: true})
-		require.NoError(t, err)
-		return intent, store
-	}
 	assertPersisted := func(t *testing.T, intent *Intent, store *expiringRecordingStore, credential *mpp.Credential, verifyRequest tempo.ChargeRequest) {
 		t.Helper()
 		receipt, err := intent.Verify(ctx, credential, verifyRequest.Map())
@@ -300,13 +379,6 @@ func TestReplayClaimsPersistWithoutChallengeBoundMemo(t *testing.T) {
 		assert.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
 	}
 
-	t.Run("plain transaction", func(t *testing.T) {
-		rpc := newMockRPC(request)
-		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, withMemo(request, serverMemo)))
-		require.NoError(t, err)
-		intent, store := newIntent(rpc)
-		assertPersisted(t, intent, store, credential, request)
-	})
 	for _, feePayer := range []bool{false, true} {
 		t.Run(map[bool]string{false: "transaction", true: "sponsored"}[feePayer]+" with methodDetails.memo", func(t *testing.T) {
 			memoRequest := withMemo(buildRequest(t, feePayer, nil), serverMemo)
