@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.12.4`
+
+### Patch Changes
+
+- Added the Stripe `charge` method: `pkg/stripe/server` confirms a Shared Payment Token as a Stripe PaymentIntent, with optional Stripe Connect settlement, and `pkg/stripe/client` pays a Stripe Challenge with an SPT. Composed routes leave out an offer its method can't charge (`server.ErrOfferUnavailable`), such as a Stripe amount below Stripe's minimum. (by @brendanjryan, [86ee5b1](https://github.com/tempoxyz/mpp-go/commit/86ee5b1))
+
 ## `github.com/tempoxyz/mpp-go@0.12.3`
 
 ### Patch Changes
