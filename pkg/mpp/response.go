@@ -41,7 +41,8 @@ func ChallengesFromResponse(resp *http.Response) ([]*Challenge, error) {
 	var unsupported error
 	for _, field := range resp.Header.Values(HeaderWWWAuthenticate) {
 		for _, value := range SplitAuthenticate(field) {
-			scheme, _, _ := strings.Cut(value, " ")
+			// The scheme ends at a space or tab, as ParseChallenge accepts.
+			scheme, _, _ := strings.Cut(strings.ReplaceAll(value, "\t", " "), " ")
 			if !strings.EqualFold(scheme, SchemePayment) {
 				continue
 			}

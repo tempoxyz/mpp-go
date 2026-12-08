@@ -2,7 +2,9 @@ package chargeserver
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -26,6 +28,7 @@ import (
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/challengemeta"
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	mppserver "github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
@@ -194,6 +197,7 @@ var (
 	_ mppserver.BroadcastingIntent = (*Intent)(nil)
 	_ mppserver.ExpiryGraceIntent  = (*Intent)(nil)
 	_ mppserver.ExpiryGraceIssuer  = (*Intent)(nil)
+	_ paymentreplay.Recoverer      = (*Intent)(nil)
 )
 
 // ExpiryGrace returns how long after its challenge expires credential is
@@ -441,7 +445,16 @@ func (i *Intent) Broadcast(
 	if err := validateChallengeExpiry(credential, i.ExpiryGrace(credential)); err != nil {
 		return nil, err
 	}
-	return i.broadcastCredential(ctx, credential, validated)
+	receipt, err := i.broadcastCredential(ctx, credential, validated)
+	if err != nil {
+		return nil, err
+	}
+	// Proof credentials stay single use: only a payment keeps its Receipt
+	// for recovery.
+	if request, ok := paymentreplay.Recoverable(ctx); ok && validated.payload.Type != tempo.CredentialTypeProof {
+		i.saveSettled(context.WithoutCancel(ctx), credential, request, receipt)
+	}
+	return receipt, nil
 }
 
 // Verify is the backwards-compatible combined validation and broadcast path.
@@ -609,7 +622,7 @@ func (i *Intent) validateHash(
 	if skipped {
 		for _, transfer := range matched {
 			if !transfer.hasMemo || !binding.bound(transfer.memo) {
-				return errPushMemoNotBound()
+				return errMemoNotBound()
 			}
 		}
 	}
@@ -823,6 +836,18 @@ func (i *Intent) validateTransaction(
 	tx.From = sender
 
 	if request.MethodDetails.FeePayer {
+		// Answer a sponsored transaction that already settled as a replay
+		// before the fee token and sponsor policy checks, which may have
+		// changed since it settled, as mppx claims its hash before applying
+		// the fee payer policy: a lost response then still recovers its
+		// Receipt. Broadcast still claims the hash atomically.
+		clientTxHash, err := sponsoredTransactionHash(tx, sender)
+		if err != nil {
+			return mpp.ErrMalformedCredential("failed to hash fee payer transaction")
+		}
+		if err := i.rejectUsedCredential(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), "sponsored transaction already used"); err != nil {
+			return err
+		}
 		var policy FeePayerPolicy
 		if i.usesHostedFeePayer() {
 			// A hosted fee payer picks the fee token; only an explicit
@@ -903,12 +928,30 @@ func (i *Intent) validateTransaction(
 		}
 		// A transaction already on chain pays only when this server
 		// broadcast it for this challenge (see rejectIncludedTransaction).
-		// Answer it before the simulation, which would fail on its spent
-		// nonce with a less useful error, and skip the simulation for a
-		// transaction Broadcast recovers from its receipt.
+		// Answer it as a replay before the memo check and the simulation,
+		// which would fail on its spent nonce with a less useful error, and
+		// skip both for a transaction Broadcast recovers from its receipt.
 		included, err := i.rejectIncludedTransaction(ctx, validated.rpc, hash.Hex(), credential.Challenge.ID)
 		if err != nil {
 			return err
+		}
+		// Anyone holding the client's signed transaction can submit it, so
+		// only this challenge's attribution memo ties its settlement to this
+		// challenge: an unsponsored transaction must carry it on some
+		// transfer, as in mppx. A route with a methodDetails.memo, which
+		// clients pay on the primary transfer in its place, keeps the check
+		// in broadcastTransaction that refuses a transaction someone else
+		// submitted first. A transaction this server already broadcast for
+		// this challenge, whose outcome was unknown, is recovered under the
+		// rules it was first sent with.
+		if included == nil && !validated.challengeBound && request.MethodDetails.Memo == "" {
+			own, err := i.isOwnBroadcast(ctx, hash.Hex(), credential.Challenge.ID)
+			if err != nil {
+				return err
+			}
+			if !own {
+				return errMemoNotBound()
+			}
 		}
 		if included == nil {
 			if err := simulateTransactionExecution(ctx, validated.rpc, tx); err != nil {
@@ -1739,6 +1782,16 @@ func isBroadcastRefused(err error) bool {
 // returned so the retry settles it. A failed lookup fails too: only a
 // transaction seen not yet on chain here may be recovered after its
 // broadcast returns an error.
+// isOwnBroadcast reports whether this server recorded broadcasting the
+// transaction with hash for challengeID (see recordBroadcast).
+func (i *Intent) isOwnBroadcast(ctx context.Context, hash, challengeID string) (bool, error) {
+	recorded, exists, err := i.store.Get(ctx, broadcastStoreKey(hash))
+	if err != nil {
+		return false, err
+	}
+	return exists && recorded == challengeID, nil
+}
+
 func (i *Intent) rejectIncludedTransaction(ctx context.Context, rpc tempo.RPCClient, hash, challengeID string) (map[string]any, error) {
 	response, err := rpc.SendRequest(ctx, "eth_getTransactionReceipt", hash)
 	if err != nil || response.CheckError() != nil {
@@ -2054,9 +2107,9 @@ func expectedTransactionTransfers(request tempo.ChargeRequest, digest string) []
 }
 
 // expectedTransfers returns the transfers a pull (transaction) credential's
-// transaction must make. The server broadcasts the client's own signed
-// transaction, which the chain refuses to include twice, so the attribution
-// memo is optional there.
+// transaction must make. Each transfer's attribution memo is optional here;
+// validateTransaction then requires one bound to the challenge on some
+// transfer of an unsponsored transaction without a methodDetails.memo.
 func expectedTransfers(request tempo.ChargeRequest) []expectedTransfer {
 	transfers := make([]expectedTransfer, 0, len(request.MethodDetails.Splits)+1)
 	primaryAmount, _ := new(big.Int).SetString(request.Amount, 10)
@@ -2204,10 +2257,10 @@ func matchTransfers(actual []decodedTransfer, expected []expectedTransfer, realm
 	return true
 }
 
-// errPushMemoNotBound rejects a push payment whose transfer carries an
-// attribution memo for another challenge, or none where this challenge's is
-// required.
-func errPushMemoNotBound() error {
+// errMemoNotBound rejects a payment whose transfer carries an attribution
+// memo for another challenge, or none where this challenge's is required:
+// a push payment, or an unsponsored pull payment (validateTransaction).
+func errMemoNotBound() error {
 	return mpp.ErrVerificationFailed("transaction memo is not bound to this challenge")
 }
 
@@ -2273,7 +2326,7 @@ func matchPushTransfers(actual []decodedTransfer, expected []expectedTransfer, b
 		}
 		if match == -1 {
 			if unbound {
-				return nil, false, errPushMemoNotBound()
+				return nil, false, errMemoNotBound()
 			}
 			return nil, false, mpp.ErrVerificationFailed("transaction receipt does not satisfy the charge request")
 		}
@@ -3175,4 +3228,122 @@ func asString(value any) string {
 // Challenge reserved under it.
 func legacySponsoredChallengeStoreKey(challengeID string) string {
 	return tempo.ReplayKeyPrefix + "sponsor:" + challengeID
+}
+
+// settledRecordType marks a settledRecord, as mppx's mppx:settled.
+const settledRecordType = "mppx:settled"
+
+// settledRecord is the Receipt of a settled payment, kept through its
+// challenge's expiry plus the longest Zone redemption grace any server
+// grants, so that the same Credential sent again for the same request (such
+// as after a lost response) recovers it once. It is deleted when that replay
+// uses it or when it is read after it expired; a Store with no expiry of its
+// own keeps one that is never read again.
+type settledRecord struct {
+	ChallengeID string `json:"challengeId"`
+	// Expires is when the record stops recovering, in Unix milliseconds.
+	Expires int64 `json:"expires"`
+	// Receipt is the Payment-Receipt header value.
+	Receipt string `json:"receipt"`
+	// Request is the paymentreplay.Request digest of the request's method
+	// and URL. The Challenge binds its body digest, if any.
+	Request string `json:"request"`
+	Type    string `json:"type"`
+}
+
+// settledStoreKey is the replay Store key of the payment credential settled:
+// one per Challenge, payload and source, so one transaction paying several
+// Challenges keeps a record for each.
+func settledStoreKey(credential *mpp.Credential) (string, bool) {
+	var source any
+	if credential.Source != "" {
+		source = credential.Source
+	}
+	id, err := json.Marshal([]any{credential.Challenge.ID, credential.Payload, source})
+	if err != nil {
+		return "", false
+	}
+	sum := sha256.Sum256(id)
+	return tempo.ReplayKeyPrefix + "settled:0x" + hex.EncodeToString(sum[:]), true
+}
+
+// saveSettled records the receipt of a payment settled for request, for one
+// replay. A failed write does not fail the payment.
+func (i *Intent) saveSettled(ctx context.Context, credential *mpp.Credential, request paymentreplay.Request, receipt *mpp.Receipt) {
+	key, ok := settledStoreKey(credential)
+	if !ok {
+		return
+	}
+	expires, err := parseExpires(credential.Challenge.Expires)
+	if err != nil {
+		return
+	}
+	header, err := mpp.FormatReceiptWithError(receipt)
+	if err != nil {
+		return
+	}
+	expiresAt := expires.Add(zone.RedemptionGrace)
+	value, err := json.Marshal(settledRecord{
+		ChallengeID: credential.Challenge.ID,
+		Expires:     expiresAt.UnixMilli(),
+		Receipt:     header,
+		Request:     request.Digest(),
+		Type:        settledRecordType,
+	})
+	if err != nil {
+		return
+	}
+	if store, ok := i.store.(tempo.ExpiringStore); ok && i.expireReplayKeys {
+		_, _ = store.PutIfAbsentUntil(ctx, key, string(value), expiresAt)
+		return
+	}
+	_ = i.store.Put(ctx, key, string(value))
+}
+
+// TakeSettledPayment returns the Receipt of the payment credential settled
+// for request, and uses its one replay: the record is deleted. A record read
+// after it expired is deleted and recovers nothing, and so do Store errors.
+// It implements paymentreplay.Recoverer for server.Mpp.
+func (i *Intent) TakeSettledPayment(ctx context.Context, credential *mpp.Credential, request paymentreplay.Request) *mpp.Receipt {
+	key, ok := settledStoreKey(credential)
+	if !ok {
+		return nil
+	}
+	value, exists, err := i.store.Get(ctx, key)
+	if err != nil || !exists {
+		return nil
+	}
+	var record settledRecord
+	if json.Unmarshal([]byte(value), &record) != nil || record.Type != settledRecordType {
+		return nil
+	}
+	expiresAt := time.UnixMilli(record.Expires)
+	if !time.Now().Before(expiresAt) {
+		_ = i.store.Delete(context.WithoutCancel(ctx), key)
+		return nil
+	}
+	if record.ChallengeID != credential.Challenge.ID || record.Request != request.Digest() {
+		return nil
+	}
+	receipt, err := mpp.ParseReceipt(record.Receipt)
+	if err != nil {
+		return nil
+	}
+	// The Store has no atomic read-and-delete: claiming a use key keeps
+	// concurrent copies of the Credential to one replay.
+	claimed, err := i.claimSettledUse(ctx, key+":used", record.ChallengeID, expiresAt)
+	if err != nil || !claimed {
+		return nil
+	}
+	_ = i.store.Delete(context.WithoutCancel(ctx), key)
+	return receipt
+}
+
+// claimSettledUse claims the one replay of a settled record, until it expires
+// when the Store supports expiry, and otherwise until it is deleted.
+func (i *Intent) claimSettledUse(ctx context.Context, key, value string, expiresAt time.Time) (bool, error) {
+	if store, ok := i.store.(tempo.ExpiringStore); ok && i.expireReplayKeys {
+		return store.PutIfAbsentUntil(ctx, key, value, expiresAt)
+	}
+	return i.store.PutIfAbsent(ctx, key, value)
 }

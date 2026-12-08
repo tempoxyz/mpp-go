@@ -13,7 +13,7 @@ type Challenge struct {
 	Method      string         `json:"method"`
 	Intent      string         `json:"intent"`
 	Request     map[string]any `json:"request,omitempty"`
-	Realm       string         `json:"realm,omitempty"`
+	Realm       string         `json:"realm"`
 	RequestB64  string         `json:"requestB64,omitempty"`
 	Digest      string         `json:"digest,omitempty"`
 	Expires     string         `json:"expires,omitempty"`
@@ -48,7 +48,7 @@ func (c *Challenge) LegacyUnicodeEscape() bool {
 // ChallengeEcho is the subset of a Challenge echoed back in a Credential.
 type ChallengeEcho struct {
 	ID      string            `json:"id"`
-	Realm   string            `json:"realm,omitempty"`
+	Realm   string            `json:"realm"`
 	Method  string            `json:"method"`
 	Intent  string            `json:"intent"`
 	Request string            `json:"request,omitempty"`
@@ -170,7 +170,7 @@ func (c Challenge) MarshalJSON() ([]byte, error) {
 		Method      string         `json:"method"`
 		Intent      string         `json:"intent"`
 		Request     map[string]any `json:"request"`
-		Realm       string         `json:"realm,omitempty"`
+		Realm       string         `json:"realm"`
 		Digest      string         `json:"digest,omitempty"`
 		Expires     string         `json:"expires,omitempty"`
 		Description string         `json:"description,omitempty"`
@@ -468,9 +468,14 @@ func decodeJSONOpaque(raw json.RawMessage) (map[string]string, string, error) {
 	if err := json.Unmarshal(trimmed, &opaqueAny); err != nil {
 		return nil, "", fmt.Errorf("mpp: opaque must be an object or base64url string: %w", err)
 	}
+	// mppx accepts an object opaque only when every value is a string.
 	opaque = make(map[string]string, len(opaqueAny))
 	for key, value := range opaqueAny {
-		opaque[key] = anyStr(value)
+		s, ok := value.(string)
+		if !ok {
+			return nil, "", fmt.Errorf("mpp: opaque object values must be strings")
+		}
+		opaque[key] = s
 	}
 	return opaque, "", nil
 }

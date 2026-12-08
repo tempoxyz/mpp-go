@@ -47,10 +47,10 @@ func TestFormatChallengeErrors(t *testing.T) {
 	_, err := FormatChallenge(nil)
 	assert.Error(t, err)
 
-	noRealm := *newTestChallenge(t)
-	noRealm.Realm = ""
-	_, err = FormatChallenge(&noRealm)
-	assert.ErrorContains(t, err, "realm")
+	noMethod := *newTestChallenge(t)
+	noMethod.Method = ""
+	_, err = FormatChallenge(&noMethod)
+	assert.ErrorContains(t, err, "method")
 
 	crlf := *newTestChallenge(t)
 	crlf.Description = "a\r\nb"
