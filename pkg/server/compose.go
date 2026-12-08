@@ -134,7 +134,7 @@ func newComposedEntries(configs []ComposeConfig, buildRequests bool) ([]composed
 			return nil, "", fmt.Errorf("server: ComposeConfig[%d] realm %q differs from [0] realm %q", i, cfg.Mpp.realm, realm)
 		}
 		if buildRequests {
-			if _, err := cfg.Mpp.buildChargeRequests(cfg.Params); err != nil {
+			if _, err := cfg.Mpp.buildChargeRequests(cfg.Params); err != nil && !errors.Is(err, ErrOfferUnavailable) {
 				return nil, "", fmt.Errorf("server: ComposeConfig[%d] buildChargeRequest: %w", i, err)
 			}
 		}
@@ -236,6 +236,9 @@ func collectComposeChallenges(ctx context.Context, entries []composedEntry, body
 func freshComposeChallenges(ctx context.Context, entry composedEntry, body []byte, scope string) ([]*mpp.Challenge, error) {
 	params := entry.requestParams("", sourceAny, scope, body)
 	result, err := entry.mpp.chargeWithEvents(ctx, params, false)
+	if errors.Is(err, ErrOfferUnavailable) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +338,9 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 		}
 		params := entry.requestParams(authorization, source, scope, body)
 		requests, err := entry.mpp.buildChargeRequests(params)
+		if errors.Is(err, ErrOfferUnavailable) {
+			continue
+		}
 		if err != nil {
 			return composedEntry{}, false, err
 		}
