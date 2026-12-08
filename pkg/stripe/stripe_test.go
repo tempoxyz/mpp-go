@@ -31,10 +31,11 @@ func TestParseChargeRequest(t *testing.T) {
 	require.NoError(t, err)
 	parsed, err := stripe.ParseChargeRequest(request)
 	require.NoError(t, err)
+	externalID := "order_1"
 	assert.Equal(t, stripe.ChargeRequest{
 		Amount:     "25",
 		Currency:   "usd",
-		ExternalID: "order_1",
+		ExternalID: &externalID,
 		MethodDetails: stripe.MethodDetails{
 			NetworkID:          "profile_123",
 			PaymentMethodTypes: []string{"card"},
@@ -45,6 +46,10 @@ func TestParseChargeRequest(t *testing.T) {
 	assert.EqualError(t, err, "stripe: methodDetails.networkId is required")
 	_, err = stripe.ParseChargeRequest(map[string]any{"amount": 25, "currency": "usd"})
 	assert.EqualError(t, err, "stripe: amount must be a string")
+	for _, amount := range []string{"1.50", "abc", "-1"} {
+		_, err = stripe.ParseChargeRequest(map[string]any{"amount": amount, "currency": "usd", "methodDetails": map[string]any{"networkId": "profile_123"}})
+		assert.EqualError(t, err, "stripe: amount must be a non-negative integer", amount)
+	}
 	for _, field := range []string{"chainId", "splits"} {
 		_, err = stripe.ParseChargeRequest(map[string]any{
 			"amount":        "25",
@@ -71,8 +76,12 @@ func TestParseCredentialPayload(t *testing.T) {
 	t.Parallel()
 	payload, err := stripe.ParseCredentialPayload(map[string]any{"externalId": "order_1", "spt": "spt_123"})
 	require.NoError(t, err)
-	assert.Equal(t, stripe.CredentialPayload{ExternalID: "order_1", SPT: "spt_123"}, payload)
+	externalID := "order_1"
+	assert.Equal(t, stripe.CredentialPayload{ExternalID: &externalID, SPT: "spt_123"}, payload)
 	assert.Equal(t, map[string]any{"externalId": "order_1", "spt": "spt_123"}, payload.Map())
+	payload, err = stripe.ParseCredentialPayload(map[string]any{"externalId": "", "spt": "spt_123"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"externalId": "", "spt": "spt_123"}, payload.Map())
 	_, err = stripe.ParseCredentialPayload(map[string]any{})
 	assert.Error(t, err)
 	_, err = stripe.ParseCredentialPayload(map[string]any{"externalId": 1, "spt": "spt_123"})

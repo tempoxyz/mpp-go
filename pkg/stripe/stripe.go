@@ -60,8 +60,10 @@ type ChargeRequest struct {
 	Currency string
 	// Description is a human-readable description of the charge.
 	Description string
-	// ExternalID is the server's reference for the charge.
-	ExternalID string
+	// ExternalID is the server's reference for the charge; nil when the
+	// request has none. An explicit empty externalId is kept, since the
+	// Credential must echo it.
+	ExternalID *string
 	// Recipient optionally names the payee.
 	Recipient string
 	// MethodDetails holds the Stripe-specific fields.
@@ -137,7 +139,8 @@ func NormalizeChargeRequest(params ChargeRequestParams) (map[string]any, error) 
 }
 
 // ParseChargeRequest reads a Stripe charge request from a Challenge's decoded
-// request. It returns an error when a field has the wrong type or amount,
+// request. It returns an error when a field has the wrong type, amount is
+// not a non-negative integer in the currency's smallest unit, or amount,
 // currency or methodDetails.networkId is missing.
 func ParseChargeRequest(request map[string]any) (ChargeRequest, error) {
 	var parsed ChargeRequest
@@ -145,14 +148,21 @@ func ParseChargeRequest(request map[string]any) (ChargeRequest, error) {
 	if parsed.Amount, err = requiredString(request, "amount"); err != nil {
 		return ChargeRequest{}, err
 	}
+	if !isAtomicAmount(parsed.Amount) {
+		return ChargeRequest{}, &fieldError{field: "amount", reason: "must be a non-negative integer"}
+	}
 	if parsed.Currency, err = requiredString(request, "currency"); err != nil {
 		return ChargeRequest{}, err
 	}
 	if parsed.Description, err = optionalString(request, "description"); err != nil {
 		return ChargeRequest{}, err
 	}
-	if parsed.ExternalID, err = optionalString(request, "externalId"); err != nil {
-		return ChargeRequest{}, err
+	if raw, present := request["externalId"]; present && raw != nil {
+		externalID, ok := raw.(string)
+		if !ok {
+			return ChargeRequest{}, &fieldError{field: "externalId", reason: "must be a string"}
+		}
+		parsed.ExternalID = &externalID
 	}
 	if parsed.Recipient, err = optionalString(request, "recipient"); err != nil {
 		return ChargeRequest{}, err
@@ -252,6 +262,20 @@ func unprefixed(err error) error {
 		return fmt.Errorf("%s %s", fe.field, fe.reason)
 	}
 	return err
+}
+
+// isAtomicAmount reports whether amount is a base-10 integer of digits
+// only, as amounts in a currency's smallest unit are.
+func isAtomicAmount(amount string) bool {
+	if amount == "" {
+		return false
+	}
+	for _, r := range amount {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func requiredString(values map[string]any, field string) (string, error) {

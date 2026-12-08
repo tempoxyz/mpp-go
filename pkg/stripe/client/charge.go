@@ -90,22 +90,32 @@ func (m *Method) Intent() string { return stripe.IntentCharge }
 // CanHandleChallenge reports whether the Method can pay challenge. It refuses
 // a Challenge for the other Stripe mode, so a client offered both modes pays
 // the one it can rather than failing on the first.
+// It also refuses a Challenge whose request it cannot parse, so the client
+// tries another offer instead of failing on it.
 func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
-	if m.livemode == nil {
-		return true
-	}
 	request, err := stripe.ParseChargeRequest(challenge.Request)
 	if err != nil {
-		return true
+		return false
 	}
 	livemode := request.MethodDetails.Livemode
-	return livemode == nil || *livemode == *m.livemode
+	return m.livemode == nil || livemode == nil || *livemode == *m.livemode
 }
 
 // CreateCredential creates a Credential carrying an SPT for challenge's
-// terms. It fails when the Challenge has no networkId, is for the other
+// terms. It fails, before any SPT is created, when the Challenge is not a
+// stripe/charge Challenge, escapes a bound parameter as \uXXXX
+// (mpp.ErrLegacyUnicodeEscapedChallenge), has no networkId, is for the other
 // Stripe mode, or reserves methodDetails.metadata.externalId.
 func (m *Method) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	if challenge.Method != stripe.MethodName {
+		return nil, fmt.Errorf("stripe charge: unsupported challenge method %q", challenge.Method)
+	}
+	if challenge.Intent != stripe.IntentCharge {
+		return nil, fmt.Errorf("stripe charge: unsupported challenge intent %q", challenge.Intent)
+	}
+	if challenge.LegacyUnicodeEscape() {
+		return nil, fmt.Errorf("stripe charge: %w", mpp.ErrLegacyUnicodeEscapedChallenge)
+	}
 	request, err := stripe.ParseChargeRequest(challenge.Request)
 	if err != nil {
 		return nil, fmt.Errorf("stripe charge: %w", err)
@@ -140,9 +150,11 @@ func (m *Method) CreateCredential(ctx context.Context, challenge *mpp.Challenge)
 	if token == "" {
 		return nil, errors.New("stripe charge: an SPT is required to pay")
 	}
+	// A request's externalId, even an empty one, takes precedence, as in
+	// mppx.
 	externalID := request.ExternalID
-	if externalID == "" {
-		externalID = m.externalID
+	if externalID == nil && m.externalID != "" {
+		externalID = &m.externalID
 	}
 	return challenge.NewCredential(stripe.CredentialPayload{ExternalID: externalID, SPT: token}.Map()), nil
 }

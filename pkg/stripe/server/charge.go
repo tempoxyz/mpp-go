@@ -52,7 +52,9 @@ type Config struct {
 	// "usd". ChargeParams.Currency overrides it.
 	Currency string
 	// Decimals is the number of decimal places charge amounts are given
-	// in. With Decimals 2, an Amount of "1.50" charges 150 cents; with
+	// in, for every route, including one whose ChargeParams.Currency
+	// overrides Currency: use 0 and smallest-unit amounts to charge in
+	// currencies with different scales. With Decimals 2, an Amount of "1.50" charges 150 cents; with
 	// Decimals 0, amounts are already in the currency's smallest unit.
 	Decimals int
 	// Livemode, when set, advertises whether SecretKey's account is in live
@@ -64,7 +66,8 @@ type Config struct {
 	// Challenges that carry it, so New rejects it.
 	Metadata map[string]string
 	// Connect settles every charge as a Stripe Connect charge. It is never
-	// advertised in Challenges. ResolveConnect overrides it.
+	// advertised in Challenges. ResolveConnect overrides it. New copies it,
+	// so later changes to it do not affect the Method.
 	Connect *ConnectSettlement
 	// ResolveConnect, when set, returns the Connect settlement for each
 	// verified Credential, or nil for none. An error fails verification.
@@ -104,6 +107,27 @@ type TransferData struct {
 	// transfers the charge amount less any application fee. It must not
 	// exceed the charge amount.
 	Amount *int64 `json:"amount,omitempty"`
+}
+
+// clone returns a deep copy of s, or nil for nil.
+func (s *ConnectSettlement) clone() *ConnectSettlement {
+	if s == nil {
+		return nil
+	}
+	copied := *s
+	if s.ApplicationFeeAmount != nil {
+		fee := *s.ApplicationFeeAmount
+		copied.ApplicationFeeAmount = &fee
+	}
+	if s.TransferData != nil {
+		transfer := *s.TransferData
+		if s.TransferData.Amount != nil {
+			amount := *s.TransferData.Amount
+			transfer.Amount = &amount
+		}
+		copied.TransferData = &transfer
+	}
+	return &copied
 }
 
 // Method is the Stripe charge server method.
@@ -159,7 +183,7 @@ func New(config Config) (*Method, error) {
 	return &Method{
 		intent: &Intent{
 			apiBase:        apiBase,
-			connect:        config.Connect,
+			connect:        config.Connect.clone(),
 			httpClient:     httpClient,
 			resolveConnect: config.ResolveConnect,
 			secretKey:      config.SecretKey,
@@ -231,7 +255,7 @@ func (i *Intent) Name() string { return stripe.IntentCharge }
 
 // Verify charges the Credential's Shared Payment Token for request, the
 // Challenge's verified request. It fails with invalid-payload for a missing
-// spt, invalid-challenge when the Credential's externalId differs from the
+// spt or a source the Challenge does not bind, invalid-challenge when the Credential's externalId differs from the
 // request's, verification-failed when Stripe refuses the PaymentIntent or
 // replays it for an earlier request, and payment-action-required when it
 // needs the buyer's action. Any other unsettled status, processing
@@ -241,11 +265,17 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	if err != nil {
 		return nil, mpp.ErrInvalidPayload("Invalid credential payload: missing or malformed spt")
 	}
+	// A Stripe Credential names no payer: the SPT is the payment. Refuse a
+	// source, which the Challenge does not bind, so a handler never reads a
+	// buyer-chosen identity as the payer.
+	if credential.Source != "" {
+		return nil, mpp.ErrInvalidPayload("Invalid credential: a Stripe charge Credential carries no source")
+	}
 	charge, err := stripe.ParseChargeRequest(request)
 	if err != nil {
 		return nil, mpp.ErrVerificationFailed("invalid Stripe charge request").WithCause(err)
 	}
-	if charge.ExternalID != "" && payload.ExternalID != charge.ExternalID {
+	if charge.ExternalID != nil && (payload.ExternalID == nil || *payload.ExternalID != *charge.ExternalID) {
 		return nil, mpp.ErrInvalidChallenge(credential.Challenge.ID, "credential externalId does not match this route request")
 	}
 
@@ -288,8 +318,8 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent status: " + intent.Status)
 	}
 	var options []mpp.ReceiptOption
-	if charge.ExternalID != "" {
-		options = append(options, mpp.WithExternalID(charge.ExternalID))
+	if charge.ExternalID != nil && *charge.ExternalID != "" {
+		options = append(options, mpp.WithExternalID(*charge.ExternalID))
 	}
 	return mpp.Success(stripe.MethodName, intent.ID, options...), nil
 }

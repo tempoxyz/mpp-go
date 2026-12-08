@@ -8,9 +8,15 @@
 //		NetworkID: "profile_123",
 //		SecretKey: os.Getenv("STRIPE_SECRET_KEY"),
 //	})
-//	payments := server.New(method, "api.example.com", os.Getenv("MPP_SECRET_KEY"))
+//	if err != nil {
+//		return err
+//	}
+//	payments, err := server.New(method, "api.example.com", os.Getenv("MPP_SECRET_KEY"))
 //
 // Verify creates and confirms a Stripe PaymentIntent with the Credential's
 // Shared Payment Token. The idempotency key binds the Challenge ID and the
-// token, so Stripe never charges one Credential twice.
+// token, so Stripe replays its first response to a resent Credential instead
+// of charging again, for as long as Stripe keeps the key (at least 24
+// hours). Keep Challenge expiries shorter than that; the default is 5
+// minutes.
 package chargeserver

@@ -2,12 +2,14 @@ package chargeclient_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	stripecharge "github.com/tempoxyz/mpp-go/pkg/stripe/client"
 )
@@ -98,6 +100,57 @@ func TestCanHandleChallengeMatchesMode(t *testing.T) {
 	unset, err := stripecharge.New(stripecharge.Config{SPT: "spt_123"})
 	require.NoError(t, err)
 	assert.True(t, unset.CanHandleChallenge(challengeFor(t, request(map[string]any{"livemode": false, "networkId": "profile_123"}))))
+	assert.False(t, unset.CanHandleChallenge(challengeFor(t, request(map[string]any{}))), "missing networkId")
+	assert.False(t, unset.CanHandleChallenge(challengeFor(t, map[string]any{"amount": "1.50", "currency": "usd", "methodDetails": map[string]any{"networkId": "profile_123"}})), "fractional amount")
+}
+
+func TestCreateCredentialEchoesEmptyExternalID(t *testing.T) {
+	t.Parallel()
+	method, err := stripecharge.New(stripecharge.Config{ExternalID: "fallback", SPT: "spt_123"})
+	require.NoError(t, err)
+	challenge := challengeFor(t, map[string]any{"amount": "2500", "currency": "usd", "externalId": "", "methodDetails": map[string]any{"networkId": "profile_123"}})
+	credential, err := method.CreateCredential(context.Background(), challenge)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"externalId": "", "spt": "spt_123"}, credential.Payload)
+}
+
+func TestCreateCredentialRefusesOtherMethodsAndIntents(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	method, err := stripecharge.New(stripecharge.Config{CreateToken: func(context.Context, stripecharge.Terms) (string, error) {
+		calls++
+		return "spt_123", nil
+	}})
+	require.NoError(t, err)
+	for _, test := range []struct{ method, intent, want string }{
+		{"tempo", "charge", "unsupported challenge method \"tempo\""},
+		{"stripe", "session", "unsupported challenge intent \"session\""},
+	} {
+		challenge, err := mpp.NewChallengeWithError(hmacSecret, "api.example.com", test.method, test.intent, request(map[string]any{"networkId": "profile_123"}))
+		require.NoError(t, err)
+		_, err = method.CreateCredential(context.Background(), challenge)
+		assert.ErrorContains(t, err, test.want)
+	}
+	assert.Zero(t, calls)
+}
+
+func TestCreateCredentialRefusesLegacyUnicodeEscapedChallenge(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	method, err := stripecharge.New(stripecharge.Config{CreateToken: func(context.Context, stripecharge.Terms) (string, error) {
+		calls++
+		return "spt_123", nil
+	}})
+	require.NoError(t, err)
+	header := mpptest.FormatChallenge(challengeFor(t, request(map[string]any{"networkId": "profile_123"})))
+	legacy := strings.Replace(header, `realm="api.example.com"`, `realm="caf\u00e9.example.com"`, 1)
+	require.NotEqual(t, header, legacy)
+	challenge, err := mpp.ParseChallenge(legacy)
+	require.NoError(t, err)
+	credential, err := method.CreateCredential(context.Background(), challenge)
+	require.ErrorIs(t, err, mpp.ErrLegacyUnicodeEscapedChallenge)
+	assert.Nil(t, credential)
+	assert.Zero(t, calls)
 }
 
 func TestNewRequiresOneTokenSource(t *testing.T) {

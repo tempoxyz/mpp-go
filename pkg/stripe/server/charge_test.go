@@ -261,6 +261,42 @@ func TestChargeAppliesConnectSettlement(t *testing.T) {
 	assert.Equal(t, "acct_platform", requests[0].headers.Get("Stripe-Account"))
 }
 
+func TestNewCopiesConnectSettlement(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStripe(t, "succeeded")
+	connect := &stripecharge.ConnectSettlement{
+		ApplicationFeeAmount: int64Pointer(250),
+		TransferData:         &stripecharge.TransferData{Amount: int64Pointer(2000), Destination: "acct_seller"},
+	}
+	method := newMethod(t, fake, func(c *stripecharge.Config) { c.Connect = connect })
+	*connect.ApplicationFeeAmount = 999
+	connect.TransferData.Destination = "acct_other"
+	connect.TransferData = nil
+	_, _, err := pay(t, newServer(t, method, realm, hmacSecret), server.ChargeParams{Amount: "25.00"}, "spt_123")
+	require.NoError(t, err)
+	requests := fake.recorded()
+	require.Len(t, requests, 1)
+	assert.Equal(t, "250", requests[0].form.Get("application_fee_amount"))
+	assert.Equal(t, "acct_seller", requests[0].form.Get("transfer_data[destination]"))
+}
+
+func TestChargeRefusesCredentialSource(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStripe(t, "succeeded")
+	method := newMethod(t, fake, nil)
+	challenge, err := mpp.NewChallengeWithError(hmacSecret, realm, "stripe", "charge", map[string]any{
+		"amount":        "100",
+		"currency":      "usd",
+		"methodDetails": map[string]any{"networkId": "profile_123", "paymentMethodTypes": []any{"card"}},
+	})
+	require.NoError(t, err)
+	credential := challenge.NewCredential(map[string]any{"spt": "spt_123"})
+	credential.Source = "did:pkh:eip155:4217:0x0000000000000000000000000000000000000001"
+	_, err = method.Intents()["charge"].Verify(context.Background(), credential, challenge.Request)
+	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidPayload), "err = %v", err)
+	assert.Empty(t, fake.recorded())
+}
+
 func TestChargeValidatesConnectSettlement(t *testing.T) {
 	t.Parallel()
 	for name, test := range map[string]struct {

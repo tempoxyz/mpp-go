@@ -7,15 +7,15 @@ type CredentialPayload struct {
 	// SPT is the Shared Payment Token the server charges.
 	SPT string
 	// ExternalID echoes the Challenge's externalId, binding the Credential
-	// to that charge.
-	ExternalID string
+	// to that charge; nil leaves it out.
+	ExternalID *string
 }
 
 // Map returns the payload as a Credential payload map.
 func (p CredentialPayload) Map() map[string]any {
 	payload := map[string]any{"spt": p.SPT}
-	if p.ExternalID != "" {
-		payload["externalId"] = p.ExternalID
+	if p.ExternalID != nil {
+		payload["externalId"] = *p.ExternalID
 	}
 	return payload
 }
@@ -33,7 +33,7 @@ func ParseCredentialPayload(payload map[string]any) (CredentialPayload, error) {
 		if !ok {
 			return CredentialPayload{}, fmt.Errorf("stripe: externalId must be a string")
 		}
-		parsed.ExternalID = externalID
+		parsed.ExternalID = &externalID
 	}
 	return parsed, nil
 }
