@@ -416,3 +416,39 @@ func TestComposeLeavesOutStripeOfferBelowMinimum(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "100", challenge.Request["amount"])
 }
+
+func TestComposeFallbackSkipsStripeOfferBelowMinimum(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStripe(t, "succeeded")
+	below := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
+	above := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
+	handler := server.ComposeMiddleware(
+		server.ComposeConfig{Mpp: below, Params: server.ChargeParams{Amount: "0.10"}},
+		server.ComposeConfig{Mpp: above, Params: server.ChargeParams{Amount: "1.00"}},
+	)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+
+	// A Credential for an amount the route no longer offers matches no offer
+	// exactly, so the route falls back to an offer that can issue retry
+	// Challenges, never the one below the minimum.
+	other := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
+	issued, err := other.Charge(context.Background(), server.ChargeParams{Amount: "5.00"})
+	require.NoError(t, err)
+	payer, err := stripeclient.New(stripeclient.Config{SPT: "spt_test"})
+	require.NoError(t, err)
+	credential, err := payer.CreateCredential(context.Background(), issued.Challenge)
+	require.NoError(t, err)
+	header, err := mpp.FormatCredential(credential)
+	require.NoError(t, err)
+
+	request := httptest.NewRequest(http.MethodGet, "https://api.example.com/resource", nil)
+	request.Header.Set("Authorization", header)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusPaymentRequired, recorder.Code, recorder.Body.String())
+	headers := recorder.Header().Values("WWW-Authenticate")
+	require.Len(t, headers, 1)
+	challenge, err := mpp.ParseChallenge(headers[0])
+	require.NoError(t, err)
+	assert.Equal(t, "100", challenge.Request["amount"])
+	assert.Empty(t, fake.recorded())
+}

@@ -359,14 +359,19 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 	}
 
 	// Fall back to method + intent, then to method only (let Charge return
-	// the precise error with retry Challenges).
+	// the precise error with retry Challenges). An entry that offers nothing
+	// for this request can issue no retry Challenges, so it is skipped.
+	available := func(entry composedEntry) bool {
+		_, err := entry.mpp.buildChargeRequests(entry.requestParams(authorization, source, scope, body))
+		return !errors.Is(err, ErrOfferUnavailable)
+	}
 	for _, entry := range entries {
-		if source.accepts(entry.mpp) && entry.offersMethodIntent(cred) {
+		if source.accepts(entry.mpp) && entry.offersMethodIntent(cred) && available(entry) {
 			return entry, true, nil
 		}
 	}
 	for _, entry := range entries {
-		if source.accepts(entry.mpp) && cred.Challenge.Method == entry.mpp.method.Name() {
+		if source.accepts(entry.mpp) && cred.Challenge.Method == entry.mpp.method.Name() && available(entry) {
 			return entry, true, nil
 		}
 	}
