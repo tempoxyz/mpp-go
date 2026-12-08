@@ -1,0 +1,60 @@
+package stripe_test
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/tempoxyz/mpp-go/pkg/stripe"
+)
+
+func TestMinimumChargeAmount(t *testing.T) {
+	t.Parallel()
+	minimum, ok := stripe.MinimumChargeAmount("USD")
+	require.True(t, ok)
+	assert.Equal(t, int64(50), minimum)
+	_, ok = stripe.MinimumChargeAmount("xyz")
+	assert.False(t, ok)
+	assert.Len(t, stripe.MinimumChargeCurrencies(), 32)
+}
+
+func TestParseChargeRequest(t *testing.T) {
+	t.Parallel()
+	request, err := stripe.NormalizeChargeRequest(stripe.ChargeRequestParams{
+		Amount:             "25",
+		Currency:           "usd",
+		ExternalID:         "order_1",
+		NetworkID:          "profile_123",
+		PaymentMethodTypes: []string{"card"},
+	})
+	require.NoError(t, err)
+	parsed, err := stripe.ParseChargeRequest(request)
+	require.NoError(t, err)
+	assert.Equal(t, stripe.ChargeRequest{
+		Amount:     "25",
+		Currency:   "usd",
+		ExternalID: "order_1",
+		MethodDetails: stripe.MethodDetails{
+			NetworkID:          "profile_123",
+			PaymentMethodTypes: []string{"card"},
+		},
+	}, parsed)
+
+	_, err = stripe.ParseChargeRequest(map[string]any{"amount": "25", "currency": "usd", "methodDetails": map[string]any{}})
+	assert.EqualError(t, err, "stripe: methodDetails.networkId is required")
+	_, err = stripe.ParseChargeRequest(map[string]any{"amount": 25, "currency": "usd"})
+	assert.EqualError(t, err, "stripe: amount must be a string")
+}
+
+func TestParseCredentialPayload(t *testing.T) {
+	t.Parallel()
+	payload, err := stripe.ParseCredentialPayload(map[string]any{"externalId": "order_1", "spt": "spt_123"})
+	require.NoError(t, err)
+	assert.Equal(t, stripe.CredentialPayload{ExternalID: "order_1", SPT: "spt_123"}, payload)
+	assert.Equal(t, map[string]any{"externalId": "order_1", "spt": "spt_123"}, payload.Map())
+	_, err = stripe.ParseCredentialPayload(map[string]any{})
+	assert.Error(t, err)
+	_, err = stripe.ParseCredentialPayload(map[string]any{"externalId": 1, "spt": "spt_123"})
+	assert.Error(t, err)
+}
