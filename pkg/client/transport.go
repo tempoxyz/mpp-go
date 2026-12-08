@@ -984,7 +984,8 @@ func (t *Transport) parseChallenges(header http.Header) ([]mpp.Challenge, []erro
 	for _, h := range header.Values(mpp.HeaderWWWAuthenticate) {
 		for _, part := range mpp.SplitAuthenticate(h) {
 			part = strings.TrimSpace(part)
-			scheme, _, ok := strings.Cut(part, " ")
+			// The scheme ends at a space or tab, as mpp.ParseChallenge accepts.
+			scheme, _, ok := strings.Cut(strings.ReplaceAll(part, "\t", " "), " ")
 			if !ok || !strings.EqualFold(scheme, mpp.SchemePayment) {
 				continue
 			}

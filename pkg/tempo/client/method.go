@@ -717,6 +717,13 @@ func (m *Method) buildTransfer(
 			feeToken = *m.feeToken
 		}
 		builder.SetNonce(nonce).SetFeeToken(feeToken)
+		if challengeExpires != "" {
+			validBefore, err := unsponsoredValidBefore(challengeExpires, m.clock())
+			if err != nil {
+				return "", err
+			}
+			builder.SetValidBefore(validBefore)
+		}
 	}
 	tx, err := builder.BuildAndValidate()
 	if err != nil {
@@ -887,6 +894,28 @@ func (m *Method) clock() time.Time {
 // credential that arrives before the challenge expires keeps enough validity.
 // It refuses challenges that expire less than
 // tempo.FeePayerMinRemainingValidity from now.
+// unsponsoredValidBefore returns the valid_before bound for an unsponsored
+// charge whose challenge carries expires: now + 25s (matching mppx and mpp-rs),
+// capped at the second after the challenge expiry.
+func unsponsoredValidBefore(expires string, now time.Time) (uint64, error) {
+	const defaultWindow = 25 * time.Second
+	validBefore := now.Add(defaultWindow).Unix()
+	expiry, err := mpp.ParseExpires(expires)
+	if err != nil {
+		return 0, fmt.Errorf("tempo client: invalid challenge expires %q: %w", expires, err)
+	}
+	// validBefore is an exclusive whole-second bound, so cap at the second
+	// after a (possibly fractional) expiry to stay valid as long as the challenge.
+	challengeMax := expiry.Unix() + 1
+	if challengeMax < 1 {
+		challengeMax = 1
+	}
+	if challengeMax < validBefore {
+		validBefore = challengeMax
+	}
+	return uint64(validBefore), nil
+}
+
 func sponsoredValidBefore(expires string, now time.Time) (uint64, error) {
 	validBefore := now.Add(tempo.SponsoredValidBeforeWindow).Unix()
 	if expires == "" {

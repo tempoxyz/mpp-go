@@ -108,7 +108,7 @@ func handle(c *fiberfw.Ctx, charge func(*http.Request) (*server.ChargeResult, er
 	// The payment has settled: a receipt that cannot be formatted is left
 	// out rather than failing the request.
 	receipt, _ := mpp.FormatReceiptWithError(result.Receipt)
-	ctx := server.ContextWithPayment(c.UserContext(), result.Credential, result.Receipt)
+	ctx := server.ContextWithIdentity(server.ContextWithPayment(c.UserContext(), result.Credential, result.Receipt), result)
 	c.SetUserContext(ctx)
 	c.Locals(credentialKey, result.Credential)
 	c.Locals(receiptKey, result.Receipt)
@@ -150,7 +150,8 @@ func readBody(c *fiberfw.Ctx) ([]byte, error) {
 }
 
 // httpRequest returns the net/http request the charge flow reads: the Fiber
-// request's method, path, query, headers, TLS state, body and user context.
+// request's method, path, query, headers, remote address, TLS state, body and
+// user context.
 func httpRequest(c *fiberfw.Ctx, body []byte) *http.Request {
 	r := &http.Request{
 		Method:        c.Method(),
@@ -162,6 +163,7 @@ func httpRequest(c *fiberfw.Ctx, body []byte) *http.Request {
 		Body:          io.NopCloser(bytes.NewReader(body)),
 		ContentLength: int64(len(body)),
 		Host:          string(c.Request().Host()),
+		RemoteAddr:    c.Context().RemoteAddr().String(),
 		RequestURI:    string(c.Request().RequestURI()),
 		TLS:           c.Context().TLSConnectionState(),
 	}
