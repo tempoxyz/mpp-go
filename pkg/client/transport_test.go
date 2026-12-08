@@ -907,3 +907,29 @@ func testDoesNotRepayAfterPushCredential(t *testing.T, payload map[string]any) {
 	assert.Equal(t, 2, callCount)
 	assert.Equal(t, 1, method.calls)
 }
+
+func TestTransport_RoundTrip_TabAfterPaymentScheme(t *testing.T) {
+	var challenge *mpp.Challenge
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			header := mpptest.FormatChallenge(challenge)
+			w.Header().Set("WWW-Authenticate", "Payment\t"+strings.TrimPrefix(header, "Payment "))
+			w.WriteHeader(http.StatusPaymentRequired)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	challenge = challengeForURL(t, srv.URL, "tempo", nil)
+
+	method := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+	tr := newTestTransport([]Method{method}, nil)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+	resp, err := tr.RoundTrip(req)
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
