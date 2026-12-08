@@ -877,7 +877,7 @@ func (i *Intent) validateTransaction(
 		return mpp.ErrInvalidPayload("failed to deserialize transaction payload")
 	}
 	transfers, ok := transactionTransfers(tx, request)
-	if !ok || !matchTransfers(transfers, expectedTransfers(request), credential.Challenge.Realm, credential.Challenge.ID) {
+	if !ok || !matchTransfers(transfers, expectedTransactionTransfers(request, credential.Challenge.Digest), credential.Challenge.Realm, credential.Challenge.ID) {
 		return mpp.ErrInvalidPayload("transaction does not contain a matching Tempo transfer")
 	}
 	validated.challengeBound = boundToChallenge(transfers, credential.Challenge.Realm, credential.Challenge.ID)
@@ -2157,6 +2157,21 @@ func expectedPushTransfers(request tempo.ChargeRequest) []expectedTransfer {
 	transfers[0].allowAnyMemo = false
 	transfers[0].memo = ""
 	transfers[0].requireAttribution = true
+	return transfers
+}
+
+// expectedTransactionTransfers is expectedTransfers for a pull (transaction)
+// credential answering a challenge with the given body digest. A challenge
+// with a body digest binds the body only through a transaction that names it,
+// so its primary transfer must carry the challenge's attribution memo, as
+// mppx requires. A configured methodDetails.memo, which clients pay in place
+// of the attribution memo, is still matched exactly.
+func expectedTransactionTransfers(request tempo.ChargeRequest, digest string) []expectedTransfer {
+	transfers := expectedTransfers(request)
+	if digest != "" && request.MethodDetails.Memo == "" {
+		transfers[0].allowAnyMemo = false
+		transfers[0].requireAttribution = true
+	}
 	return transfers
 }
 
