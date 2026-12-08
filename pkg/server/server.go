@@ -548,6 +548,11 @@ func (p ChargeParams) challengeMeta() (map[string]string, error) {
 }
 
 // ChargeResult is either a Challenge or a verified (Credential, Receipt) pair.
+// When the same Credential is sent again for the same request after its
+// payment settled (its response was lost), the result carries the earlier
+// Receipt and the paid handler runs again to rebuild the response, as in
+// mppx; do work that must happen once per payment in Events.PaymentSucceeded,
+// which a recovery does not call.
 type ChargeResult struct {
 	// Challenge is returned when the client still needs to satisfy the payment.
 	// With several offers it is the offer the submitted Credential echoed, or
@@ -563,6 +568,10 @@ type ChargeResult struct {
 
 	// err is the error returned with this result, written by ServeHTTP.
 	err error
+	// recovered is set when Receipt is that of an earlier settlement of the
+	// same Credential for the same request: no new payment happened, so
+	// PaymentSucceeded is not called again.
+	recovered bool
 	// identity holds the values the request's identity verifiers verified.
 	identity map[*IdentityVerifier]any
 }
@@ -766,6 +775,7 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		Challenge:  result.Challenge,
 		Credential: result.Credential,
 		Receipt:    result.Receipt,
+		recovered:  result.recovered,
 	}
 	if result.Challenge != nil {
 		challenges, offerErr := chargeOfferChallenges(ctx, verifyParams, requests, selected, result.Challenge)

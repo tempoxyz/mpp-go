@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -457,6 +458,63 @@ func TestHasPaymentCredential(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tc.want, hasPaymentCredential(tc.header))
+		})
+	}
+}
+
+// replayProbeIntent records whether the generic verifier marked the payment
+// it settles as recoverable for a replay of its Credential.
+type replayProbeIntent struct{ recoverable *atomic.Bool }
+
+func (replayProbeIntent) Name() string { return "charge" }
+
+func (i replayProbeIntent) Verify(ctx context.Context, _ *mpp.Credential, _ map[string]any) (*mpp.Receipt, error) {
+	_, ok := paymentreplay.Recoverable(ctx)
+	i.recoverable.Store(ok)
+	return mpp.Success("alpha", "0xreceipt-alpha"), nil
+}
+
+// TakeSettledPayment makes the intent a Recoverer; it keeps no Receipts.
+func (replayProbeIntent) TakeSettledPayment(context.Context, *mpp.Credential, paymentreplay.Request) *mpp.Receipt {
+	return nil
+}
+
+type replayProbeMethod struct{ recoverable *atomic.Bool }
+
+func (replayProbeMethod) Name() string { return "alpha" }
+
+func (m replayProbeMethod) Intents() map[string]Intent {
+	return map[string]Intent{"charge": replayProbeIntent(m)}
+}
+
+func TestIdentityPaymentIsNotRecoverable(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		identity    []*IdentityVerifier
+		recoverable bool
+	}{
+		{name: "without identity", recoverable: true},
+		{name: "with a verified identity", identity: []*IdentityVerifier{bearerIdentity(nil)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			recoverable := &atomic.Bool{}
+			payment, err := New(replayProbeMethod{recoverable: recoverable}, composeRealm, composeSecret, WithRequiresAuth(true))
+			require.NoError(t, err)
+			handler := ChargeMiddleware(payment, ChargeParams{Amount: "1.00", Identity: tc.identity})(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+
+			unpaid := httptest.NewRecorder()
+			handler.ServeHTTP(unpaid, identityRequest("Bearer good", ""))
+			challenge := alphaChallenge(t, unpaid)
+
+			paid := httptest.NewRecorder()
+			handler.ServeHTTP(paid, identityRequest("Bearer good", paymentFor(challenge)))
+			require.Equal(t, http.StatusOK, paid.Code, paid.Body.String())
+			assert.Equal(t, tc.recoverable, recoverable.Load())
 		})
 	}
 }

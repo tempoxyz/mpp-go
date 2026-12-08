@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/acceptpayment"
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -112,7 +113,31 @@ func (f paymentFlow) serveIdentified(r *http.Request, body []byte, identity iden
 			f.acceptPayment, _ = acceptpayment.Parse(header)
 		}
 	}
-	return f.run(r.Context(), credential, source, ScopeFromHTTPRequest(r, ""), body)
+	// The request a payment pays for, so that the same Credential sent
+	// again for it can recover the payment (see paymentreplay.Applies).
+	// A request with a verified identity is never recoverable: neither the
+	// Challenge nor the settled record binds the identity that paid, so a
+	// copy of the Credential would hand the paid response to another
+	// signed-in user.
+	ctx := r.Context()
+	if len(identity.values) == 0 {
+		ctx = paymentreplay.WithRequest(ctx, paymentreplay.Request{Method: r.Method, URL: requestURL(r)})
+	}
+	return f.run(ctx, credential, source, ScopeFromHTTPRequest(r, ""), body)
+}
+
+// requestURL identifies the resource r requests: its host and request target
+// (path and query).
+func requestURL(r *http.Request) string {
+	host := r.Host
+	target := r.RequestURI
+	if r.URL != nil {
+		if host == "" {
+			host = r.URL.Host
+		}
+		target = r.URL.RequestURI()
+	}
+	return strings.ToLower(host) + target
 }
 
 // echoedRejection returns the rejection of the rejected offer whose method
