@@ -39,6 +39,20 @@ func TestParseChallengeFindsPaymentAmongOtherSchemes(t *testing.T) {
 	}
 }
 
+func TestParseChallengeRejectsMalformedSuffix(t *testing.T) {
+	t.Parallel()
+
+	payment := `Payment id="abc", realm="api.example.com", method="tempo", intent="charge", request="e30"`
+	for _, suffix := range []string{
+		`, header : "Payment-Authorization"`,
+		`, header ; x`,
+		`, header "x"`,
+	} {
+		_, err := ParseChallenge(payment + suffix)
+		assert.ErrorContains(t, err, "malformed auth-param", suffix)
+	}
+}
+
 func TestParseChallengeIgnoresPaymentInsideQuotes(t *testing.T) {
 	t.Parallel()
 

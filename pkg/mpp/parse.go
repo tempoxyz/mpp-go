@@ -171,8 +171,10 @@ func nextChallengeStart(header string, start int) int {
 // startsNextChallenge reports whether s[i:] starts another challenge of a
 // WWW-Authenticate list rather than an auth-param: an auth-scheme token
 // followed by whitespace and then anything but "=" (auth-params or a
-// token68). A token followed directly by a character other than "=", or
-// ending the list, is left to the auth-param parser, which rejects it.
+// token68). A token followed directly by a character other than "=", by
+// whitespace and a character that can start neither an auth-param nor a
+// token68 (such as ":"), or ending the list, is left to the auth-param
+// parser, which rejects it, so malformed syntax never truncates a challenge.
 func startsNextChallenge(s string, i int) bool {
 	end := i
 	for end < len(s) && isTokenChar(s[end]) {
@@ -185,7 +187,7 @@ func startsNextChallenge(s string, i int) bool {
 	for next < len(s) && (s[next] == ' ' || s[next] == '\t') {
 		next++
 	}
-	return next > end && next < len(s) && s[next] != '='
+	return next > end && next < len(s) && s[next] != '=' && (isTokenChar(s[next]) || s[next] == '/')
 }
 
 // paymentChallengeStart returns the index in header just past the first
