@@ -30,8 +30,10 @@ const (
 // fakeStripe records PaymentIntent requests and answers with status, replaying
 // a repeated idempotency key as Stripe does.
 type fakeStripe struct {
-	mu       sync.Mutex
-	status   string
+	mu     sync.Mutex
+	status string
+	// current is the status a GET of the PaymentIntent reads.
+	current  string
 	failWith string
 	requests []recordedRequest
 	seen     map[string]bool
@@ -47,6 +49,14 @@ func newFakeStripe(t *testing.T, status string) *fakeStripe {
 	t.Helper()
 	fake := &fakeStripe{status: status, seen: map[string]bool{}}
 	fake.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents/pi_123" {
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			fake.requests = append(fake.requests, recordedRequest{headers: r.Header.Clone()})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"pi_123","status":"` + fake.current + `"}`))
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/payment_intents" {
 			http.NotFound(w, r)
 			return
@@ -164,6 +174,44 @@ func TestChargeRejectsReplayedPaymentIntent(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
 	assert.Contains(t, err.Error(), "Payment has already been processed.")
+}
+
+func TestChargeSettlesProcessingPaymentIntentOnResend(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		current string
+		want    mpp.ErrorType
+	}{
+		{current: "succeeded"},
+		{current: "processing", want: mpp.ErrorTypePaymentOutcomeUnknown},
+		{current: "requires_payment_method", want: mpp.ErrorTypeVerificationFailed},
+	} {
+		t.Run(test.current, func(t *testing.T) {
+			t.Parallel()
+			fake := newFakeStripe(t, "processing")
+			fake.current = test.current
+			payments := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
+			params := server.ChargeParams{Amount: "1.00"}
+
+			_, header, err := pay(t, payments, params, "spt_123")
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, mpp.ErrorTypePaymentOutcomeUnknown), "err = %v", err)
+
+			params.Authorization = header
+			result, err := payments.Charge(context.Background(), params)
+			requests := fake.recorded()
+			require.Len(t, requests, 3)
+			assert.Equal(t, stripe.PreviewVersion, requests[2].headers.Get("Stripe-Version"))
+			if test.want == "" {
+				require.NoError(t, err)
+				require.NotNil(t, result.Receipt)
+				assert.Equal(t, "pi_123", result.Receipt.Reference)
+				return
+			}
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, test.want), "err = %v", err)
+		})
+	}
 }
 
 func TestChargeRejectsUnsettledPaymentIntents(t *testing.T) {
@@ -358,6 +406,11 @@ func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":{"message":"An unknown error occurred"}}`))
+		}},
+		{name: "idempotency key in use", handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"idempotency_key_in_use","message":"Another request is using this key"}}`))
 		}},
 		{name: "malformed body", handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

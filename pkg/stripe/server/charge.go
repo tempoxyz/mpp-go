@@ -232,8 +232,9 @@ func (i *Intent) Name() string { return stripe.IntentCharge }
 // Challenge's verified request. It fails with invalid-payload for a missing
 // spt, invalid-challenge when the Credential's externalId differs from the
 // request's, verification-failed when Stripe refuses the PaymentIntent or
-// replays it for an earlier request, and payment-action-required when it
-// needs the buyer's action.
+// replays it for an earlier request, payment-outcome-unknown when Stripe may
+// still settle it (resending the Credential then settles it once it
+// succeeds), and payment-action-required when it needs the buyer's action.
 func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
 	payload, err := stripe.ParseCredentialPayload(credential.Payload)
 	if err != nil {
@@ -270,11 +271,20 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	if err != nil {
 		return nil, err
 	}
-	// A replayed response means this Challenge and SPT were already charged.
-	// mppx answers it with the same verification-failed error, so a
-	// Credential pays for one response only.
 	if intent.replayed {
-		return nil, mpp.ErrVerificationFailed("Payment has already been processed.")
+		// A replayed processing response is the reconciliation of an earlier
+		// payment-outcome-unknown, which delivered no receipt, so the
+		// Credential settles on the PaymentIntent's current status.
+		if intent.Status != "processing" {
+			// Any other replay means this Challenge and SPT were already
+			// charged. mppx answers it with the same verification-failed
+			// error, so a Credential pays for one response only.
+			return nil, mpp.ErrVerificationFailed("Payment has already been processed.")
+		}
+		intent, err = i.getPaymentIntent(ctx, credential.Challenge.ID, intent.ID, settlement)
+		if err != nil {
+			return nil, err
+		}
 	}
 	switch intent.Status {
 	case "succeeded":
@@ -364,9 +374,10 @@ func (i *Intent) createPaymentIntent(
 	if err != nil {
 		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
 	}
-	// A 5xx may come after Stripe confirmed the PaymentIntent, so its outcome
-	// is unknown; a 4xx is a refusal.
-	if resp.StatusCode >= 500 {
+	// A 5xx may come after Stripe confirmed the PaymentIntent, and a 409
+	// (idempotency_key_in_use) means an earlier request with this Credential
+	// is still running, so their outcome is unknown; other 4xx are refusals.
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusConflict {
 		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body)))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -378,6 +389,37 @@ func (i *Intent) createPaymentIntent(
 	}
 	// https://docs.stripe.com/error-low-level#idempotency
 	intent.replayed = resp.Header.Get("Idempotent-Replayed") == "true"
+	return &intent, nil
+}
+
+// getPaymentIntent reads the PaymentIntent id's current status. Any failure
+// leaves the outcome unknown, since the PaymentIntent may still succeed.
+func (i *Intent) getPaymentIntent(ctx context.Context, challengeID string, id string, settlement *ConnectSettlement) (*paymentIntent, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, i.apiBase+"/v1/payment_intents/"+url.PathEscape(id), nil)
+	if err != nil {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
+	}
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(i.secretKey+":")))
+	req.Header.Set("Stripe-Version", stripe.PreviewVersion)
+	if settlement != nil && settlement.StripeAccount != "" {
+		req.Header.Set("Stripe-Account", settlement.StripeAccount)
+	}
+	resp, err := i.httpClient.Do(req)
+	if err != nil {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("stripe PaymentIntent read failed: " + stripeErrorMessage(resp.StatusCode, body)))
+	}
+	var intent paymentIntent
+	if err := json.Unmarshal(body, &intent); err != nil || intent.ID != id || intent.Status == "" {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("malformed Stripe PaymentIntent response"))
+	}
 	return &intent, nil
 }
 
