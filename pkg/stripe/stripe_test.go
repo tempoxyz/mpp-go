@@ -45,6 +45,26 @@ func TestParseChargeRequest(t *testing.T) {
 	assert.EqualError(t, err, "stripe: methodDetails.networkId is required")
 	_, err = stripe.ParseChargeRequest(map[string]any{"amount": 25, "currency": "usd"})
 	assert.EqualError(t, err, "stripe: amount must be a string")
+	for _, field := range []string{"chainId", "splits"} {
+		_, err = stripe.ParseChargeRequest(map[string]any{
+			"amount":        "25",
+			"currency":      "usd",
+			"methodDetails": map[string]any{"networkId": "profile_123", field: 4217},
+		})
+		assert.EqualError(t, err, "stripe: methodDetails."+field+" is not a Stripe field")
+	}
+}
+
+func TestNormalizeChargeRequestRejectsReservedMetadata(t *testing.T) {
+	t.Parallel()
+	_, err := stripe.NormalizeChargeRequest(stripe.ChargeRequestParams{
+		Amount:             "25",
+		Currency:           "usd",
+		Metadata:           map[string]string{"externalId": "order_1"},
+		NetworkID:          "profile_123",
+		PaymentMethodTypes: []string{"card"},
+	})
+	assert.EqualError(t, err, "stripe: metadata externalId is reserved; set ExternalID instead")
 }
 
 func TestParseCredentialPayload(t *testing.T) {

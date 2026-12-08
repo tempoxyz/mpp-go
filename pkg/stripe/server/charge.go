@@ -280,6 +280,10 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	case "succeeded":
 	case "requires_action":
 		return nil, mpp.ErrPaymentActionRequired("Stripe PaymentIntent requires action")
+	case "processing":
+		// Stripe has not settled the payment yet and may still succeed, so the
+		// client reconciles instead of paying again.
+		return nil, mpp.ErrPaymentOutcomeUnknown(credential.Challenge.ID).WithCause(errors.New("stripe PaymentIntent status: processing"))
 	default:
 		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent status: " + intent.Status)
 	}
@@ -359,6 +363,11 @@ func (i *Intent) createPaymentIntent(
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
+	}
+	// A 5xx may come after Stripe confirmed the PaymentIntent, so its outcome
+	// is unknown; a 4xx is a refusal.
+	if resp.StatusCode >= 500 {
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body)))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body))

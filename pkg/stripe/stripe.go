@@ -109,6 +109,9 @@ func NormalizeChargeRequest(params ChargeRequestParams) (map[string]any, error) 
 	if params.Livemode != nil {
 		details["livemode"] = *params.Livemode
 	}
+	if _, reserved := params.Metadata["externalId"]; reserved {
+		return nil, fmt.Errorf("stripe: metadata externalId is reserved; set ExternalID instead")
+	}
 	if params.Metadata != nil {
 		metadata := make(map[string]any, len(params.Metadata))
 		for key, value := range params.Metadata {
@@ -160,6 +163,14 @@ func ParseChargeRequest(request map[string]any) (ChargeRequest, error) {
 	}
 	if parsed.MethodDetails.NetworkID, err = requiredString(details, "networkId"); err != nil {
 		return ChargeRequest{}, fmt.Errorf("stripe: methodDetails.%w", unprefixed(err))
+	}
+	// A Stripe charge settles off chain to one seller. Refuse the Tempo
+	// fields, which spending limits would otherwise read as a chain or extra
+	// payees.
+	for _, field := range []string{"chainId", "splits"} {
+		if _, present := details[field]; present {
+			return ChargeRequest{}, fmt.Errorf("stripe: methodDetails.%s is not a Stripe field", field)
+		}
 	}
 	if raw, present := details["paymentMethodTypes"]; present {
 		types, ok := raw.([]any)

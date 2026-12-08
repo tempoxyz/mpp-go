@@ -174,7 +174,7 @@ func TestChargeRejectsUnsettledPaymentIntents(t *testing.T) {
 	}{
 		{status: "requires_action", want: mpp.ErrorTypePaymentActionRequired},
 		{status: "requires_payment_method", want: mpp.ErrorTypeVerificationFailed},
-		{status: "processing", want: mpp.ErrorTypeVerificationFailed},
+		{status: "processing", want: mpp.ErrorTypePaymentOutcomeUnknown},
 		{status: "canceled", want: mpp.ErrorTypeVerificationFailed},
 	} {
 		t.Run(test.status, func(t *testing.T) {
@@ -353,6 +353,11 @@ func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
 			conn, _, err := hijacker.Hijack()
 			require.NoError(t, err)
 			_ = conn.Close()
+		}},
+		{name: "server error", handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"An unknown error occurred"}}`))
 		}},
 		{name: "malformed body", handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
