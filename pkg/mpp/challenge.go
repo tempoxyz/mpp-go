@@ -468,9 +468,14 @@ func decodeJSONOpaque(raw json.RawMessage) (map[string]string, string, error) {
 	if err := json.Unmarshal(trimmed, &opaqueAny); err != nil {
 		return nil, "", fmt.Errorf("mpp: opaque must be an object or base64url string: %w", err)
 	}
+	// mppx accepts an object opaque only when every value is a string.
 	opaque = make(map[string]string, len(opaqueAny))
 	for key, value := range opaqueAny {
-		opaque[key] = anyStr(value)
+		s, ok := value.(string)
+		if !ok {
+			return nil, "", fmt.Errorf("mpp: opaque object values must be strings")
+		}
+		opaque[key] = s
 	}
 	return opaque, "", nil
 }

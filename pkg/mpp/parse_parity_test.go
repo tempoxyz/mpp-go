@@ -2,6 +2,7 @@ package mpp
 
 import (
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -143,4 +144,31 @@ func TestParseCredentialAcceptsLegacyOpaqueObject(t *testing.T) {
 		"payload": map[string]any{},
 	}))
 	require.NoError(t, err)
+}
+
+func TestChallengesFromResponseAcceptsTabAfterScheme(t *testing.T) {
+	t.Parallel()
+
+	header, err := FormatChallenge(newTestChallenge(t))
+	require.NoError(t, err)
+	resp := &http.Response{StatusCode: http.StatusPaymentRequired, Header: http.Header{}}
+	resp.Header.Add(HeaderWWWAuthenticate, "Payment\t"+header[len("Payment "):])
+
+	challenges, err := ChallengesFromResponse(resp)
+	require.NoError(t, err)
+	require.Len(t, challenges, 1)
+	assert.Equal(t, "tempo", challenges[0].Method)
+}
+
+func TestChallengeUnmarshalJSONOpaqueObject(t *testing.T) {
+	t.Parallel()
+
+	base := `{"id":"abc","realm":"api.example.com","method":"tempo","intent":"charge","request":{"amount":"1"},"opaque":`
+
+	var c Challenge
+	require.NoError(t, json.Unmarshal([]byte(base+`{"k":"v"}}`), &c))
+	assert.Equal(t, map[string]string{"k": "v"}, c.Opaque)
+
+	err := json.Unmarshal([]byte(base+`{"k":1}}`), &c)
+	assert.ErrorContains(t, err, "opaque object values must be strings")
 }
