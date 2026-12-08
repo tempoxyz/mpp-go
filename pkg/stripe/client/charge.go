@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	mppclient "github.com/tempoxyz/mpp-go/pkg/client"
+	"github.com/tempoxyz/mpp-go/pkg/client"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/stripe"
 )
@@ -21,7 +21,10 @@ type Config struct {
 	// CreateToken returns a Shared Payment Token for a Challenge's terms.
 	CreateToken func(ctx context.Context, terms Terms) (string, error)
 	// SPT is a Shared Payment Token the wallet already holds, used for every
-	// Challenge.
+	// Challenge, as mppx's string spt option is. It goes to any server that
+	// sends a Stripe Challenge, so set it only for a client that talks to
+	// one seller; otherwise use CreateToken, which sees each Challenge's
+	// terms and can refuse.
 	SPT string
 	// ExternalID is sent in Credentials for Challenges whose request carries
 	// no externalId. A request's externalId always takes precedence.
@@ -59,7 +62,7 @@ type Method struct {
 	livemode    *bool
 }
 
-var _ mppclient.Method = (*Method)(nil)
+var _ client.Method = (*Method)(nil)
 
 // New returns a Stripe charge client Method. It fails unless exactly one of
 // Config.CreateToken and Config.SPT is set.

@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
-	mppserver "github.com/tempoxyz/mpp-go/pkg/server"
+	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/stripe"
 	stripeclient "github.com/tempoxyz/mpp-go/pkg/stripe/client"
 	stripecharge "github.com/tempoxyz/mpp-go/pkg/stripe/server"
@@ -100,7 +100,7 @@ func newMethod(t *testing.T, fake *fakeStripe, mutate func(*stripecharge.Config)
 }
 
 // pay issues a Challenge, pays it with spt and submits the Credential.
-func pay(t *testing.T, payments *mppserver.Mpp, params mppserver.ChargeParams, spt string) (*mppserver.ChargeResult, string, error) {
+func pay(t *testing.T, payments *server.Mpp, params server.ChargeParams, spt string) (*server.ChargeResult, string, error) {
 	t.Helper()
 	ctx := context.Background()
 	issued, err := payments.Charge(ctx, params)
@@ -123,7 +123,7 @@ func TestChargeCreatesPaymentIntent(t *testing.T) {
 	method := newMethod(t, fake, func(c *stripecharge.Config) { c.Metadata = map[string]string{"plan": "pro"} })
 	payments := newServer(t, method, realm, hmacSecret)
 
-	result, _, err := pay(t, payments, mppserver.ChargeParams{Amount: "25.00", ExternalID: "order_1"}, "spt_123")
+	result, _, err := pay(t, payments, server.ChargeParams{Amount: "25.00", ExternalID: "order_1"}, "spt_123")
 	require.NoError(t, err)
 	require.NotNil(t, result.Receipt)
 	assert.Equal(t, "stripe", result.Receipt.Method)
@@ -155,7 +155,7 @@ func TestChargeRejectsReplayedPaymentIntent(t *testing.T) {
 	t.Parallel()
 	fake := newFakeStripe(t, "succeeded")
 	payments := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
-	params := mppserver.ChargeParams{Amount: "1.00"}
+	params := server.ChargeParams{Amount: "1.00"}
 
 	_, header, err := pay(t, payments, params, "spt_123")
 	require.NoError(t, err)
@@ -181,7 +181,7 @@ func TestChargeRejectsUnsettledPaymentIntents(t *testing.T) {
 			t.Parallel()
 			fake := newFakeStripe(t, test.status)
 			payments := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
-			_, _, err := pay(t, payments, mppserver.ChargeParams{Amount: "1.00"}, "spt_123")
+			_, _, err := pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, test.want), "err = %v", err)
 		})
@@ -193,7 +193,7 @@ func TestChargeReportsStripeErrorMessage(t *testing.T) {
 	fake := newFakeStripe(t, "succeeded")
 	fake.failWith = "Your card was declined."
 	payments := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
-	_, _, err := pay(t, payments, mppserver.ChargeParams{Amount: "1.00"}, "spt_123")
+	_, _, err := pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
 	assert.Contains(t, err.Error(), "Stripe PaymentIntent failed: Your card was declined.")
@@ -222,9 +222,9 @@ func TestChargeBindsCredentialExternalID(t *testing.T) {
 	assert.Empty(t, fake.recorded())
 }
 
-func newServer(t *testing.T, method *stripecharge.Method, realm, secret string) *mppserver.Mpp {
+func newServer(t *testing.T, method *stripecharge.Method, realm, secret string) *server.Mpp {
 	t.Helper()
-	payments, err := mppserver.New(method, realm, secret)
+	payments, err := server.New(method, realm, secret)
 	require.NoError(t, err)
 	return payments
 }
@@ -244,11 +244,11 @@ func TestChargeAppliesConnectSettlement(t *testing.T) {
 		}
 	})
 	payments := newServer(t, method, realm, hmacSecret)
-	issued, err := payments.Charge(context.Background(), mppserver.ChargeParams{Amount: "25.00"})
+	issued, err := payments.Charge(context.Background(), server.ChargeParams{Amount: "25.00"})
 	require.NoError(t, err)
 	assert.NotContains(t, issued.Challenge.Request["methodDetails"], "transferData")
 
-	_, _, err = pay(t, payments, mppserver.ChargeParams{Amount: "25.00"}, "spt_123")
+	_, _, err = pay(t, payments, server.ChargeParams{Amount: "25.00"}, "spt_123")
 	require.NoError(t, err)
 	requests := fake.recorded()
 	require.Len(t, requests, 1)
@@ -294,7 +294,7 @@ func TestChargeValidatesConnectSettlement(t *testing.T) {
 				}
 			})
 			payments := newServer(t, method, realm, hmacSecret)
-			_, _, err := pay(t, payments, mppserver.ChargeParams{Amount: "25.00"}, "spt_123")
+			_, _, err := pay(t, payments, server.ChargeParams{Amount: "25.00"}, "spt_123")
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
 			assert.Contains(t, err.Error(), test.reason)
@@ -312,7 +312,7 @@ func TestBuildChargeRequest(t *testing.T) {
 		c.Metadata = map[string]string{"plan": "pro"}
 		c.PaymentMethodTypes = []string{"card", "link"}
 	})
-	request, err := method.BuildChargeRequest(mppserver.ChargeParams{Amount: "1.50", Currency: "eur", Description: "Report", ExternalID: "order_1"})
+	request, err := method.BuildChargeRequest(server.ChargeParams{Amount: "1.50", Currency: "eur", Description: "Report", ExternalID: "order_1"})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{
 		"amount":      "150",
@@ -327,9 +327,9 @@ func TestBuildChargeRequest(t *testing.T) {
 		},
 	}, request)
 
-	_, err = method.BuildChargeRequest(mppserver.ChargeParams{Amount: "0.49"})
+	_, err = method.BuildChargeRequest(server.ChargeParams{Amount: "0.49"})
 	assert.ErrorContains(t, err, "below Stripe's minimum charge of 50 for usd")
-	_, err = method.BuildChargeRequest(mppserver.ChargeParams{Amount: "0.50"})
+	_, err = method.BuildChargeRequest(server.ChargeParams{Amount: "0.50"})
 	assert.NoError(t, err)
 }
 
@@ -339,4 +339,52 @@ func TestNewRequiresSecretKeyAndNetworkID(t *testing.T) {
 	assert.ErrorContains(t, err, "SecretKey is required")
 	_, err = stripecharge.New(stripecharge.Config{SecretKey: stripeKey})
 	assert.ErrorContains(t, err, "NetworkID is required")
+}
+
+func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{name: "connection dropped", handler: func(w http.ResponseWriter, r *http.Request) {
+			hijacker, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, err := hijacker.Hijack()
+			require.NoError(t, err)
+			_ = conn.Close()
+		}},
+		{name: "malformed body", handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{not json"))
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			stripeServer := httptest.NewServer(test.handler)
+			t.Cleanup(stripeServer.Close)
+			method, err := stripecharge.New(stripecharge.Config{
+				APIBase:   stripeServer.URL,
+				Currency:  "usd",
+				Decimals:  2,
+				NetworkID: "profile_123",
+				SecretKey: stripeKey,
+			})
+			require.NoError(t, err)
+			payments := newServer(t, method, realm, hmacSecret)
+			_, _, err = pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, mpp.ErrorTypePaymentOutcomeUnknown), "err = %v", err)
+		})
+	}
+}
+
+func TestNewRejectsReservedExternalIDMetadata(t *testing.T) {
+	t.Parallel()
+	_, err := stripecharge.New(stripecharge.Config{
+		Metadata:  map[string]string{"externalId": "order_1"},
+		NetworkID: "profile_123",
+		SecretKey: stripeKey,
+	})
+	assert.ErrorContains(t, err, "Metadata externalId is reserved")
 }

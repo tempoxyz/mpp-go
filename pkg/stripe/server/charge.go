@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
-	mppserver "github.com/tempoxyz/mpp-go/pkg/server"
+	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/stripe"
 )
 
@@ -60,7 +60,8 @@ type Config struct {
 	Livemode *bool
 	// Metadata is advertised in every Challenge's methodDetails.metadata,
 	// attached to the client's Shared Payment Token and copied to each
-	// PaymentIntent.
+	// PaymentIntent. Its externalId key is reserved: clients refuse
+	// Challenges that carry it, so New rejects it.
 	Metadata map[string]string
 	// Connect settles every charge as a Stripe Connect charge. It is never
 	// advertised in Challenges. ResolveConnect overrides it.
@@ -117,9 +118,9 @@ type Method struct {
 }
 
 var (
-	_ mppserver.Method               = (*Method)(nil)
-	_ mppserver.ChargeRequestBuilder = (*Method)(nil)
-	_ mppserver.Intent               = (*Intent)(nil)
+	_ server.Method               = (*Method)(nil)
+	_ server.ChargeRequestBuilder = (*Method)(nil)
+	_ server.Intent               = (*Intent)(nil)
 )
 
 // New returns a Stripe charge Method. SecretKey and NetworkID are required.
@@ -132,6 +133,9 @@ func New(config Config) (*Method, error) {
 	}
 	if config.Decimals < 0 {
 		return nil, errors.New("stripe charge: Decimals must not be negative")
+	}
+	if _, ok := config.Metadata["externalId"]; ok {
+		return nil, errors.New("stripe charge: Metadata externalId is reserved; set the charge's ExternalID instead")
 	}
 	types := append([]string(nil), config.PaymentMethodTypes...)
 	if len(types) == 0 {
@@ -173,8 +177,8 @@ func New(config Config) (*Method, error) {
 func (m *Method) Name() string { return stripe.MethodName }
 
 // Intents returns the charge intent.
-func (m *Method) Intents() map[string]mppserver.Intent {
-	return map[string]mppserver.Intent{stripe.IntentCharge: m.intent}
+func (m *Method) Intents() map[string]server.Intent {
+	return map[string]server.Intent{stripe.IntentCharge: m.intent}
 }
 
 // BuildChargeRequest builds the request a Stripe charge Challenge carries:
@@ -182,7 +186,7 @@ func (m *Method) Intents() map[string]mppserver.Intent {
 // fields under methodDetails. It refuses an amount below Stripe's minimum
 // charge for the currency (see stripe.MinimumChargeAmount), which Stripe
 // would decline.
-func (m *Method) BuildChargeRequest(params mppserver.ChargeParams) (map[string]any, error) {
+func (m *Method) BuildChargeRequest(params server.ChargeParams) (map[string]any, error) {
 	currency := params.Currency
 	if currency == "" {
 		currency = m.currency
@@ -266,6 +270,9 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	if err != nil {
 		return nil, err
 	}
+	// A replayed response means this Challenge and SPT were already charged.
+	// mppx answers it with the same verification-failed error, so a
+	// Credential pays for one response only.
 	if intent.replayed {
 		return nil, mpp.ErrVerificationFailed("Payment has already been processed.")
 	}
@@ -340,23 +347,25 @@ func (i *Intent) createPaymentIntent(
 		req.Header.Set("Stripe-Account", settlement.StripeAccount)
 	}
 
+	// After the request is sent, Stripe may have confirmed the PaymentIntent
+	// even when no usable response arrives. Those failures are reported as
+	// payment-outcome-unknown so the client reconciles instead of paying
+	// again, as for an unconfirmed Tempo broadcast.
 	resp, err := i.httpClient.Do(req)
 	if err != nil {
-		// The transport error can name the request URL; keep it as the cause
-		// only, out of the client-facing reason.
-		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed: request error").WithCause(err)
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed: unreadable response").WithCause(err)
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body))
 	}
 	var intent paymentIntent
 	if err := json.Unmarshal(body, &intent); err != nil || intent.ID == "" || intent.Status == "" {
-		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed: malformed response")
+		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("malformed Stripe PaymentIntent response"))
 	}
 	// https://docs.stripe.com/error-low-level#idempotency
 	intent.replayed = resp.Header.Get("Idempotent-Replayed") == "true"
