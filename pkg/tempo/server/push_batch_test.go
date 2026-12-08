@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
@@ -71,7 +70,7 @@ func verifyPush(t *testing.T, request tempo.ChargeRequest, challenge *mpp.Challe
 func buildChallenges(t *testing.T, request tempo.ChargeRequest) (*mpp.Challenge, *mpp.Challenge) {
 	t.Helper()
 	first := buildChallenge(t, request)
-	second := mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request.Map(),
+	second := nonceChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request.Map(),
 		mpp.WithExpires(mpp.ExpiresIn(10*time.Minute)))
 	require.NotEqual(t, first.ID, second.ID)
 	return first, second

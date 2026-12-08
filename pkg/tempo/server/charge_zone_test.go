@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
@@ -206,7 +205,7 @@ func (s zoneSetup) challenge(t *testing.T, params server.ChargeParams) (*mpp.Cha
 	params.Amount = "1"
 	request, err := s.method.BuildChargeRequest(params)
 	require.NoError(t, err)
-	challenge := mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request,
+	challenge := nonceChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request,
 		mpp.WithExpires(mpp.ExpiresIn(5*time.Minute)))
 	return challenge, tempo.EncodeAttribution(challenge.Realm, "", challenge.ID)
 }
@@ -321,6 +320,7 @@ func TestZoneRejectsWithdrawalBoundToAnotherChallenge(t *testing.T) {
 	s.rpc.withdrawals = []zoneWithdrawalFixture{{senderTag: zoneTagA, memo: memoA}}
 	_, err := s.verify(b, zoneTagA, zoneTestID)
 	assert.ErrorContains(t, err, "memo is not bound to this challenge")
+	assert.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
 }
 
 func TestZoneRejectsWithdrawalWithoutMPPMemo(t *testing.T) {
@@ -330,6 +330,7 @@ func TestZoneRejectsWithdrawalWithoutMPPMemo(t *testing.T) {
 	s.rpc.withdrawals = []zoneWithdrawalFixture{{senderTag: zoneTagA, memo: "0x" + strings.Repeat("00", 32)}}
 	_, err := s.verify(challenge, zoneTagA, zoneTestID)
 	assert.ErrorContains(t, err, "memo is not bound to this challenge")
+	assert.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
 }
 
 func TestZoneRejectsMismatchedWithdrawal(t *testing.T) {
@@ -508,7 +509,7 @@ func (s zoneSetup) expiredChallengeWithMeta(t *testing.T, ago time.Duration, met
 	t.Helper()
 	request, err := s.method.BuildChargeRequest(server.ChargeParams{Amount: "1"})
 	require.NoError(t, err)
-	challenge := mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request,
+	challenge := nonceChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request,
 		mpp.WithExpires(time.Now().Add(-ago).UTC().Format(time.RFC3339Nano)), mpp.WithMeta(meta))
 	return challenge, tempo.EncodeAttribution(challenge.Realm, "", challenge.ID)
 }
@@ -813,7 +814,7 @@ func TestZoneCredentialGraceThroughMpp(t *testing.T) {
 			if !tc.unmarked {
 				opts = append(opts, mpp.WithMeta(map[string]string{expiryGraceKey: "1"}))
 			}
-			challenge := mpptest.NewChallenge(secret, testRealm, tempo.MethodName, tempo.IntentCharge, request, opts...)
+			challenge := nonceChallenge(secret, testRealm, tempo.MethodName, tempo.IntentCharge, request, opts...)
 			memo := tempo.EncodeAttribution(challenge.Realm, "", challenge.ID)
 			s.rpc.withdrawals = []zoneWithdrawalFixture{{senderTag: zoneTagA, memo: memo}}
 			s.rpc.settledAt = time.Now().Add(-30 * time.Second)

@@ -216,7 +216,7 @@ func TestIntentTransactionCredentialLifecycle(t *testing.T) {
 		"route":    "/paid",
 	}
 	requestMap["_mppx_scope"] = scope
-	challenge := mpptest.NewChallenge(
+	challenge := nonceChallenge(
 		"test-secret-key-minimum-32-byte-secret",
 		testRealm,
 		tempo.MethodName,
@@ -2552,7 +2552,7 @@ func buildRequest(t *testing.T, feePayer bool, modes []tempo.ChargeMode) tempo.C
 
 func buildChallenge(t *testing.T, request tempo.ChargeRequest) *mpp.Challenge {
 	t.Helper()
-	return mpptest.NewChallenge(
+	return nonceChallenge(
 		"secret-key",
 		testRealm,
 		tempo.MethodName,
