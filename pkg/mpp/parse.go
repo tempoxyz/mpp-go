@@ -51,6 +51,11 @@ func parseAuthParams(s string) (params map[string]string, legacy bool, err error
 		if i >= len(s) {
 			break
 		}
+		// A token that is not followed by "=" starts the next challenge in
+		// the list (RFC 9110 §11.6.1), as in mppx.
+		if startsNextChallenge(s, i) {
+			break
+		}
 
 		start := i
 		for i < len(s) && isAuthParamKeyChar(s[i]) {
@@ -163,6 +168,69 @@ func nextChallengeStart(header string, start int) int {
 	return -1
 }
 
+// startsNextChallenge reports whether s[i:] starts another challenge of a
+// WWW-Authenticate list rather than an auth-param: an auth-scheme token
+// followed by whitespace and then anything but "=" (auth-params or a
+// token68). A token followed directly by a character other than "=", or
+// ending the list, is left to the auth-param parser, which rejects it.
+func startsNextChallenge(s string, i int) bool {
+	end := i
+	for end < len(s) && isTokenChar(s[end]) {
+		end++
+	}
+	if end == i {
+		return false
+	}
+	next := end
+	for next < len(s) && (s[next] == ' ' || s[next] == '\t') {
+		next++
+	}
+	return next > end && next < len(s) && s[next] != '='
+}
+
+// paymentChallengeStart returns the index in header just past the first
+// "Payment" auth-scheme token and the whitespace after it, or -1. As in mppx,
+// the scheme starts the value or follows a comma outside quoted strings, so a
+// Payment challenge may follow other challenges in the same value.
+func paymentChallengeStart(header string) int {
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(header); i++ {
+		ch := header[i]
+		if inQuote {
+			switch {
+			case escaped:
+				escaped = false
+			case ch == '\\':
+				escaped = true
+			case ch == '"':
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			continue
+		}
+		end := i + len(SchemePayment)
+		if end >= len(header) || !strings.EqualFold(header[i:end], SchemePayment) || (header[end] != ' ' && header[end] != '\t') {
+			continue
+		}
+		boundary := i - 1
+		for boundary >= 0 && (header[boundary] == ' ' || header[boundary] == '\t') {
+			boundary--
+		}
+		if boundary >= 0 && header[boundary] != ',' {
+			continue
+		}
+		for end < len(header) && (header[end] == ' ' || header[end] == '\t') {
+			end++
+		}
+		return end
+	}
+	return -1
+}
+
 func isAuthParamKeyChar(ch byte) bool {
 	switch {
 	case ch >= 'a' && ch <= 'z':
@@ -258,30 +326,34 @@ func isHexDigit(ch byte) bool {
 	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
 }
 
-// ParseChallenge parses a Payment challenge from a WWW-Authenticate header value.
+// ParseChallenge parses a Payment challenge from a WWW-Authenticate header
+// value. The value may list several challenges (RFC 9110 §11.6.1): as mppx,
+// it parses the first Payment challenge and ignores the others.
 func ParseChallenge(header string) (*Challenge, error) {
 	header = strings.TrimSpace(header)
 	if len(header) > maxHeaderPayload {
 		return nil, fmt.Errorf("mpp: WWW-Authenticate header exceeds maximum size")
 	}
 
-	scheme, rest, ok := strings.Cut(header, " ")
-	if !ok || !strings.EqualFold(scheme, SchemePayment) {
+	start := paymentChallengeStart(header)
+	if start < 0 {
+		scheme, _, _ := strings.Cut(header, " ")
 		return nil, fmt.Errorf("mpp: expected Payment scheme, got %q", scheme)
 	}
 
-	params, legacy, err := parseAuthParams(rest)
+	params, legacy, err := parseAuthParams(header[start:])
 	if err != nil {
 		return nil, err
 	}
 
 	id := params["id"]
-	realm := params["realm"]
+	// An empty realm is valid; only a missing one is rejected.
+	realm, hasRealm := params["realm"]
 	method := params["method"]
 	intent := params["intent"]
 	requestB64 := params["request"]
 
-	if id == "" || realm == "" || method == "" || intent == "" || requestB64 == "" {
+	if id == "" || !hasRealm || method == "" || intent == "" || requestB64 == "" {
 		return nil, fmt.Errorf("mpp: missing required challenge fields (id, realm, method, intent, request)")
 	}
 	if !isMethodName(method) {
@@ -352,7 +424,7 @@ func ParseChallenge(header string) (*Challenge, error) {
 // challenge, values that cannot be safely represented in quoted auth-params,
 // a credential header other than Authorization (never advertised) or
 // Payment-Authorization (ErrUnsupportedCredentialHeader), empty required
-// auth-params (id, realm, method, intent, request), which would otherwise be
+// auth-params (id, method, intent, request), which would otherwise be
 // omitted and yield a challenge ParseChallenge rejects, a method that is not a valid method name
 // (lowercase ASCII letters), a RequestB64 that is not base64url-encoded JSON,
 // a header over the size limit, and a challenge parsed with a legacy \uXXXX
@@ -379,7 +451,9 @@ func formatAuthenticateStrict(c *Challenge, realm string) (string, error) {
 func formatAuthenticate(c *Challenge, realm string, strict bool) (string, error) {
 	var parts []string
 	add := func(k, v string, required bool) error {
-		if v == "" {
+		// An empty realm is valid: the strict formatter writes it, as mppx
+		// does.
+		if v == "" && (!strict || k != "realm") {
 			if strict && required {
 				return fmt.Errorf("mpp: missing required %s auth-param", k)
 			}
@@ -591,6 +665,16 @@ func ParseCredential(header string) (*Credential, error) {
 		return nil, fmt.Errorf("mpp: credential payload must be an object")
 	}
 
+	// The echoed fields are JSON strings, as mppx requires: any other JSON
+	// type is rejected rather than stringified. A null optional field reads
+	// as absent.
+	for _, key := range []string{"id", "realm", "method", "intent", "request", "expires", "digest", "description"} {
+		if value, ok := challengeMap[key]; ok && value != nil {
+			if _, isString := value.(string); !isString {
+				return nil, fmt.Errorf("mpp: credential challenge %s must be a string", key)
+			}
+		}
+	}
 	echo := ChallengeEcho{
 		ID:      anyStr(challengeMap["id"]),
 		Realm:   anyStr(challengeMap["realm"]),
@@ -600,6 +684,7 @@ func ParseCredential(header string) (*Credential, error) {
 		Expires: anyStr(challengeMap["expires"]),
 		Digest:  anyStr(challengeMap["digest"]),
 	}
+
 	// A null header is absent, as for JSON challenges.
 	rawHeader, hasHeader := challengeMap["header"]
 	hasHeader = hasHeader && rawHeader != nil
@@ -627,10 +712,6 @@ func ParseCredential(header string) (*Credential, error) {
 	if echo.Request == "" {
 		return nil, fmt.Errorf("mpp: credential challenge missing required field: request")
 	}
-	if _, ok := challengeMap["request"].(string); !ok {
-		// The echo carries the request as its base64url string, as mppx requires.
-		return nil, fmt.Errorf("mpp: credential challenge request must be a string")
-	}
 
 	if opaqueRaw, ok := challengeMap["opaque"]; ok {
 		switch opaque := opaqueRaw.(type) {
@@ -645,10 +726,19 @@ func ParseCredential(header string) (*Credential, error) {
 			}
 			echo.opaqueB64 = preservedOpaqueB64(echo.Opaque, opaque)
 		case map[string]any:
+			// Older mppx clients echoed opaque as an object of strings;
+			// mppx still accepts that shape.
 			echo.Opaque = make(map[string]string, len(opaque))
 			for key, value := range opaque {
-				echo.Opaque[key] = anyStr(value)
+				s, isString := value.(string)
+				if !isString {
+					return nil, fmt.Errorf("mpp: credential challenge opaque must be a string")
+				}
+				echo.Opaque[key] = s
 			}
+		case nil:
+		default:
+			return nil, fmt.Errorf("mpp: credential challenge opaque must be a string")
 		}
 	}
 

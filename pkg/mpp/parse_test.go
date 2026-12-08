@@ -530,10 +530,6 @@ func TestFormatAuthenticateStrictRejectsEmptyRequiredAuthParams(t *testing.T) {
 			wantErr: "mpp: missing required id auth-param",
 		},
 		{
-			name:    "empty realm",
-			wantErr: "mpp: missing required realm auth-param",
-		},
-		{
 			name:    "empty method",
 			mutate:  func(c *Challenge) { c.Method = "" },
 			wantErr: "mpp: missing required method auth-param",
@@ -551,14 +547,9 @@ func TestFormatAuthenticateStrictRejectsEmptyRequiredAuthParams(t *testing.T) {
 			t.Parallel()
 
 			challenge := newChallenge("secret", "api.example.com", "tempo", "charge", map[string]any{"amount": "100"})
-			realm := "api.example.com"
-			if tt.mutate != nil {
-				tt.mutate(challenge)
-			} else {
-				realm = ""
-			}
+			tt.mutate(challenge)
 
-			got, err := challenge.toAuthenticateStrict(realm)
+			got, err := challenge.toAuthenticateStrict("api.example.com")
 			require.Error(t, err, "toAuthenticateStrict() = %q", got)
 			assert.EqualError(t, err, tt.wantErr)
 			assert.Empty(t, got)

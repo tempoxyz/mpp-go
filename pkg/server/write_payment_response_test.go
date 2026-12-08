@@ -94,7 +94,7 @@ func TestWritePaymentResponseSerializationFailure(t *testing.T) {
 	t.Parallel()
 
 	broken := *writerTestChallenge(t, "api.example.com", "tempo")
-	broken.Realm = ""
+	broken.Method = ""
 	rec := httptest.NewRecorder()
 	server.WritePaymentResponse(rec, nil, writerTestChallenge(t, "api.example.com", "tempo"), &broken)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
