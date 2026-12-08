@@ -14,7 +14,6 @@ import (
 	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/challengemeta"
-	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
@@ -81,7 +80,7 @@ func (s hashGraceSetup) challenge(t *testing.T, secret string, ago time.Duration
 	t.Helper()
 	request, err := s.method.BuildChargeRequest(server.ChargeParams{Amount: "1"})
 	require.NoError(t, err)
-	return mpptest.NewChallenge(secret, testRealm, tempo.MethodName, tempo.IntentCharge, request,
+	return nonceChallenge(secret, testRealm, tempo.MethodName, tempo.IntentCharge, request,
 		mpp.WithExpires(time.Now().Add(-ago).UTC().Format(time.RFC3339Nano)), mpp.WithMeta(meta))
 }
 
