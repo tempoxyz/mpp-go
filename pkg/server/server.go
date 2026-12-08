@@ -8,6 +8,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -197,6 +198,13 @@ type Method interface {
 type ChargeRequestBuilder interface {
 	BuildChargeRequest(params ChargeParams) (map[string]any, error)
 }
+
+// ErrOfferUnavailable is wrapped by the error a ChargeRequestBuilder or
+// ChargeOffersBuilder returns when its method can't offer the charge, as
+// mppx's canOffer returning false: for example an amount below the payment
+// network's minimum. Compose leaves that method's offer out of the 402; Charge
+// returns the error.
+var ErrOfferUnavailable = errors.New("server: offer unavailable")
 
 // ChargeOffersBuilder lets a method issue several ordered charge offers for one
 // charge, for example one per accepted currency. Charge issues one Challenge
