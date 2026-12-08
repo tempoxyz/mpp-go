@@ -86,6 +86,20 @@ func TestCreateCredentialRefusals(t *testing.T) {
 	}
 }
 
+func TestCanHandleChallengeMatchesMode(t *testing.T) {
+	t.Parallel()
+	live := true
+	method, err := stripecharge.New(stripecharge.Config{Livemode: &live, SPT: "spt_123"})
+	require.NoError(t, err)
+	assert.True(t, method.CanHandleChallenge(challengeFor(t, request(map[string]any{"livemode": true, "networkId": "profile_123"}))))
+	assert.True(t, method.CanHandleChallenge(challengeFor(t, request(map[string]any{"networkId": "profile_123"}))))
+	assert.False(t, method.CanHandleChallenge(challengeFor(t, request(map[string]any{"livemode": false, "networkId": "profile_123"}))))
+
+	unset, err := stripecharge.New(stripecharge.Config{SPT: "spt_123"})
+	require.NoError(t, err)
+	assert.True(t, unset.CanHandleChallenge(challengeFor(t, request(map[string]any{"livemode": false, "networkId": "profile_123"}))))
+}
+
 func TestNewRequiresOneTokenSource(t *testing.T) {
 	t.Parallel()
 	_, err := stripecharge.New(stripecharge.Config{})

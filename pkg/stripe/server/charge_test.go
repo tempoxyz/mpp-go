@@ -452,3 +452,41 @@ func TestComposeFallbackSkipsStripeOfferBelowMinimum(t *testing.T) {
 	assert.Equal(t, "100", challenge.Request["amount"])
 	assert.Empty(t, fake.recorded())
 }
+
+func TestComposeRefusesCredentialForUnavailableStripeOffer(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStripe(t, "succeeded")
+	below := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
+	elsewhere, err := server.New(newMethod(t, fake, nil), realm, hmacSecret, server.WithRequiresAuth(true))
+	require.NoError(t, err)
+	handler := server.ComposeMiddleware(
+		server.ComposeConfig{Mpp: below, Params: server.ChargeParams{Amount: "0.10"}},
+		server.ComposeConfig{Mpp: elsewhere, Params: server.ChargeParams{Amount: "1.00"}},
+	)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+
+	// The only Authorization offer for stripe is below the minimum, so a
+	// stripe Credential sent there is refused rather than answered with an
+	// ordinary 402 as if absent.
+	other := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
+	issued, err := other.Charge(context.Background(), server.ChargeParams{Amount: "5.00"})
+	require.NoError(t, err)
+	payer, err := stripeclient.New(stripeclient.Config{SPT: "spt_test"})
+	require.NoError(t, err)
+	credential, err := payer.CreateCredential(context.Background(), issued.Challenge)
+	require.NoError(t, err)
+	header, err := mpp.FormatCredential(credential)
+	require.NoError(t, err)
+
+	request := httptest.NewRequest(http.MethodGet, "https://api.example.com/resource", nil)
+	request.Header.Set("Authorization", header)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusPaymentRequired, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), "invalid-challenge")
+	headers := recorder.Header().Values("WWW-Authenticate")
+	require.Len(t, headers, 1)
+	challenge, err := mpp.ParseChallenge(headers[0])
+	require.NoError(t, err)
+	assert.Equal(t, "100", challenge.Request["amount"])
+	assert.Empty(t, fake.recorded())
+}

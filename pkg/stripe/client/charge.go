@@ -62,7 +62,10 @@ type Method struct {
 	livemode    *bool
 }
 
-var _ client.Method = (*Method)(nil)
+var (
+	_ client.Method           = (*Method)(nil)
+	_ client.ChallengeMatcher = (*Method)(nil)
+)
 
 // New returns a Stripe charge client Method. It fails unless exactly one of
 // Config.CreateToken and Config.SPT is set.
@@ -83,6 +86,21 @@ func (m *Method) Name() string { return stripe.MethodName }
 
 // Intent returns "charge".
 func (m *Method) Intent() string { return stripe.IntentCharge }
+
+// CanHandleChallenge reports whether the Method can pay challenge. It refuses
+// a Challenge for the other Stripe mode, so a client offered both modes pays
+// the one it can rather than failing on the first.
+func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
+	if m.livemode == nil {
+		return true
+	}
+	request, err := stripe.ParseChargeRequest(challenge.Request)
+	if err != nil {
+		return true
+	}
+	livemode := request.MethodDetails.Livemode
+	return livemode == nil || *livemode == *m.livemode
+}
 
 // CreateCredential creates a Credential carrying an SPT for challenge's
 // terms. It fails when the Challenge has no networkId, is for the other

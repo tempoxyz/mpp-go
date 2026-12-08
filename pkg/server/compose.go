@@ -403,6 +403,17 @@ func offersMethod(entries []composedEntry, cred *mpp.Credential) bool {
 	return false
 }
 
+// offersMethodFrom reports whether any entry that reads its credential from
+// source offers the credential's method.
+func offersMethodFrom(entries []composedEntry, cred *mpp.Credential, source credentialSource) bool {
+	for _, entry := range entries {
+		if source.accepts(entry.mpp) && cred.Challenge.Method == entry.mpp.method.Name() {
+			return true
+		}
+	}
+	return false
+}
+
 // composePaymentCredential returns the one Payment credential header carries
 // and the field it arrived in. Every Authorization and Payment-Authorization
 // value is checked: more than one Payment credential in a request is an error

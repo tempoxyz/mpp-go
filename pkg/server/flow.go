@@ -276,6 +276,14 @@ func (f paymentFlow) charge(ctx context.Context, credential string, source crede
 		return failedFlow(err)
 	}
 	if !ok {
+		if offersMethodFrom(f.entries, cred, source) {
+			// This field's offer for the method offers nothing for this
+			// request now, such as an amount below its minimum: refuse the
+			// Credential and answer with the Challenges the route offers.
+			err := mpp.ErrInvalidChallenge(cred.Challenge.ID, "offer is no longer available")
+			f.paymentFailed(ctx, cred, err)
+			return composeRetryResult(ctx, f.entries, cred, body, scope, err)
+		}
 		if offersMethod(f.entries, cred) {
 			// The offer for this method reads its credential from the other
 			// header. The core specification ignores a credential in a field
