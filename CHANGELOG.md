@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.12.3`
+
+### Patch Changes
+
+- Rejected non-RFC 3339 challenge `expires` in ParseChallenge and FormatChallenge, and bounded unsponsored Tempo charge transaction `validBefore` by the challenge `expires`. (by @brendanjryan, [#360](https://github.com/tempoxyz/mpp-go/pull/360))
+
 ## `github.com/tempoxyz/mpp-go@0.12.2`
 
 ### Patch Changes
