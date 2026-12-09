@@ -162,8 +162,9 @@ func TestChargeRejectsReplayedPaymentIntent(t *testing.T) {
 	params.Authorization = header
 	_, err = payments.Charge(context.Background(), params)
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
-	assert.Contains(t, err.Error(), "Payment has already been processed.")
+	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+	assert.False(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
+	assert.Contains(t, err.Error(), "Payment has already been processed")
 }
 
 func TestChargeRejectsUnsettledPaymentIntents(t *testing.T) {

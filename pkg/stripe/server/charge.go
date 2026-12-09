@@ -302,11 +302,12 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	if err != nil {
 		return nil, err
 	}
-	// A replayed response means this Challenge and SPT were already charged.
-	// mppx answers it with the same verification-failed error, so a
-	// Credential pays for one response only.
+	// A replayed response means this Challenge and SPT were already charged,
+	// so a Credential pays for one response only. As in mppx, it is a replayed
+	// Credential (invalid-challenge), which tells a client to stop rather than
+	// pay the fresh Challenge it is answered with.
 	if intent.replayed {
-		return nil, mpp.ErrVerificationFailed("Payment has already been processed.")
+		return nil, mpp.ErrCredentialReplayed("Payment has already been processed")
 	}
 	switch intent.Status {
 	case "succeeded":
