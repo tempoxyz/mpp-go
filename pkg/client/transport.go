@@ -321,8 +321,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// A response to HEAD carries no body, so a 402 to a paid HEAD retry
 		// cannot say whether the Credential was rejected or already settled
 		// (invalid-challenge): it may be a replay, so no new Challenge is paid.
-		unknownHead := sent && problem == nil && baseRequest.Method == http.MethodHead
+		// Only a Credential that was sent counts: a Payment-shaped value in
+		// another header is metadata. A push Credential is handled below.
 		pushed := sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
+		unknownHead := sent && sentCred != nil && !pushed && problem == nil && baseRequest.Method == http.MethodHead
 		payable := !replayed && !unknownHead && !pushed
 		if t.requireHTTPS && payable {
 			// Refused before any offer is approved (WithAuthorize,
@@ -385,7 +387,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 		key := newCredentialKey(selected.challenge.ToEcho())
-		if unknownHead && (sentCred == nil || key != sentCredential) {
+		if unknownHead && key != sentCredential {
 			// Only resending the same Credential is safe here; see unknownHead.
 			return resp, nil
 		}

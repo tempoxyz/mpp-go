@@ -291,6 +291,15 @@ func TestTransport_RoundTrip_ReadsTabSpacedPushCredential(t *testing.T) {
 }
 
 func TestTransport_RoundTrip_PaysDespitePaymentShapedOtherHeader(t *testing.T) {
+	for _, httpMethod := range []string{http.MethodGet, http.MethodHead} {
+		t.Run(httpMethod, func(t *testing.T) {
+			testPaysDespitePaymentShapedOtherHeader(t, httpMethod)
+		})
+	}
+}
+
+func testPaysDespitePaymentShapedOtherHeader(t *testing.T, httpMethod string) {
+	t.Helper()
 	challenge := challengeForURL(t, "http://api.example.com", "tempo", map[string]any{"amount": "1"})
 	var calls atomic.Int32
 	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -302,7 +311,7 @@ func TestTransport_RoundTrip_PaysDespitePaymentShapedOtherHeader(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody}, nil
 	})
 	method := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
-	req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+	req, err := http.NewRequest(httpMethod, "http://api.example.com", nil)
 	require.NoError(t, err)
 	req.Header.Set("X-Note", "Payment e30")
 
