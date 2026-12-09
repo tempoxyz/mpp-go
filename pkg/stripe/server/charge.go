@@ -255,10 +255,11 @@ func (i *Intent) Name() string { return stripe.IntentCharge }
 
 // Verify charges the Credential's Shared Payment Token for request, the
 // Challenge's verified request. It fails with invalid-payload for a missing
-// spt or a source the Challenge does not bind, invalid-challenge when the Credential's externalId differs from the
-// request's, verification-failed when Stripe refuses the PaymentIntent or
-// replays it for an earlier request, and payment-action-required when it
-// needs the buyer's action. Any other unsettled status, processing
+// spt or a source the Challenge does not bind, invalid-challenge when the
+// Credential's externalId differs from the request's or Stripe replays the
+// PaymentIntent for an earlier request, verification-failed when Stripe
+// refuses the PaymentIntent, and payment-action-required when it needs the
+// buyer's action. Any other unsettled status, processing
 // included, fails with verification-failed, as in mppx.
 func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
 	payload, err := stripe.ParseCredentialPayload(credential.Payload)
