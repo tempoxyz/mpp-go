@@ -144,3 +144,35 @@ func TestTransport_RoundTrip_DoesNotPayAgainAfterInvalidChallenge(t *testing.T) 
 	assert.Equalf(t, 1, method.calls, "CreateCredential() calls = %d, want 1: no second payment", method.calls)
 	assert.Equalf(t, 2, calls, "server calls = %d, want 2", calls)
 }
+
+// A 402 to a paid HEAD retry has no body to say whether the Credential was
+// rejected or already settled, so a new Challenge in it is not paid.
+func TestTransport_RoundTrip_DoesNotPayNewChallengeAfterBodilessHeadRetry(t *testing.T) {
+	calls := 0
+	var first, fresh *mpp.Challenge
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		challenge := first
+		if r.Header.Get("Authorization") != "" {
+			challenge = fresh
+		}
+		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenge))
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer srv.Close()
+	first = challengeForURL(t, srv.URL, "tempo", map[string]any{"amount": "1"})
+	fresh = challengeForURL(t, srv.URL, "tempo", map[string]any{"amount": "2"})
+
+	method := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+	tr := newTestTransport([]Method{method}, nil)
+	req, _ := http.NewRequest(http.MethodHead, srv.URL, nil)
+
+	resp, err := tr.RoundTrip(req)
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
+	assert.Equalf(t, 1, method.calls, "CreateCredential() calls = %d, want 1: no second payment", method.calls)
+	assert.Equalf(t, 2, calls, "server calls = %d, want 2", calls)
+}
