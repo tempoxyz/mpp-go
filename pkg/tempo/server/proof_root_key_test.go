@@ -21,7 +21,10 @@ import (
 func TestRootKeyProofNeedsNoConfigCommitment(t *testing.T) {
 	rootSigner, err := temposigner.NewSigner(testPrivateKey)
 	require.NoError(t, err)
-	wantData := getConfigCommitmentSelector + addressToWord(rootSigner.Address())
+	// TIP-1107: getConfigCommitment(address) on the configurable account
+	// precompile, written out rather than read from the code under test.
+	wantTo := common.HexToAddress("0xAACC000000000000000000000000000000000000")
+	wantData := "0x5bd93359" + strings.Repeat("0", 24) + strings.ToLower(strings.TrimPrefix(rootSigner.Address().Hex(), "0x"))
 
 	for _, tc := range []struct {
 		name   string
@@ -79,7 +82,7 @@ func TestRootKeyProofNeedsNoConfigCommitment(t *testing.T) {
 			rpc := newMockRPC(request)
 			rpc.onCall = func(params ...interface{}) (*temporpc.JSONRPCResponse, error) {
 				call := params[0].(map[string]any)
-				assert.Equal(t, configurableAccountAddress, common.HexToAddress(call["to"].(string)))
+				assert.Equal(t, wantTo, common.HexToAddress(call["to"].(string)))
 				assert.Equal(t, wantData, call["data"])
 				return tc.answer()
 			}
