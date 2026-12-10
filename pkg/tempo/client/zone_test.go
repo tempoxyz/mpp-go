@@ -1611,12 +1611,25 @@ func TestZoneOtherTermsExpiringSoonFromAnotherOriginPaysOnTempo(t *testing.T) {
 }
 
 // A withdrawal with no origin, such as one paid over MCP, holds back other
-// terms from every origin, so the probes report it before the origin is known.
+// terms from every origin. A held-back challenge resumes nothing and adds no
+// fee, so the client's spending approval runs up front and a refusal moves
+// on to the next offer, as does one for a challenge paid on Tempo.
 func TestZoneOriginlessWithdrawalHoldsBackOtherTermsForEveryOrigin(t *testing.T) {
 	t.Parallel()
 	method, zoneRPC, _, first := zonePendingFirst(t, "")
 	other := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "second", func(p *tempo.ChargeRequestParams) { p.Amount = "2" })
-	assert.True(t, method.ResumesPayment(paymentctx.Marker{}, other))
+	assert.False(t, method.ResumesPayment(paymentctx.Marker{}, other))
+	assert.False(t, method.AddsFee(paymentctx.Marker{}, other))
+	pull := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "pull", func(p *tempo.ChargeRequestParams) {
+		p.Amount = "2"
+		p.SupportedModes = []tempo.ChargeMode{tempo.ChargeModePull}
+	})
+	assert.False(t, method.ResumesPayment(paymentctx.Marker{}, pull))
+	assert.False(t, method.AddsFee(paymentctx.Marker{}, pull))
+	fresh := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "fresh", func(p *tempo.ChargeRequestParams) {
+		p.Recipient = "0x3333333333333333333333333333333333333333"
+	})
+	assert.True(t, method.AddsFee(paymentctx.Marker{}, fresh))
 	_, err := method.CreateCredential(paymentctx.WithOrigin(context.Background(), "https://other.example"), other)
 	var pending *ZoneSettlementPendingError
 	require.ErrorAs(t, err, &pending)

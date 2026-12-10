@@ -465,7 +465,13 @@ func (m *Method) AddsFee(_ paymentctx.Marker, challenge *mpp.Challenge) bool {
 		chainID = m.zone.parentChainID
 	}
 	fromZone, err := m.paysFromZone(challenge, request, chainID, "", false)
-	return err == nil && fromZone
+	if err != nil || !fromZone {
+		return false
+	}
+	// A challenge a withdrawal for other terms holds back pays nothing, so
+	// its approval runs up front, where a refusal moves on to the next offer.
+	_, _, err = m.findZoneWithdrawal(challenge)
+	return err == nil
 }
 
 // settlesBeforeExpiry reports whether a Zone withdrawal can be sent and

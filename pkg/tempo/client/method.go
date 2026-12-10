@@ -607,13 +607,15 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 // already sent, or fail closed on one, rather than pay anew. The HTTP
 // client then leaves its spending approval (client.WithAuthorize) to
 // authorizePayment, which runs only before a new payment, so a resumed
-// withdrawal is not approved again.
+// withdrawal is not approved again. A challenge that only a withdrawal for
+// other terms holds back resumes nothing and pays nothing, so its approval
+// runs up front, where a refusal moves on to the next offer.
 func (m *Method) ResumesPayment(_ paymentctx.Marker, challenge *mpp.Challenge) bool {
 	if m.zone == nil || challenge == nil {
 		return false
 	}
-	_, withdrawal, err := m.findZoneWithdrawal(challenge)
-	return withdrawal != nil || err != nil
+	_, withdrawal, _ := m.findZoneWithdrawal(challenge)
+	return withdrawal != nil
 }
 
 // authorizePayment runs the client's spending approval, for the amount plus
