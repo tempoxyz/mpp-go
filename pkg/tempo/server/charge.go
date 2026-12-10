@@ -854,7 +854,19 @@ func (i *Intent) validateProof(
 	if err != nil {
 		return mpp.ErrInvalidPayload("proof signature is invalid")
 	}
-	if !strings.EqualFold(proofSigner.Hex(), source.address) {
+	if strings.EqualFold(proofSigner.Hex(), source.address) {
+		// As mppx: the source's own key counts only while the account has no
+		// TIP-1107 config commitment, since registering a config retires the
+		// root key. A failed read is never taken to be zero, and is reported
+		// as a failed read rather than as a bad signature.
+		retired, err := hasConfigCommitment(ctx, validated.rpc, proofSigner)
+		if err != nil {
+			return mpp.ErrVerificationFailed("failed to fetch config commitment")
+		}
+		if retired {
+			return mpp.ErrInvalidPayload("proof signature does not match source")
+		}
+	} else {
 		active, err := isActiveAccessKey(ctx, validated.rpc, common.HexToAddress(source.address), proofSigner)
 		if err != nil || !active {
 			return mpp.ErrInvalidPayload("proof signature does not match source")
@@ -2583,6 +2595,44 @@ func isActiveAccessKey(ctx context.Context, rpc tempo.RPCClient, account, access
 		}
 	}
 	return true, nil
+}
+
+// configurableAccountAddress is the TIP-1107 configurable account precompile.
+var configurableAccountAddress = common.HexToAddress("0xAACC000000000000000000000000000000000000")
+
+// getConfigCommitmentSelector is the function selector for
+// getConfigCommitment(address).
+var getConfigCommitmentSelector = hexutil.Encode(crypto.Keccak256([]byte("getConfigCommitment(address)"))[:4])
+
+// hasConfigCommitment reports whether account has a nonzero TIP-1107 config
+// commitment, which retires its root key. A chain without the precompile
+// answers no data: no commitment.
+func hasConfigCommitment(ctx context.Context, rpc tempo.RPCClient, account common.Address) (bool, error) {
+	response, err := rpc.SendRequest(ctx, "eth_call", map[string]any{
+		"to":   configurableAccountAddress.Hex(),
+		"data": getConfigCommitmentSelector + addressToWord(account),
+	}, "latest")
+	if err != nil {
+		return false, err
+	}
+	if err := response.CheckError(); err != nil {
+		return false, err
+	}
+	result, ok := response.Result.(string)
+	if !ok {
+		return false, fmt.Errorf("unexpected getConfigCommitment result %T", response.Result)
+	}
+	resultBytes, err := hex.DecodeString(strings.TrimPrefix(result, "0x"))
+	if err != nil {
+		return false, err
+	}
+	if len(resultBytes) == 0 {
+		return false, nil
+	}
+	if len(resultBytes) != 32 {
+		return false, fmt.Errorf("unexpected getConfigCommitment result length %d", len(resultBytes))
+	}
+	return common.BytesToHash(resultBytes) != (common.Hash{}), nil
 }
 
 func addressToWord(address common.Address) string {
