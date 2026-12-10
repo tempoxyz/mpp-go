@@ -465,7 +465,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		return nil, fmt.Errorf("tempo client: chain id mismatch (rpc=%d, expected=%d)", chainID, expectedChainID)
 	}
 	if request.Amount == "0" {
-		if err := paymentctx.Authorize(ctx); err != nil {
+		if err := paymentctx.Authorize(ctx, nil); err != nil {
 			return nil, err
 		}
 		// As mppx's assertChallengePolicy, a configured policy (chain,
@@ -504,7 +504,8 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		authorize := func(ctx context.Context, total *big.Int) error {
 			charged := request
 			charged.Amount = total.String()
-			if err := m.authorizePayment(ctx, charged, chainID); err != nil {
+			amount, _ := new(big.Int).SetString(request.Amount, 10)
+			if err := m.authorizePayment(ctx, charged, chainID, new(big.Int).Sub(total, amount)); err != nil {
 				return fmt.Errorf("tempo client: charge amount plus Zone withdrawal fee (%s): %w", total, err)
 			}
 			return nil
@@ -551,7 +552,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		}
 	}
 
-	if err := m.authorizePayment(ctx, request, chainID); err != nil {
+	if err := m.authorizePayment(ctx, request, chainID, nil); err != nil {
 		return nil, err
 	}
 	// A server-set methodDetails.memo must be carried exactly; otherwise the
@@ -615,11 +616,11 @@ func (m *Method) ResumesPayment(_ paymentctx.Marker, challenge *mpp.Challenge) b
 	return withdrawal != nil || err != nil
 }
 
-// authorizePayment runs the client's spending approval, then
-// Config.PaymentPolicy, on a nonzero payment, with the chain ID verified
-// against the RPC.
-func (m *Method) authorizePayment(ctx context.Context, request tempo.ChargeRequest, chainID int64) error {
-	if err := paymentctx.Authorize(ctx); err != nil {
+// authorizePayment runs the client's spending approval, for the amount plus
+// fee (nil when the payment adds none), then Config.PaymentPolicy, on a
+// nonzero payment, with the chain ID verified against the RPC.
+func (m *Method) authorizePayment(ctx context.Context, request tempo.ChargeRequest, chainID int64, fee *big.Int) error {
+	if err := paymentctx.Authorize(ctx, fee); err != nil {
 		return err
 	}
 	if m.paymentPolicy == nil {

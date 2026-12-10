@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -128,14 +129,17 @@ func TestRetryPendingDoesNotCreateOnceContextIsDone(t *testing.T) {
 func TestAuthorizeIsNotInherited(t *testing.T) {
 	calls := 0
 	var inner error
-	ctx := WithAuthorize(context.Background(), func(ctx context.Context) error {
+	var got *big.Int
+	ctx := WithAuthorize(context.Background(), func(ctx context.Context, fee *big.Int) error {
 		calls++
-		inner = Authorize(ctx)
+		got = fee
+		inner = Authorize(ctx, nil)
 		return nil
 	})
-	require.NoError(t, Authorize(ctx))
+	require.NoError(t, Authorize(ctx, big.NewInt(7)))
+	assert.Equal(t, int64(7), got.Int64(), "the approval gets the payment's fee")
 	require.NoError(t, inner)
 	assert.Equal(t, 1, calls, "the approval's own context does not carry it")
-	require.NoError(t, Authorize(WithAuthorize(ctx, nil)))
+	require.NoError(t, Authorize(WithAuthorize(ctx, nil), nil))
 	assert.Equal(t, 1, calls, "a nil approval hides an inherited one")
 }

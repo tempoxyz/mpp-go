@@ -334,10 +334,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		var rejected error
 		// authorize is the spending approval a method that implements
 		// paymentctx.Authorizer runs itself, before a new payment only.
-		var authorize func(context.Context) error
-		// feeLimit is the fee on top of the amount the spending options
-		// approved for the selected offer, which the method must not exceed.
-		var feeLimit *big.Int
+		var authorize func(context.Context, *big.Int) error
 		for _, candidate := range candidates {
 			if err := t.validatePaymentOrigin(request, candidate); err != nil {
 				rejected = err
@@ -356,14 +353,16 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				// authorize). A refused offer is skipped like one from
 				// another origin, so a later offer within the limits is paid.
 				// A resumed payment's approval is deferred to the method,
-				// which runs it only if it pays anew (see createCredential
-				// for an OnChallenge hook's own Credential).
-				deferred, fee, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
+				// which runs it only if it pays anew, and so is that of a
+				// payment that may add a fee, which the method runs with the
+				// fee it reads just before paying (see createCredential for
+				// an OnChallenge hook's own Credential).
+				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
 				if err != nil {
 					rejected = err
 					continue
 				}
-				authorize, feeLimit = deferred, fee
+				authorize = deferred
 			}
 			selected = candidate
 			break
@@ -425,7 +424,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		created := cred == nil
 		if created {
-			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize, feeLimit)
+			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize)
 			if err != nil {
 				if retry.Body != nil {
 					_ = retry.Body.Close()
@@ -736,10 +735,10 @@ func closeRequestBody(req *http.Request) {
 // again for the same challenge, up to the payment-retry limit.
 //
 // authorize is the spending approval deferred to the method for a resumed
-// payment, or nil. It masks any approval ctx inherited, and runs before an
+// payment, or one that may add a fee, or nil. It masks any approval ctx inherited, and runs before an
 // OnChallenge hook's own Credential is sent, since that Credential did not
 // come from the method that would resume the payment.
-func (t *Transport) createCredential(ctx context.Context, selected challengeCandidate, origin string, authorize func(context.Context) error, feeLimit *big.Int) (*mpp.Credential, error) {
+func (t *Transport) createCredential(ctx context.Context, selected challengeCandidate, origin string, authorize func(context.Context, *big.Int) error) (*mpp.Credential, error) {
 	// create runs the method at most once: a method may broadcast a payment on
 	// every call, so a hook that calls createCredential and then returns
 	// (nil, nil), or calls it twice, must not pay twice.
@@ -761,7 +760,6 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 		// again under a new one.
 		ctx = paymentctx.WithOrigin(ctx, origin)
 		ctx = paymentctx.WithAuthorize(ctx, authorize)
-		ctx = paymentctx.WithFeeLimit(ctx, feeLimit)
 		createdVal, createdErr = paymentctx.RetryPending(ctx, max(t.maxRetries, 1), func() (*mpp.Credential, error) {
 			return selected.method.CreateCredential(ctx, selected.challenge)
 		})
@@ -804,7 +802,9 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 	// returns, built on its own or in place of the method's, is approved
 	// before it is sent.
 	if authorize != nil && (!created || createdErr != nil || !samePayment(cred, &createdCopy)) {
-		if err := authorize(paymentctx.WithAuthorize(ctx, nil)); err != nil {
+		// It pays no fee the method would add, so only the amount is
+		// approved.
+		if err := authorize(paymentctx.WithAuthorize(ctx, nil), nil); err != nil {
 			return nil, err
 		}
 	}

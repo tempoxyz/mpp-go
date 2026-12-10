@@ -2282,70 +2282,44 @@ func TestZoneSharedPendingErrorKeepsOriginRedaction(t *testing.T) {
 	}
 }
 
-// PaymentFee quotes the Zone withdrawal fee for a challenge the method pays
-// from its Zone, and nothing for one it pays on Tempo.
-func TestZonePaymentFeeQuotesWithdrawalFee(t *testing.T) {
+// AddsFee reports a challenge the method pays from its Zone, whose
+// withdrawal fee adds to the amount, without any RPC call, and not one it
+// pays on Tempo.
+func TestZoneAddsFee(t *testing.T) {
 	t.Parallel()
 	zoneRPC := &zoneTestRPC{mode: "ok"}
 	method, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, nil)
-	fee, err := method.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, nil))
-	require.NoError(t, err)
-	require.NotNil(t, fee)
-	assert.Equal(t, int64(zoneTestFee), fee.Int64())
-
-	fee, err = method.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, func(p *tempo.ChargeRequestParams) { p.Zones = nil }))
-	require.NoError(t, err)
-	assert.Nil(t, fee)
+	assert.True(t, method.AddsFee(paymentctx.Marker{}, zoneChallenge(t, nil)))
+	assert.True(t, method.AddsFee(paymentctx.Marker{}, zoneChallenge(t, func(p *tempo.ChargeRequestParams) { p.ChainID = 0 })))
+	assert.False(t, method.AddsFee(paymentctx.Marker{}, zoneChallenge(t, func(p *tempo.ChargeRequestParams) { p.Zones = nil })))
 
 	plain, err := New(Config{PrivateKey: testPrivateKey, RPC: &zoneTestTempoRPC{}, PaymentPolicy: allowAll})
 	require.NoError(t, err)
-	fee, err = plain.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, nil))
-	require.NoError(t, err)
-	assert.Nil(t, fee)
-	assert.Empty(t, zoneRPC.sent)
+	assert.False(t, plain.AddsFee(paymentctx.Marker{}, zoneChallenge(t, nil)))
+	assert.Zero(t, zoneRPC.callCount())
 }
 
-// mainnetTempoRPC reports a chain other than the test Zone's parent.
-type mainnetTempoRPC struct{ *zoneTestTempoRPC }
-
-func (mainnetTempoRPC) GetChainID(context.Context) (uint64, error) { return 4217, nil }
-
-// With no chain in the challenge or config, PaymentFee resolves the chain from
-// the RPC, as CreateCredential does, and quotes a Zone fee only when it is the
-// Zone's parent.
-func TestZonePaymentFeeResolvesChainFromRPC(t *testing.T) {
-	t.Parallel()
-	noChain := func(p *tempo.ChargeRequestParams) { p.ChainID = 0 }
-	zoneRPC := &zoneTestRPC{mode: "ok"}
-	method, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, nil)
-	fee, err := method.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, noChain))
-	require.NoError(t, err)
-	require.NotNil(t, fee)
-	assert.Equal(t, int64(zoneTestFee), fee.Int64())
-
-	other, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, func(c *Config) {
-		c.RPC = mainnetTempoRPC{&zoneTestTempoRPC{settled: true}}
-	})
-	fee, err = other.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, noChain))
-	require.NoError(t, err)
-	assert.Nil(t, fee)
-}
-
-// A withdrawal fee that rose above the one the client's spending options
-// approved is refused before signing; one at or below it is paid.
-func TestZoneRefusesWithdrawalFeeAboveSpendingApproval(t *testing.T) {
+// The client's spending approval runs with the withdrawal fee read just
+// before the withdrawal is sent; a refusal sends nothing.
+func TestZoneSpendingApprovalGetsWithdrawalFee(t *testing.T) {
 	t.Parallel()
 	zoneRPC := &zoneTestRPC{mode: "ok"}
 	method, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, nil)
 	challenge := zoneChallenge(t, nil)
-	ctx := paymentctx.WithFeeLimit(context.Background(), big.NewInt(zoneTestFee-1))
+	refused := errors.New("refused")
+	var got *big.Int
+	ctx := paymentctx.WithAuthorize(context.Background(), func(_ context.Context, fee *big.Int) error {
+		got = fee
+		return refused
+	})
 	_, err := method.CreateCredential(ctx, challenge)
-	require.ErrorIs(t, err, ErrZoneWithdrawalFeeTooHigh)
-	require.ErrorContains(t, err, "spending limits approved")
+	require.ErrorIs(t, err, refused)
+	require.NotNil(t, got)
+	assert.Equal(t, int64(zoneTestFee), got.Int64())
 	assert.Empty(t, zoneRPC.sent)
 	assert.Nil(t, method.pendingZoneWithdrawal(zoneWithdrawalKey(challenge)))
 
-	ctx = paymentctx.WithFeeLimit(context.Background(), big.NewInt(zoneTestFee))
+	ctx = paymentctx.WithAuthorize(context.Background(), func(context.Context, *big.Int) error { return nil })
 	_, err = method.CreateCredential(ctx, challenge)
 	require.NoError(t, err)
 	assert.Len(t, zoneRPC.sent, 1)
