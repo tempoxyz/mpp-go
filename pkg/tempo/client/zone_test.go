@@ -1611,31 +1611,55 @@ func TestZoneOtherTermsExpiringSoonFromAnotherOriginPaysOnTempo(t *testing.T) {
 }
 
 // A withdrawal with no origin, such as one paid over MCP, holds back other
-// terms from every origin. A held-back challenge resumes nothing and adds no
-// fee, so the client's spending approval runs up front and a refusal moves
-// on to the next offer, as does one for a challenge paid on Tempo.
+// terms from every origin. A held-back challenge resumes nothing: one the
+// Zone would pay leaves the client's spending approval, with the fee, to the
+// method (AddsFee), and a pull-only one is approved up front, so a refusal
+// moves on to the next offer.
 func TestZoneOriginlessWithdrawalHoldsBackOtherTermsForEveryOrigin(t *testing.T) {
 	t.Parallel()
 	method, zoneRPC, _, first := zonePendingFirst(t, "")
 	other := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "second", func(p *tempo.ChargeRequestParams) { p.Amount = "2" })
 	assert.False(t, method.ResumesPayment(paymentctx.Marker{}, other))
-	assert.False(t, method.AddsFee(paymentctx.Marker{}, other))
+	assert.True(t, method.AddsFee(paymentctx.Marker{}, other))
 	pull := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "pull", func(p *tempo.ChargeRequestParams) {
 		p.Amount = "2"
 		p.SupportedModes = []tempo.ChargeMode{tempo.ChargeModePull}
 	})
 	assert.False(t, method.ResumesPayment(paymentctx.Marker{}, pull))
 	assert.False(t, method.AddsFee(paymentctx.Marker{}, pull))
-	fresh := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "fresh", func(p *tempo.ChargeRequestParams) {
-		p.Recipient = "0x3333333333333333333333333333333333333333"
-	})
-	assert.True(t, method.AddsFee(paymentctx.Marker{}, fresh))
 	_, err := method.CreateCredential(paymentctx.WithOrigin(context.Background(), "https://other.example"), other)
 	var pending *ZoneSettlementPendingError
 	require.ErrorAs(t, err, &pending)
 	assert.Equal(t, first.ID, pending.ChallengeID)
 	assert.Empty(t, pending.TransactionHash)
 	assert.Len(t, zoneRPC.sent, 1)
+}
+
+// A retry the Zone cannot pay, such as a pull-only one, is not paid on
+// Tempo either while a withdrawal for other terms to its recipient is
+// unresolved, unless it comes from another known origin.
+func TestZoneOtherTermsHeldBackWhenRetryCannotPayFromZone(t *testing.T) {
+	t.Parallel()
+	method, zoneRPC, _, first := zonePendingFirst(t, "https://api.example.com")
+	pull := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "pull", func(p *tempo.ChargeRequestParams) {
+		p.Amount = "2"
+		p.SupportedModes = []tempo.ChargeMode{tempo.ChargeModePull}
+	})
+	noZone := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "no-zone", func(p *tempo.ChargeRequestParams) {
+		p.Amount = "2"
+		p.Zones = nil
+	})
+	for _, challenge := range []*mpp.Challenge{pull, noZone} {
+		_, err := method.CreateCredential(paymentctx.WithOrigin(context.Background(), "https://api.example.com"), challenge)
+		var pending *ZoneSettlementPendingError
+		require.ErrorAs(t, err, &pending)
+		assert.Equal(t, first.ID, pending.ChallengeID)
+	}
+	assert.Len(t, zoneRPC.sent, 1)
+
+	_, err := method.CreateCredential(paymentctx.WithOrigin(context.Background(), "https://other.example"), pull)
+	var pending *ZoneSettlementPendingError
+	assert.False(t, errors.As(err, &pending))
 }
 
 // A retry that spells the recipient another way ParseChargeRequest accepts

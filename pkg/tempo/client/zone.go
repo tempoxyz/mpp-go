@@ -400,16 +400,8 @@ func resolveZone(config *Zone, signer *temposigner.Signer, accessKey bool) (*zon
 }
 
 // paysFromZone is paysFromZoneFrom asked before the call's origin is known,
-// as AddsFee asks it: a challenge that only a withdrawal for other terms holds
-// back pays nothing new, so it reports false, and the client's spending
-// approval runs while an offer is selected, where a refusal moves on to the
-// next offer.
+// as AddsFee asks it.
 func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64) (bool, error) {
-	if m.zone != nil {
-		if _, withdrawal, err := m.findZoneWithdrawal(challenge); withdrawal == nil && err != nil {
-			return false, nil
-		}
-	}
 	return m.paysFromZoneFrom(challenge, request, chainID, "", false)
 }
 
@@ -444,7 +436,7 @@ func (m *Method) paysFromZoneFrom(challenge *mpp.Challenge, request tempo.Charge
 	var withdrawal *zoneWithdrawal
 	var err error
 	if originKnown {
-		_, withdrawal, err = m.findZoneWithdrawalFrom(challenge, origin)
+		withdrawal, err = m.findZoneWithdrawalFrom(challenge, origin)
 	} else {
 		_, withdrawal, err = m.findZoneWithdrawal(challenge)
 	}
@@ -587,10 +579,11 @@ func (m *Method) findZoneWithdrawal(challenge *mpp.Challenge) (string, *zoneWith
 
 // findZoneWithdrawalFrom is findZoneWithdrawal for a call made for challenge
 // from origin ("" when not verified), as claimZoneWithdrawal will look.
-func (m *Method) findZoneWithdrawalFrom(challenge *mpp.Challenge, origin string) (string, *zoneWithdrawal, error) {
+func (m *Method) findZoneWithdrawalFrom(challenge *mpp.Challenge, origin string) (*zoneWithdrawal, error) {
 	m.zoneMu.Lock()
 	defer m.zoneMu.Unlock()
-	return m.findZoneWithdrawalLocked(challenge, zoneWithdrawalKey(challenge), zoneWithdrawalTerms(challenge, m.zone.id), origin, true)
+	_, withdrawal, err := m.findZoneWithdrawalLocked(challenge, zoneWithdrawalKey(challenge), zoneWithdrawalTerms(challenge, m.zone.id), origin, true)
+	return withdrawal, err
 }
 
 // findZoneWithdrawalLocked is findZoneWithdrawal for a call made for
