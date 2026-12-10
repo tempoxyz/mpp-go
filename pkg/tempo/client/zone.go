@@ -524,20 +524,23 @@ func (m *Method) pendingZoneWithdrawal(key string) *zoneWithdrawal {
 // window, or whose credential was returned after its challenge expired, no
 // longer pays other challenges but keeps blocking them (resumable builds the
 // error) until Method.ResetZoneWithdrawal forgets it. A resumable match is
-// preferred over a blocking one.
+// preferred over a blocking one. With no match, a withdrawal for other terms
+// to the same recipient fails the challenge (see
+// otherTermsZoneWithdrawalLocked).
 func (m *Method) findZoneWithdrawal(challenge *mpp.Challenge) (string, *zoneWithdrawal, error) {
 	m.zoneMu.Lock()
 	defer m.zoneMu.Unlock()
-	return m.findZoneWithdrawalLocked(zoneWithdrawalKey(challenge), zoneWithdrawalTerms(challenge, m.zone.id))
+	return m.findZoneWithdrawalLocked(challenge, zoneWithdrawalKey(challenge), zoneWithdrawalTerms(challenge, m.zone.id), "")
 }
 
-// findZoneWithdrawalLocked is findZoneWithdrawal with Method.zoneMu held.
-func (m *Method) findZoneWithdrawalLocked(key, terms string) (string, *zoneWithdrawal, error) {
+// findZoneWithdrawalLocked is findZoneWithdrawal for a call made for
+// challenge from origin, with Method.zoneMu held.
+func (m *Method) findZoneWithdrawalLocked(challenge *mpp.Challenge, key, terms, origin string) (string, *zoneWithdrawal, error) {
 	if withdrawal := m.zoneWithdrawals[key]; withdrawal != nil {
 		return key, withdrawal, nil
 	}
 	if terms == "" {
-		return "", nil, nil
+		return "", nil, m.otherTermsZoneWithdrawalLocked(challenge, terms, origin)
 	}
 	var blocked *zoneWithdrawal
 	var blockedKey string
@@ -563,7 +566,68 @@ func (m *Method) findZoneWithdrawalLocked(key, terms string) (string, *zoneWithd
 	if blocked != nil {
 		return blockedKey, blocked, nil
 	}
-	return "", nil, nil
+	return "", nil, m.otherTermsZoneWithdrawalLocked(challenge, terms, origin)
+}
+
+// otherTermsZoneWithdrawalLocked fails a call made for challenge, whose terms
+// are terms, from origin while a withdrawal for other terms to the same
+// recipient may have paid it: a retry whose challenge changed terms (amount,
+// metadata, digest) is still the same payment, so withdrawing for it could
+// pay the recipient twice, as mpp-rs does. One that another call still waits
+// on before its redemption window ends is another payment in flight, and one
+// issued by another known origin is another payment. One never sent moved
+// nothing, and one whose credential was returned after its challenge expired
+// was already reported. Otherwise it blocks until it produces a credential
+// or Method.ResetZoneWithdrawal forgets it. Only the origin that issued it
+// sees its transaction hash and sender tags. Method.zoneMu must be held.
+func (m *Method) otherTermsZoneWithdrawalLocked(challenge *mpp.Challenge, terms, origin string) error {
+	recipient := zoneRecipient(challenge)
+	if recipient == "" {
+		return nil
+	}
+	var blocked *zoneWithdrawal
+	var blockedKey string
+	for key, withdrawal := range m.zoneWithdrawals {
+		if terms != "" && withdrawal.terms == terms {
+			continue
+		}
+		if !strings.EqualFold(zoneRecipient(withdrawal.challenge), recipient) {
+			continue
+		}
+		if origin != "" && withdrawal.origin != "" && origin != withdrawal.origin {
+			continue
+		}
+		if withdrawal.redeemedLate || (!withdrawal.sent && withdrawal.hash == "" && finished(withdrawal)) {
+			continue
+		}
+		if withdrawal.waiters > 0 && m.redeemable(withdrawal.challenge.Expires) {
+			continue
+		}
+		if blocked == nil || key < blockedKey {
+			blocked, blockedKey = withdrawal, key
+		}
+	}
+	if blocked == nil {
+		return nil
+	}
+	if origin != "" && origin == blocked.origin {
+		return m.blockedZoneWithdrawalError(blocked)
+	}
+	return &ZoneSettlementPendingError{
+		Challenge:   blocked.challenge,
+		ChallengeID: blocked.challenge.ID,
+		ZoneID:      m.zone.id,
+	}
+}
+
+// zoneRecipient returns the recipient challenge's request pays, or "" when
+// it names none.
+func zoneRecipient(challenge *mpp.Challenge) string {
+	if challenge == nil {
+		return ""
+	}
+	recipient, _ := challenge.Request["recipient"].(string)
+	return recipient
 }
 
 // resumable refuses to resume withdrawal for a call made for a challenge from
@@ -672,7 +736,7 @@ func (m *Method) claimZoneWithdrawal(ctx context.Context, challenge *mpp.Challen
 	terms := zoneWithdrawalTerms(challenge, m.zone.id)
 	for {
 		m.zoneMu.Lock()
-		key, withdrawal, err = m.findZoneWithdrawalLocked(own, terms)
+		key, withdrawal, err = m.findZoneWithdrawalLocked(challenge, own, terms, origin)
 		if err != nil {
 			m.zoneMu.Unlock()
 			return nil, "", false, err
