@@ -1,0 +1,102 @@
+package chargeserver
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
+	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
+
+	"github.com/tempoxyz/mpp-go/pkg/tempo"
+)
+
+// As mppx: a proof signed by the source account's own key counts only while
+// the account has no TIP-1107 config commitment, since registering a config
+// retires the root key.
+func TestRootKeyProofNeedsNoConfigCommitment(t *testing.T) {
+	rootSigner, err := temposigner.NewSigner(testPrivateKey)
+	require.NoError(t, err)
+	wantData := getConfigCommitmentSelector + addressToWord(rootSigner.Address())
+
+	for _, tc := range []struct {
+		name   string
+		answer func() (*temporpc.JSONRPCResponse, error)
+		valid  bool
+	}{
+		{
+			name:   "zero commitment",
+			answer: commitmentResult("0x" + strings.Repeat("00", 32)),
+			valid:  true,
+		},
+		{
+			// A chain without the configurable account precompile.
+			name:   "no data",
+			answer: commitmentResult("0x"),
+			valid:  true,
+		},
+		{
+			name:   "nonzero commitment",
+			answer: commitmentResult("0x" + strings.Repeat("00", 31) + "01"),
+		},
+		{
+			name:   "malformed result",
+			answer: commitmentResult("0x1234"),
+		},
+		{
+			name: "rpc error",
+			answer: func() (*temporpc.JSONRPCResponse, error) {
+				return &temporpc.JSONRPCResponse{Error: &temporpc.JSONRPCError{Code: -32000, Message: "unavailable"}}, nil
+			},
+		},
+		{
+			name: "transport error",
+			answer: func() (*temporpc.JSONRPCResponse, error) {
+				return nil, errors.New("connection refused")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			request, err := tempo.NormalizeChargeRequest(tempo.ChargeRequestParams{
+				Amount:    "0",
+				Currency:  testCurrency,
+				Recipient: testRecipient,
+				Decimals:  6,
+				ChainID:   42431,
+			})
+			require.NoError(t, err)
+			rpc := newMockRPC(request)
+			rpc.onCall = func(params ...interface{}) (*temporpc.JSONRPCResponse, error) {
+				call := params[0].(map[string]any)
+				assert.Equal(t, configurableAccountAddress, common.HexToAddress(call["to"].(string)))
+				assert.Equal(t, wantData, call["data"])
+				return tc.answer()
+			}
+			credential, err := newClientMethod(t, rpc, tempo.CredentialTypeProof).
+				CreateCredential(ctx, buildChallenge(t, request))
+			require.NoError(t, err)
+			intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+			require.NoError(t, err)
+
+			_, err = intent.Verify(ctx, credential, request.Map())
+
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "proof signature does not match source")
+			}
+			assert.Len(t, rpc.callRequests, 1)
+		})
+	}
+}
+
+func commitmentResult(value string) func() (*temporpc.JSONRPCResponse, error) {
+	return func() (*temporpc.JSONRPCResponse, error) {
+		return &temporpc.JSONRPCResponse{Result: value}, nil
+	}
+}
