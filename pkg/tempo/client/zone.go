@@ -432,6 +432,31 @@ func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequ
 	return m.settlesBeforeExpiry(challenge.Expires), nil
 }
 
+// AddsFee implements paymentctx.FeeAdder: a new payment of challenge from
+// the configured Zone debits the Zone's withdrawal fee on top of the amount,
+// so the client's spending options (client.WithMaxPayment,
+// client.WithAuthorize) approve the total once the fee is read, just before
+// the withdrawal is sent, as PaymentPolicy does. It makes no network call: a
+// challenge that names no chain may pay from the Zone, as the RPC decides.
+func (m *Method) AddsFee(_ paymentctx.Marker, challenge *mpp.Challenge) bool {
+	if m.zone == nil || challenge == nil || challenge.Method != tempo.MethodName || challenge.Intent != tempo.IntentCharge {
+		return false
+	}
+	request, err := tempo.ParseChargeRequest(challenge.Request)
+	if err != nil {
+		return false
+	}
+	chainID, err := m.expectedChainID(request)
+	if err != nil {
+		return false
+	}
+	if chainID == 0 {
+		chainID = m.zone.parentChainID
+	}
+	fromZone, err := m.paysFromZone(challenge, request, chainID)
+	return err == nil && fromZone
+}
+
 // settlesBeforeExpiry reports whether a Zone withdrawal can be sent and
 // waited on for the whole settlement timeout before expires.
 func (m *Method) settlesBeforeExpiry(expires string) bool {
