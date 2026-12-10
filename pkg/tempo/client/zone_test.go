@@ -1594,7 +1594,7 @@ func TestZoneOtherTermsExpiringSoonFromAnotherOriginPaysOnTempo(t *testing.T) {
 	assert.True(t, method.CanHandleChallenge(other))
 	request, err := tempo.ParseChargeRequest(other.Request)
 	require.NoError(t, err)
-	paysFromZone, err := method.paysFromZone(other, request, method.zone.parentChainID, "https://other.example", true)
+	paysFromZone, err := method.paysFromZoneFrom(other, request, method.zone.parentChainID, "https://other.example", true)
 	require.NoError(t, err)
 	assert.False(t, paysFromZone)
 

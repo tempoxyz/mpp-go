@@ -399,7 +399,21 @@ func resolveZone(config *Zone, signer *temposigner.Signer, accessKey bool) (*zon
 	return resolved, nil
 }
 
-// paysFromZone reports whether to pay a nonzero charge from the configured
+// paysFromZone is paysFromZoneFrom asked before the call's origin is known,
+// as AddsFee asks it: a challenge that only a withdrawal for other terms holds
+// back pays nothing new, so it reports false, and the client's spending
+// approval runs while an offer is selected, where a refusal moves on to the
+// next offer.
+func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64) (bool, error) {
+	if m.zone != nil {
+		if _, withdrawal, err := m.findZoneWithdrawal(challenge); withdrawal == nil && err != nil {
+			return false, nil
+		}
+	}
+	return m.paysFromZoneFrom(challenge, request, chainID, "", false)
+}
+
+// paysFromZoneFrom reports whether to pay a nonzero charge from the configured
 // Zone: the challenge is on the Zone's parent chain, allows push payments,
 // accepts the Zone and has no splits; Config.CredentialType asks for no other
 // mode; and a new withdrawal can settle before the challenge expires, since an
@@ -412,7 +426,7 @@ func resolveZone(config *Zone, signer *temposigner.Signer, accessKey bool) (*zon
 // an expired challenge fails with mpp.ErrPaymentExpired before anything is
 // paid: its server refuses any credential for it, so a payment on Tempo would
 // be lost.
-func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64, origin string, originKnown bool) (bool, error) {
+func (m *Method) paysFromZoneFrom(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64, origin string, originKnown bool) (bool, error) {
 	if m.zone == nil || request.Amount == "0" || m.zone.parentChainID != chainID {
 		return false, nil
 	}
@@ -464,14 +478,8 @@ func (m *Method) AddsFee(_ paymentctx.Marker, challenge *mpp.Challenge) bool {
 	if chainID == 0 {
 		chainID = m.zone.parentChainID
 	}
-	fromZone, err := m.paysFromZone(challenge, request, chainID, "", false)
-	if err != nil || !fromZone {
-		return false
-	}
-	// A challenge a withdrawal for other terms holds back pays nothing, so
-	// its approval runs up front, where a refusal moves on to the next offer.
-	_, _, err = m.findZoneWithdrawal(challenge)
-	return err == nil
+	fromZone, err := m.paysFromZone(challenge, request, chainID)
+	return err == nil && fromZone
 }
 
 // settlesBeforeExpiry reports whether a Zone withdrawal can be sent and
@@ -1330,7 +1338,7 @@ func (m *Method) requestZoneWithdrawal(ctx context.Context, challenge *mpp.Chall
 	hash := crypto.Keccak256Hash(common.FromHex(serialized)).Hex()
 
 	// Preparation made RPCs, and may have waited for the nonce lock, after
-	// paysFromZone checked the expiry: check it again, so a withdrawal that
+	// paysFromZoneFrom checked the expiry: check it again, so a withdrawal that
 	// can no longer settle before the challenge expires is never sent.
 	if !m.settlesBeforeExpiry(challenge.Expires) {
 		return sentZoneWithdrawal{}, "", false, fmt.Errorf("%w: challenge %q expires at %s, and a withdrawal needs more than %s",
