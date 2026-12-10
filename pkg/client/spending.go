@@ -112,7 +112,11 @@ func WithMaxPayment(limits ...AssetLimit) Option {
 }
 
 // WithAuthorize sets a hook that approves each payment, after WithMaxPayment
-// and before a Credential is created. See AuthorizeFunc.
+// and before a Credential is created. See AuthorizeFunc. The Transport runs it
+// while it selects an offer, so a refused offer is skipped for the next,
+// except for a payment that adds a fee (a Tempo Zone withdrawal): the method
+// runs it with the fee just before paying, and a refusal then fails the
+// request, as mppx's authorize does for the selected offer.
 func WithAuthorize(fn AuthorizeFunc) Option {
 	return func(c *Client) {
 		c.spending.authorize = fn
