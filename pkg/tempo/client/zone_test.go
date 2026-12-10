@@ -1590,10 +1590,11 @@ func TestZoneOtherTermsExpiringSoonFromAnotherOriginPaysOnTempo(t *testing.T) {
 	method, zoneRPC, _, first := zonePendingFirst(t, "https://api.example.com")
 	other := zoneTermsChallenge(t, time.Now().Add(5*time.Second), "second", func(p *tempo.ChargeRequestParams) { p.Amount = "2" })
 	assert.False(t, method.ResumesPayment(paymentctx.Marker{}, other))
+	assert.False(t, method.AddsFee(paymentctx.Marker{}, other))
 	assert.True(t, method.CanHandleChallenge(other))
 	request, err := tempo.ParseChargeRequest(other.Request)
 	require.NoError(t, err)
-	paysFromZone, err := method.paysFromZone(other, request, method.zone.parentChainID, "https://other.example")
+	paysFromZone, err := method.paysFromZone(other, request, method.zone.parentChainID, "https://other.example", true)
 	require.NoError(t, err)
 	assert.False(t, paysFromZone)
 
@@ -2405,4 +2406,47 @@ func TestZoneSharedPendingErrorKeepsOriginRedaction(t *testing.T) {
 			assert.Len(t, zoneRPC.sent, 1)
 		})
 	}
+}
+
+// AddsFee reports a challenge the method pays from its Zone, whose
+// withdrawal fee adds to the amount, without any RPC call, and not one it
+// pays on Tempo.
+func TestZoneAddsFee(t *testing.T) {
+	t.Parallel()
+	zoneRPC := &zoneTestRPC{mode: "ok"}
+	method, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, nil)
+	assert.True(t, method.AddsFee(paymentctx.Marker{}, zoneChallenge(t, nil)))
+	assert.True(t, method.AddsFee(paymentctx.Marker{}, zoneChallenge(t, func(p *tempo.ChargeRequestParams) { p.ChainID = 0 })))
+	assert.False(t, method.AddsFee(paymentctx.Marker{}, zoneChallenge(t, func(p *tempo.ChargeRequestParams) { p.Zones = nil })))
+
+	plain, err := New(Config{PrivateKey: testPrivateKey, RPC: &zoneTestTempoRPC{}, PaymentPolicy: allowAll})
+	require.NoError(t, err)
+	assert.False(t, plain.AddsFee(paymentctx.Marker{}, zoneChallenge(t, nil)))
+	assert.Zero(t, zoneRPC.callCount())
+}
+
+// The client's spending approval runs with the withdrawal fee read just
+// before the withdrawal is sent; a refusal sends nothing.
+func TestZoneSpendingApprovalGetsWithdrawalFee(t *testing.T) {
+	t.Parallel()
+	zoneRPC := &zoneTestRPC{mode: "ok"}
+	method, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, nil)
+	challenge := zoneChallenge(t, nil)
+	refused := errors.New("refused")
+	var got *big.Int
+	ctx := paymentctx.WithAuthorize(context.Background(), func(_ context.Context, fee *big.Int) error {
+		got = fee
+		return refused
+	})
+	_, err := method.CreateCredential(ctx, challenge)
+	require.ErrorIs(t, err, refused)
+	require.NotNil(t, got)
+	assert.Equal(t, int64(zoneTestFee), got.Int64())
+	assert.Empty(t, zoneRPC.sent)
+	assert.Nil(t, method.pendingZoneWithdrawal(zoneWithdrawalKey(challenge)))
+
+	ctx = paymentctx.WithAuthorize(context.Background(), func(context.Context, *big.Int) error { return nil })
+	_, err = method.CreateCredential(ctx, challenge)
+	require.NoError(t, err)
+	assert.Len(t, zoneRPC.sent, 1)
 }

@@ -229,7 +229,7 @@ func (m *authorizingTestMethod) ResumesPayment(paymentctx.Marker, *mpp.Challenge
 }
 func (m *authorizingTestMethod) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
 	if !m.resume {
-		if err := paymentctx.Authorize(ctx); err != nil {
+		if err := paymentctx.Authorize(ctx, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -383,7 +383,7 @@ func (renewingTestMethod) ResumesPayment(paymentctx.Marker, *mpp.Challenge) bool
 	return true
 }
 func (renewingTestMethod) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
-	if err := paymentctx.Authorize(ctx); err != nil {
+	if err := paymentctx.Authorize(ctx, nil); err != nil {
 		return nil, err
 	}
 	return challenge.NewCredential(map[string]any{}), nil
@@ -591,4 +591,142 @@ func TestSameJSONComparesWireForm(t *testing.T) {
 	assert.False(t, sameJSON(map[string]any{"zoneId": int64(7)}, map[string]any{"zoneId": json.Number("8")}))
 	assert.False(t, sameJSON(map[string]any{"zoneId": "7"}, map[string]any{"zoneId": json.Number("7")}))
 	assert.False(t, sameJSON(map[string]any{"bad": func() {}}, map[string]any{}))
+}
+
+// feeAddingTestMethod debits fee on top of a Challenge's amount for a new
+// payment, as the Tempo client's Zone withdrawals do: it runs the client's
+// spending approval itself, with the fee, just before it pays.
+type feeAddingTestMethod struct {
+	fee    *big.Int
+	resume bool
+	calls  int
+	paid   int
+}
+
+func (*feeAddingTestMethod) Name() string   { return "tempo" }
+func (*feeAddingTestMethod) Intent() string { return "charge" }
+func (m *feeAddingTestMethod) ResumesPayment(paymentctx.Marker, *mpp.Challenge) bool {
+	return m.resume
+}
+func (m *feeAddingTestMethod) AddsFee(paymentctx.Marker, *mpp.Challenge) bool { return true }
+func (m *feeAddingTestMethod) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	m.calls++
+	if !m.resume {
+		if err := paymentctx.Authorize(ctx, m.fee); err != nil {
+			return nil, err
+		}
+	}
+	m.paid++
+	return challenge.NewCredential(map[string]any{}), nil
+}
+
+// A method's fee on top of the amount counts toward WithMaxPayment and the
+// WithAuthorize hook sees the total, checked when the method pays.
+func TestTransportSpendingCountsPaymentFee(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	tests := []struct {
+		name    string
+		limit   int64
+		fee     *big.Int
+		refused bool
+	}{
+		{name: "amount plus fee over limit", limit: 1049, fee: big.NewInt(50), refused: true},
+		{name: "amount plus fee at limit", limit: 1050, fee: big.NewInt(50)},
+		{name: "zero fee", limit: 1000, fee: big.NewInt(0)},
+		{name: "no fee", limit: 1000},
+		{name: "negative fee", limit: 1000, fee: big.NewInt(-1), refused: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			method := &feeAddingTestMethod{fee: tt.fee}
+			var authorized *big.Int
+			transport, err := NewHTTPTransport([]Method{method}, inner,
+				WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(tt.limit)}),
+				WithAuthorize(func(_ context.Context, r Requirement, _ *mpp.Challenge) error {
+					authorized = r.Amount
+					return nil
+				}))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+			require.NoError(t, err)
+			resp, err := transport.RoundTrip(req)
+			if tt.refused {
+				require.Error(t, err)
+				assert.Zero(t, method.paid, "nothing is paid")
+				assert.Nil(t, authorized)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, 1, method.paid)
+			want := big.NewInt(1000)
+			if tt.fee != nil {
+				want.Add(want, tt.fee)
+			}
+			require.NotNil(t, authorized)
+			assert.Equal(t, 0, authorized.Cmp(want))
+		})
+	}
+	method := &feeAddingTestMethod{fee: big.NewInt(50)}
+	transport, err := NewHTTPTransport([]Method{method}, inner,
+		WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(1049)}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	_, err = transport.RoundTrip(req)
+	require.ErrorIs(t, err, ErrPaymentLimitExceeded)
+}
+
+// An offer whose amount alone is over the limit is refused while offers are
+// selected, before the method is asked to pay or read any fee.
+func TestTransportSpendingRefusesAmountBeforeFee(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	method := &feeAddingTestMethod{fee: big.NewInt(50)}
+	transport, err := NewHTTPTransport([]Method{method}, inner,
+		WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(999)}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	_, err = transport.RoundTrip(req)
+	require.ErrorIs(t, err, ErrPaymentLimitExceeded)
+	assert.Zero(t, method.calls)
+}
+
+// An OnChallenge hook's own Credential pays no fee the method would add, so
+// only its amount is approved; a resumed payment is not approved again.
+func TestTransportSpendingPaymentFeeHookAndResume(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	limits := WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(1000)})
+	var authorized *big.Int
+	hook := WithAuthorize(func(_ context.Context, r Requirement, _ *mpp.Challenge) error {
+		authorized = r.Amount
+		return nil
+	})
+
+	method := &feeAddingTestMethod{fee: big.NewInt(50)}
+	transport, err := NewHTTPTransport([]Method{method}, inner, limits, hook,
+		WithOnChallenge(func(_ context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			return challenge.NewCredential(map[string]any{}), nil
+		}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Zero(t, method.calls)
+	require.NotNil(t, authorized)
+	assert.Equal(t, int64(1000), authorized.Int64())
+
+	authorized = nil
+	resumed := &feeAddingTestMethod{fee: big.NewInt(50), resume: true}
+	transport, err = NewHTTPTransport([]Method{resumed}, inner, limits, hook)
+	require.NoError(t, err)
+	req, err = http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err = transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 1, resumed.paid)
+	assert.Nil(t, authorized)
 }

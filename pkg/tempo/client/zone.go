@@ -407,10 +407,12 @@ func resolveZone(config *Zone, signer *temposigner.Signer, accessKey bool) (*zon
 // outstanding withdrawal pays always resumes it, or fails with the error
 // resumable returns for it, and so does one a withdrawal for other terms
 // holds back for a call from origin, the call's verified origin ("" when
-// none), as claimZoneWithdrawal sees it. With nothing outstanding, an expired
-// challenge fails with mpp.ErrPaymentExpired before anything is paid: its
-// server refuses any credential for it, so a payment on Tempo would be lost.
-func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64, origin string) (bool, error) {
+// none), as claimZoneWithdrawal sees it; originKnown is false when the call's
+// origin is not known yet (see findZoneWithdrawal). With nothing outstanding,
+// an expired challenge fails with mpp.ErrPaymentExpired before anything is
+// paid: its server refuses any credential for it, so a payment on Tempo would
+// be lost.
+func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64, origin string, originKnown bool) (bool, error) {
 	if m.zone == nil || request.Amount == "0" || m.zone.parentChainID != chainID {
 		return false, nil
 	}
@@ -425,13 +427,45 @@ func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequ
 		len(request.MethodDetails.Splits) > 0 {
 		return false, nil
 	}
-	if _, withdrawal, err := m.findZoneWithdrawalFrom(challenge, origin); withdrawal != nil || err != nil {
+	var withdrawal *zoneWithdrawal
+	var err error
+	if originKnown {
+		_, withdrawal, err = m.findZoneWithdrawalFrom(challenge, origin)
+	} else {
+		_, withdrawal, err = m.findZoneWithdrawal(challenge)
+	}
+	if withdrawal != nil || err != nil {
 		return true, nil
 	}
 	if m.expired(challenge.Expires) {
 		return false, mpp.ErrPaymentExpired(challenge.Expires)
 	}
 	return m.settlesBeforeExpiry(challenge.Expires), nil
+}
+
+// AddsFee implements paymentctx.FeeAdder: a new payment of challenge from
+// the configured Zone debits the Zone's withdrawal fee on top of the amount,
+// so the client's spending options (client.WithMaxPayment,
+// client.WithAuthorize) approve the total once the fee is read, just before
+// the withdrawal is sent, as PaymentPolicy does. It makes no network call: a
+// challenge that names no chain may pay from the Zone, as the RPC decides.
+func (m *Method) AddsFee(_ paymentctx.Marker, challenge *mpp.Challenge) bool {
+	if m.zone == nil || challenge == nil || challenge.Method != tempo.MethodName || challenge.Intent != tempo.IntentCharge {
+		return false
+	}
+	request, err := tempo.ParseChargeRequest(challenge.Request)
+	if err != nil {
+		return false
+	}
+	chainID, err := m.expectedChainID(request)
+	if err != nil {
+		return false
+	}
+	if chainID == 0 {
+		chainID = m.zone.parentChainID
+	}
+	fromZone, err := m.paysFromZone(challenge, request, chainID, "", false)
+	return err == nil && fromZone
 }
 
 // settlesBeforeExpiry reports whether a Zone withdrawal can be sent and

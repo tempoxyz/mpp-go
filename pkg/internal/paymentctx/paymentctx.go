@@ -6,6 +6,7 @@ package paymentctx
 import (
 	"context"
 	"errors"
+	"math/big"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
@@ -70,22 +71,24 @@ type authorizeKey struct{}
 
 // WithAuthorize returns ctx carrying fn, the client's spending approval for
 // the Challenge being paid, which a method that implements Authorizer calls
-// itself just before it makes a new payment. A nil fn hides any approval ctx
-// already carries, so a payment made with a context derived from another
-// payment's never runs that payment's approval.
-func WithAuthorize(ctx context.Context, fn func(context.Context) error) context.Context {
+// itself just before it makes a new payment, with any fee that payment adds
+// to the amount. A nil fn hides any approval ctx already carries, so a
+// payment made with a context derived from another payment's never runs that
+// payment's approval.
+func WithAuthorize(ctx context.Context, fn func(context.Context, *big.Int) error) context.Context {
 	if fn == nil && ctx.Value(authorizeKey{}) == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, authorizeKey{}, fn)
 }
 
-// Authorize runs the approval WithAuthorize set on ctx, and returns nil when
-// there is none. The approval gets ctx without itself, so a payment it makes
-// in turn is not approved by it.
-func Authorize(ctx context.Context) error {
-	if fn, ok := ctx.Value(authorizeKey{}).(func(context.Context) error); ok && fn != nil {
-		return fn(WithAuthorize(ctx, nil))
+// Authorize runs the approval WithAuthorize set on ctx for a payment that
+// debits fee on top of the Challenge's amount (nil when it adds none), and
+// returns nil when there is none. The approval gets ctx without itself, so a
+// payment it makes in turn is not approved by it.
+func Authorize(ctx context.Context, fee *big.Int) error {
+	if fn, ok := ctx.Value(authorizeKey{}).(func(context.Context, *big.Int) error); ok && fn != nil {
+		return fn(WithAuthorize(ctx, nil), fee)
 	}
 	return nil
 }
@@ -98,6 +101,19 @@ func Authorize(ctx context.Context) error {
 // created; for any other Challenge it runs the approval itself first.
 type Authorizer interface {
 	ResumesPayment(Marker, *mpp.Challenge) bool
+}
+
+// FeeAdder is implemented by a payment method that debits more than a
+// Challenge's amount, in the Challenge's currency, for some payments: the
+// Tempo client's Zone withdrawals add the Zone's withdrawal fee. For a new
+// payment AddsFee reports may add a fee, the client checks only the amount
+// while it selects an offer, and leaves its spending approval, with the fee
+// read just before paying, to the method (Authorize), as mppx checks a Zone
+// withdrawal's fee only when it is about to be sent.
+type FeeAdder interface {
+	// AddsFee reports, without network calls, whether a new payment of
+	// challenge may debit a fee on top of its amount.
+	AddsFee(Marker, *mpp.Challenge) bool
 }
 
 // Marker keeps Authorizer to methods in this module.
