@@ -405,10 +405,12 @@ func resolveZone(config *Zone, signer *temposigner.Signer, accessKey bool) (*zon
 // mode; and a new withdrawal can settle before the challenge expires, since an
 // expired challenge would invite another payment. A challenge whose terms an
 // outstanding withdrawal pays always resumes it, or fails with the error
-// resumable returns for it. With nothing outstanding, an expired
+// resumable returns for it, and so does one a withdrawal for other terms
+// holds back for a call from origin, the call's verified origin ("" when
+// none), as claimZoneWithdrawal sees it. With nothing outstanding, an expired
 // challenge fails with mpp.ErrPaymentExpired before anything is paid: its
 // server refuses any credential for it, so a payment on Tempo would be lost.
-func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64) (bool, error) {
+func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64, origin string) (bool, error) {
 	if m.zone == nil || request.Amount == "0" || m.zone.parentChainID != chainID {
 		return false, nil
 	}
@@ -423,7 +425,7 @@ func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequ
 		len(request.MethodDetails.Splits) > 0 {
 		return false, nil
 	}
-	if _, withdrawal, err := m.findZoneWithdrawal(challenge); withdrawal != nil || err != nil {
+	if _, withdrawal, err := m.findZoneWithdrawalFrom(challenge, origin); withdrawal != nil || err != nil {
 		return true, nil
 	}
 	if m.expired(challenge.Expires) {
@@ -526,21 +528,32 @@ func (m *Method) pendingZoneWithdrawal(key string) *zoneWithdrawal {
 // error) until Method.ResetZoneWithdrawal forgets it. A resumable match is
 // preferred over a blocking one. With no match, a withdrawal for other terms
 // to the same recipient fails the challenge (see
-// otherTermsZoneWithdrawalLocked).
+// otherTermsZoneWithdrawalLocked). It is asked before the caller's origin is
+// known, so such a withdrawal fails the challenge only when it would for a
+// call from any origin; findZoneWithdrawalFrom also knows the origin.
 func (m *Method) findZoneWithdrawal(challenge *mpp.Challenge) (string, *zoneWithdrawal, error) {
 	m.zoneMu.Lock()
 	defer m.zoneMu.Unlock()
-	return m.findZoneWithdrawalLocked(challenge, zoneWithdrawalKey(challenge), zoneWithdrawalTerms(challenge, m.zone.id), "")
+	return m.findZoneWithdrawalLocked(challenge, zoneWithdrawalKey(challenge), zoneWithdrawalTerms(challenge, m.zone.id), "", false)
+}
+
+// findZoneWithdrawalFrom is findZoneWithdrawal for a call made for challenge
+// from origin ("" when not verified), as claimZoneWithdrawal will look.
+func (m *Method) findZoneWithdrawalFrom(challenge *mpp.Challenge, origin string) (string, *zoneWithdrawal, error) {
+	m.zoneMu.Lock()
+	defer m.zoneMu.Unlock()
+	return m.findZoneWithdrawalLocked(challenge, zoneWithdrawalKey(challenge), zoneWithdrawalTerms(challenge, m.zone.id), origin, true)
 }
 
 // findZoneWithdrawalLocked is findZoneWithdrawal for a call made for
-// challenge from origin, with Method.zoneMu held.
-func (m *Method) findZoneWithdrawalLocked(challenge *mpp.Challenge, key, terms, origin string) (string, *zoneWithdrawal, error) {
+// challenge from origin, with Method.zoneMu held. originKnown is false when
+// the call's origin is not known yet.
+func (m *Method) findZoneWithdrawalLocked(challenge *mpp.Challenge, key, terms, origin string, originKnown bool) (string, *zoneWithdrawal, error) {
 	if withdrawal := m.zoneWithdrawals[key]; withdrawal != nil {
 		return key, withdrawal, nil
 	}
 	if terms == "" {
-		return "", nil, m.otherTermsZoneWithdrawalLocked(challenge, terms, origin)
+		return "", nil, m.otherTermsZoneWithdrawalLocked(challenge, terms, origin, originKnown)
 	}
 	var blocked *zoneWithdrawal
 	var blockedKey string
@@ -566,7 +579,7 @@ func (m *Method) findZoneWithdrawalLocked(challenge *mpp.Challenge, key, terms, 
 	if blocked != nil {
 		return blockedKey, blocked, nil
 	}
-	return "", nil, m.otherTermsZoneWithdrawalLocked(challenge, terms, origin)
+	return "", nil, m.otherTermsZoneWithdrawalLocked(challenge, terms, origin, originKnown)
 }
 
 // otherTermsZoneWithdrawalLocked fails a call made for challenge, whose terms
@@ -579,8 +592,10 @@ func (m *Method) findZoneWithdrawalLocked(challenge *mpp.Challenge, key, terms, 
 // nothing, and one whose credential was returned after its challenge expired
 // was already reported. Otherwise it blocks until it produces a credential
 // or Method.ResetZoneWithdrawal forgets it. Only the origin that issued it
-// sees its transaction hash and sender tags. Method.zoneMu must be held.
-func (m *Method) otherTermsZoneWithdrawalLocked(challenge *mpp.Challenge, terms, origin string) error {
+// sees its transaction hash and sender tags. When originKnown is false, the
+// call's origin is not known yet, so only a withdrawal with no origin, which
+// fails a call from any origin, counts. Method.zoneMu must be held.
+func (m *Method) otherTermsZoneWithdrawalLocked(challenge *mpp.Challenge, terms, origin string, originKnown bool) error {
 	recipient := zoneRecipient(challenge)
 	if recipient == "" {
 		return nil
@@ -591,7 +606,10 @@ func (m *Method) otherTermsZoneWithdrawalLocked(challenge *mpp.Challenge, terms,
 		if terms != "" && withdrawal.terms == terms {
 			continue
 		}
-		if !strings.EqualFold(zoneRecipient(withdrawal.challenge), recipient) {
+		if zoneRecipient(withdrawal.challenge) != recipient {
+			continue
+		}
+		if !originKnown && withdrawal.origin != "" {
 			continue
 		}
 		if origin != "" && withdrawal.origin != "" && origin != withdrawal.origin {
@@ -620,14 +638,18 @@ func (m *Method) otherTermsZoneWithdrawalLocked(challenge *mpp.Challenge, terms,
 	}
 }
 
-// zoneRecipient returns the recipient challenge's request pays, or "" when
-// it names none.
+// zoneRecipient returns the address challenge's request pays, in one
+// spelling for every form tempo.ParseChargeRequest accepts, or "" when it
+// names none.
 func zoneRecipient(challenge *mpp.Challenge) string {
 	if challenge == nil {
 		return ""
 	}
 	recipient, _ := challenge.Request["recipient"].(string)
-	return recipient
+	if !common.IsHexAddress(recipient) {
+		return ""
+	}
+	return common.HexToAddress(recipient).Hex()
 }
 
 // resumable refuses to resume withdrawal for a call made for a challenge from
@@ -736,7 +758,7 @@ func (m *Method) claimZoneWithdrawal(ctx context.Context, challenge *mpp.Challen
 	terms := zoneWithdrawalTerms(challenge, m.zone.id)
 	for {
 		m.zoneMu.Lock()
-		key, withdrawal, err = m.findZoneWithdrawalLocked(challenge, own, terms, origin)
+		key, withdrawal, err = m.findZoneWithdrawalLocked(challenge, own, terms, origin, true)
 		if err != nil {
 			m.zoneMu.Unlock()
 			return nil, "", false, err

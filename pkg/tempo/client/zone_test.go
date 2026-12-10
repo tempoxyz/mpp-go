@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"strings"
 	"sync"
@@ -1561,7 +1562,9 @@ func TestZoneChallengeWithOtherAmountFailsClosedWhileWithdrawalIsUnresolved(t *t
 			t.Parallel()
 			method, zoneRPC, _, first := zonePendingFirst(t, "https://api.example.com")
 			other := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "second", func(p *tempo.ChargeRequestParams) { p.Amount = "2" })
-			require.True(t, method.ResumesPayment(paymentctx.Marker{}, other))
+			// Without the call's origin, a withdrawal from a known origin
+			// holds back nothing, so the spending approval runs up front.
+			require.False(t, method.ResumesPayment(paymentctx.Marker{}, other))
 
 			_, err := method.CreateCredential(paymentctx.WithOrigin(context.Background(), origin), other)
 			var pending *ZoneSettlementPendingError
@@ -1576,6 +1579,69 @@ func TestZoneChallengeWithOtherAmountFailsClosedWhileWithdrawalIsUnresolved(t *t
 			assert.Len(t, zoneRPC.sent, 1)
 		})
 	}
+}
+
+// Whether a withdrawal holds back other terms depends on the call's origin,
+// so a short-lived challenge for other terms from another known origin is
+// paid on Tempo, as with nothing outstanding, instead of being sent to the
+// Zone and failing there. From the withdrawal's own origin it is held back.
+func TestZoneOtherTermsExpiringSoonFromAnotherOriginPaysOnTempo(t *testing.T) {
+	t.Parallel()
+	method, zoneRPC, _, first := zonePendingFirst(t, "https://api.example.com")
+	other := zoneTermsChallenge(t, time.Now().Add(5*time.Second), "second", func(p *tempo.ChargeRequestParams) { p.Amount = "2" })
+	assert.False(t, method.ResumesPayment(paymentctx.Marker{}, other))
+	assert.True(t, method.CanHandleChallenge(other))
+	request, err := tempo.ParseChargeRequest(other.Request)
+	require.NoError(t, err)
+	paysFromZone, err := method.paysFromZone(other, request, method.zone.parentChainID, "https://other.example")
+	require.NoError(t, err)
+	assert.False(t, paysFromZone)
+
+	_, err = method.CreateCredential(paymentctx.WithOrigin(context.Background(), "https://other.example"), other)
+	assert.NotErrorIs(t, err, ErrZoneChallengeExpiresTooSoon)
+	var pending *ZoneSettlementPendingError
+	assert.False(t, errors.As(err, &pending))
+	assert.Len(t, zoneRPC.sent, 1)
+
+	_, err = method.CreateCredential(paymentctx.WithOrigin(context.Background(), "https://api.example.com"), other)
+	require.ErrorAs(t, err, &pending)
+	assert.Equal(t, first.ID, pending.ChallengeID)
+	assert.Len(t, zoneRPC.sent, 1)
+}
+
+// A withdrawal with no origin, such as one paid over MCP, holds back other
+// terms from every origin, so the probes report it before the origin is known.
+func TestZoneOriginlessWithdrawalHoldsBackOtherTermsForEveryOrigin(t *testing.T) {
+	t.Parallel()
+	method, zoneRPC, _, first := zonePendingFirst(t, "")
+	other := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "second", func(p *tempo.ChargeRequestParams) { p.Amount = "2" })
+	assert.True(t, method.ResumesPayment(paymentctx.Marker{}, other))
+	_, err := method.CreateCredential(paymentctx.WithOrigin(context.Background(), "https://other.example"), other)
+	var pending *ZoneSettlementPendingError
+	require.ErrorAs(t, err, &pending)
+	assert.Equal(t, first.ID, pending.ChallengeID)
+	assert.Empty(t, pending.TransactionHash)
+	assert.Len(t, zoneRPC.sent, 1)
+}
+
+// A retry that spells the recipient another way ParseChargeRequest accepts
+// (here without the 0x prefix) names the same recipient.
+func TestZoneOtherTermsHeldBackForRecipientInAnotherSpelling(t *testing.T) {
+	t.Parallel()
+	method, zoneRPC, _, first := zonePendingFirst(t, "https://api.example.com")
+	template := zoneTermsChallenge(t, time.Now().Add(6*time.Minute), "second", func(p *tempo.ChargeRequestParams) { p.Amount = "2" })
+	request := maps.Clone(template.Request)
+	request["recipient"] = strings.ToUpper(strings.TrimPrefix(testRecipient, "0x"))
+	other := mpptest.NewChallenge("secret-key", testRealm, tempo.MethodName, tempo.IntentCharge, request,
+		mpp.WithExpires(template.Expires), mpp.WithMeta(map[string]string{"_mppx_nonce": "second", "_mppx_scope": "GET /paid"}))
+	_, err := tempo.ParseChargeRequest(other.Request)
+	require.NoError(t, err)
+
+	_, err = method.CreateCredential(paymentctx.WithOrigin(context.Background(), "https://api.example.com"), other)
+	var pending *ZoneSettlementPendingError
+	require.ErrorAs(t, err, &pending)
+	assert.Equal(t, first.ID, pending.ChallengeID)
+	assert.Len(t, zoneRPC.sent, 1)
 }
 
 // Other terms from another known origin, or to another recipient, are

@@ -492,7 +492,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 			Source: tempo.ProofSource(chainID, m.account()),
 		}, nil
 	}
-	fromZone, err := m.paysFromZone(challenge, request, chainID)
+	fromZone, err := m.paysFromZone(challenge, request, chainID, zoneOrigin(paymentctx.Origin(ctx)))
 	if err != nil {
 		return nil, err
 	}
