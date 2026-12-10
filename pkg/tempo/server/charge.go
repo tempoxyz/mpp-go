@@ -857,9 +857,13 @@ func (i *Intent) validateProof(
 	if strings.EqualFold(proofSigner.Hex(), source.address) {
 		// As mppx: the source's own key counts only while the account has no
 		// TIP-1107 config commitment, since registering a config retires the
-		// root key. A failed read is never taken to be zero.
+		// root key. A failed read is never taken to be zero, and is reported
+		// as a failed read rather than as a bad signature.
 		retired, err := hasConfigCommitment(ctx, validated.rpc, proofSigner)
-		if err != nil || retired {
+		if err != nil {
+			return mpp.ErrVerificationFailed("failed to fetch config commitment")
+		}
+		if retired {
 			return mpp.ErrInvalidPayload("proof signature does not match source")
 		}
 	} else {

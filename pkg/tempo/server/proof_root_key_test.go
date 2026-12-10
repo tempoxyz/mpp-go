@@ -27,6 +27,8 @@ func TestRootKeyProofNeedsNoConfigCommitment(t *testing.T) {
 		name   string
 		answer func() (*temporpc.JSONRPCResponse, error)
 		valid  bool
+		// wantErr is the rejection when not valid.
+		wantErr string
 	}{
 		{
 			name:   "zero commitment",
@@ -40,24 +42,28 @@ func TestRootKeyProofNeedsNoConfigCommitment(t *testing.T) {
 			valid:  true,
 		},
 		{
-			name:   "nonzero commitment",
-			answer: commitmentResult("0x" + strings.Repeat("00", 31) + "01"),
+			name:    "nonzero commitment",
+			answer:  commitmentResult("0x" + strings.Repeat("00", 31) + "01"),
+			wantErr: "proof signature does not match source",
 		},
 		{
-			name:   "malformed result",
-			answer: commitmentResult("0x1234"),
+			name:    "malformed result",
+			answer:  commitmentResult("0x1234"),
+			wantErr: "failed to fetch config commitment",
 		},
 		{
 			name: "rpc error",
 			answer: func() (*temporpc.JSONRPCResponse, error) {
 				return &temporpc.JSONRPCResponse{Error: &temporpc.JSONRPCError{Code: -32000, Message: "unavailable"}}, nil
 			},
+			wantErr: "failed to fetch config commitment",
 		},
 		{
 			name: "transport error",
 			answer: func() (*temporpc.JSONRPCResponse, error) {
 				return nil, errors.New("connection refused")
 			},
+			wantErr: "failed to fetch config commitment",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,7 +94,7 @@ func TestRootKeyProofNeedsNoConfigCommitment(t *testing.T) {
 			if tc.valid {
 				require.NoError(t, err)
 			} else {
-				require.ErrorContains(t, err, "proof signature does not match source")
+				require.ErrorContains(t, err, tc.wantErr)
 			}
 			assert.Len(t, rpc.callRequests, 1)
 		})
