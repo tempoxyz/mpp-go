@@ -2305,6 +2305,32 @@ func TestZonePaymentFeeQuotesWithdrawalFee(t *testing.T) {
 	assert.Empty(t, zoneRPC.sent)
 }
 
+// mainnetTempoRPC reports a chain other than the test Zone's parent.
+type mainnetTempoRPC struct{ *zoneTestTempoRPC }
+
+func (mainnetTempoRPC) GetChainID(context.Context) (uint64, error) { return 4217, nil }
+
+// With no chain in the challenge or config, PaymentFee resolves the chain from
+// the RPC, as CreateCredential does, and quotes a Zone fee only when it is the
+// Zone's parent.
+func TestZonePaymentFeeResolvesChainFromRPC(t *testing.T) {
+	t.Parallel()
+	noChain := func(p *tempo.ChargeRequestParams) { p.ChainID = 0 }
+	zoneRPC := &zoneTestRPC{mode: "ok"}
+	method, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, nil)
+	fee, err := method.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, noChain))
+	require.NoError(t, err)
+	require.NotNil(t, fee)
+	assert.Equal(t, int64(zoneTestFee), fee.Int64())
+
+	other, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, func(c *Config) {
+		c.RPC = mainnetTempoRPC{&zoneTestTempoRPC{settled: true}}
+	})
+	fee, err = other.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, noChain))
+	require.NoError(t, err)
+	assert.Nil(t, fee)
+}
+
 // A withdrawal fee that rose above the one the client's spending options
 // approved is refused before signing; one at or below it is paid.
 func TestZoneRefusesWithdrawalFeeAboveSpendingApproval(t *testing.T) {

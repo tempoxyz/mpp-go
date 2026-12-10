@@ -452,7 +452,23 @@ func (m *Method) PaymentFee(ctx context.Context, _ paymentctx.Marker, challenge 
 		return nil, nil
 	}
 	if chainID == 0 {
-		chainID = m.zone.parentChainID
+		// As createCredential, a challenge and config naming no chain pay on
+		// the chain the RPC reports, which may not be the Zone's parent.
+		rpc, rpcURL, err := m.resolveRPC(request)
+		if err != nil {
+			return nil, nil
+		}
+		if rpc == nil {
+			rpc = m.rpcClients.Get(rpcURL)
+		}
+		rpcChainID, err := rpc.GetChainID(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("tempo client: get chain id: %w", err)
+		}
+		if rpcChainID > math.MaxInt64 {
+			return nil, fmt.Errorf("tempo client: invalid chain id %d", rpcChainID)
+		}
+		chainID = int64(rpcChainID)
 	}
 	if fromZone, err := m.paysFromZone(challenge, request, chainID); err != nil || !fromZone {
 		return nil, nil

@@ -173,7 +173,9 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 		if quoted != nil && quoted.Sign() < 0 {
 			return nil, nil, errors.New("mpp: cannot check spending limits: payment fee must be non-negative")
 		}
-		if quoted != nil && quoted.Sign() > 0 {
+		// A quoted fee, zero included, is the ceiling the method holds its
+		// payment to, so a fee that rises after the quote is refused.
+		if quoted != nil {
 			fee = new(big.Int).Set(quoted)
 			requirement.Amount = new(big.Int).Add(requirement.Amount, fee)
 		}

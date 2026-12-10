@@ -638,6 +638,8 @@ func TestTransportSpendingCountsPaymentFee(t *testing.T) {
 	}{
 		{name: "amount plus fee over limit", limit: 1049, fee: big.NewInt(50), refused: true},
 		{name: "amount plus fee at limit", limit: 1050, fee: big.NewInt(50)},
+		// A zero quote still caps the fee the method may pay.
+		{name: "zero fee", limit: 1000, fee: big.NewInt(0)},
 		{name: "no fee", limit: 1000},
 	}
 	for _, tt := range tests {
