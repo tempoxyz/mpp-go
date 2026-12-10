@@ -243,14 +243,14 @@ func TestTransportSpendingAppliesEveryMatchingLimit(t *testing.T) {
 		{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)},
 	}}
 	c := &mpp.Challenge{Method: "tempo", Intent: "charge", Request: map[string]any{"amount": "50", "currency": "USD"}}
-	_, err := s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
+	_, _, err := s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
 	var limitErr *PaymentLimitExceededError
 	require.ErrorAs(t, err, &limitErr)
 	assert.Equal(t, "amount", limitErr.Reason)
 	c.Request["amount"] = "100"
 	s.maxPayment = s.maxPayment[:1:1]
 	s.maxPayment = append(s.maxPayment, AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)})
-	_, err = s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
+	_, _, err = s.approve(context.Background(), &spendingTestMethod{intent: "charge"}, c)
 	require.NoError(t, err)
 }
 
@@ -591,4 +591,124 @@ func TestSameJSONComparesWireForm(t *testing.T) {
 	assert.False(t, sameJSON(map[string]any{"zoneId": int64(7)}, map[string]any{"zoneId": json.Number("8")}))
 	assert.False(t, sameJSON(map[string]any{"zoneId": "7"}, map[string]any{"zoneId": json.Number("7")}))
 	assert.False(t, sameJSON(map[string]any{"bad": func() {}}, map[string]any{}))
+}
+
+// feeQuotingTestMethod debits fee on top of a Challenge's amount for a new
+// payment, as the Tempo client's Zone withdrawals do, and records the fee
+// limit and approval it is asked to pay under.
+type feeQuotingTestMethod struct {
+	fee      *big.Int
+	quoteErr error
+	resume   bool
+	quotes   int
+	calls    int
+	limit    *big.Int
+	limitSet bool
+}
+
+func (*feeQuotingTestMethod) Name() string   { return "tempo" }
+func (*feeQuotingTestMethod) Intent() string { return "charge" }
+func (m *feeQuotingTestMethod) ResumesPayment(paymentctx.Marker, *mpp.Challenge) bool {
+	return m.resume
+}
+func (m *feeQuotingTestMethod) PaymentFee(context.Context, paymentctx.Marker, *mpp.Challenge) (*big.Int, error) {
+	m.quotes++
+	return m.fee, m.quoteErr
+}
+func (m *feeQuotingTestMethod) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	m.calls++
+	m.limit, m.limitSet = paymentctx.FeeLimit(ctx)
+	if m.resume {
+		if err := paymentctx.Authorize(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return challenge.NewCredential(map[string]any{}), nil
+}
+
+// A method's fee on top of the amount counts toward WithMaxPayment, the
+// WithAuthorize hook sees the total, and the method gets the approved fee.
+func TestTransportSpendingCountsPaymentFee(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	tests := []struct {
+		name    string
+		limit   int64
+		fee     *big.Int
+		refused bool
+	}{
+		{name: "amount plus fee over limit", limit: 1049, fee: big.NewInt(50), refused: true},
+		{name: "amount plus fee at limit", limit: 1050, fee: big.NewInt(50)},
+		{name: "no fee", limit: 1000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			method := &feeQuotingTestMethod{fee: tt.fee}
+			var authorized *big.Int
+			transport, err := NewHTTPTransport([]Method{method}, inner,
+				WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(tt.limit)}),
+				WithAuthorize(func(_ context.Context, r Requirement, _ *mpp.Challenge) error {
+					authorized = r.Amount
+					return nil
+				}))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+			require.NoError(t, err)
+			resp, err := transport.RoundTrip(req)
+			if tt.refused {
+				require.ErrorIs(t, err, ErrPaymentLimitExceeded)
+				assert.Zero(t, method.calls, "nothing is signed")
+				assert.Nil(t, authorized)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, 1, method.calls)
+			want := big.NewInt(1000)
+			if tt.fee != nil {
+				want.Add(want, tt.fee)
+				require.True(t, method.limitSet)
+				assert.Equal(t, 0, method.limit.Cmp(tt.fee))
+			} else {
+				assert.False(t, method.limitSet)
+			}
+			require.NotNil(t, authorized)
+			assert.Equal(t, 0, authorized.Cmp(want))
+		})
+	}
+}
+
+// A resumed payment was counted when it started, so no fee is quoted for it;
+// a failed quote refuses the offer before anything is signed.
+func TestTransportSpendingPaymentFeeResumeAndQuoteError(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	limits := WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(1000)})
+
+	resumed := &feeQuotingTestMethod{fee: big.NewInt(50), resume: true}
+	transport, err := NewHTTPTransport([]Method{resumed}, inner, limits)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Zero(t, resumed.quotes)
+	assert.False(t, resumed.limitSet)
+
+	failing := &feeQuotingTestMethod{quoteErr: errors.New("fee unavailable")}
+	transport, err = NewHTTPTransport([]Method{failing}, inner, limits)
+	require.NoError(t, err)
+	req, err = http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	_, err = transport.RoundTrip(req)
+	require.ErrorContains(t, err, "quote payment fee")
+	assert.Zero(t, failing.calls)
+
+	negative := &feeQuotingTestMethod{fee: big.NewInt(-1)}
+	transport, err = NewHTTPTransport([]Method{negative}, inner, limits)
+	require.NoError(t, err)
+	req, err = http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	_, err = transport.RoundTrip(req)
+	require.ErrorContains(t, err, "payment fee must be non-negative")
+	assert.Zero(t, negative.calls)
 }

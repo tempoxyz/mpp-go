@@ -6,6 +6,7 @@ package paymentctx
 import (
 	"context"
 	"errors"
+	"math/big"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
@@ -98,6 +99,39 @@ func Authorize(ctx context.Context) error {
 // created; for any other Challenge it runs the approval itself first.
 type Authorizer interface {
 	ResumesPayment(Marker, *mpp.Challenge) bool
+}
+
+// FeeQuoter is implemented by a payment method that debits more than a
+// Challenge's amount, in the Challenge's currency, for some payments: the
+// Tempo client's Zone withdrawals add the Zone's withdrawal fee. The client's
+// spending options check the amount plus the quoted fee for a new payment,
+// and pass the approved fee to the method (WithFeeLimit), which refuses to pay
+// a higher one.
+type FeeQuoter interface {
+	// PaymentFee returns the extra atomic amount a new payment of challenge
+	// would debit, or nil when it debits only the amount.
+	PaymentFee(ctx context.Context, marker Marker, challenge *mpp.Challenge) (*big.Int, error)
+}
+
+type feeLimitKey struct{}
+
+// WithFeeLimit returns ctx carrying fee, the extra amount the client's
+// spending options approved for the payment being made. A nil fee leaves ctx
+// unchanged.
+func WithFeeLimit(ctx context.Context, fee *big.Int) context.Context {
+	if fee == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, feeLimitKey{}, new(big.Int).Set(fee))
+}
+
+// FeeLimit returns the fee WithFeeLimit set on ctx, and whether one was set.
+func FeeLimit(ctx context.Context) (*big.Int, bool) {
+	fee, ok := ctx.Value(feeLimitKey{}).(*big.Int)
+	if !ok {
+		return nil, false
+	}
+	return new(big.Int).Set(fee), true
 }
 
 // Marker keeps Authorizer to methods in this module.

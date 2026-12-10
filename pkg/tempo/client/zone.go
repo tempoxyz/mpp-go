@@ -208,8 +208,9 @@ func (e *ZoneWithdrawalBouncedError) Error() string {
 var ErrZoneChallengeExpiresTooSoon = errors.New("tempo client: challenge expires too soon for a Zone withdrawal to settle")
 
 // ErrZoneWithdrawalFeeTooHigh reports a Zone withdrawal fee above
-// Zone.MaxWithdrawalFee: the method sends nothing, so the challenge may be
-// paid another way.
+// Zone.MaxWithdrawalFee, or above the fee the client's spending options
+// (client.WithMaxPayment, client.WithAuthorize) approved: the method sends
+// nothing, so the challenge may be paid another way.
 var ErrZoneWithdrawalFeeTooHigh = errors.New("tempo client: Zone withdrawal fee too high")
 
 // ErrZoneDeadlineTooSoon reports a request context whose deadline is too
@@ -430,6 +431,33 @@ func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequ
 		return false, mpp.ErrPaymentExpired(challenge.Expires)
 	}
 	return m.settlesBeforeExpiry(challenge.Expires), nil
+}
+
+// PaymentFee implements paymentctx.FeeQuoter: a new payment of challenge
+// from the configured Zone debits the Zone's withdrawal fee on top of the
+// amount, so the client's spending options (client.WithMaxPayment,
+// client.WithAuthorize) check the total, as PaymentPolicy does. Any other
+// payment adds nothing, and a challenge the method cannot read quotes no fee:
+// CreateCredential reports it.
+func (m *Method) PaymentFee(ctx context.Context, _ paymentctx.Marker, challenge *mpp.Challenge) (*big.Int, error) {
+	if m.zone == nil || challenge == nil || challenge.Method != tempo.MethodName || challenge.Intent != tempo.IntentCharge {
+		return nil, nil
+	}
+	request, err := tempo.ParseChargeRequest(challenge.Request)
+	if err != nil {
+		return nil, nil
+	}
+	chainID, err := m.expectedChainID(request)
+	if err != nil {
+		return nil, nil
+	}
+	if chainID == 0 {
+		chainID = m.zone.parentChainID
+	}
+	if fromZone, err := m.paysFromZone(challenge, request, chainID); err != nil || !fromZone {
+		return nil, nil
+	}
+	return zoneWithdrawalFee(ctx, m.zone.rpc)
 }
 
 // settlesBeforeExpiry reports whether a Zone withdrawal can be sent and
@@ -1130,6 +1158,12 @@ func (m *Method) requestZoneWithdrawal(ctx context.Context, challenge *mpp.Chall
 	// is sent.
 	if m.zone.maxWithdrawalFee != nil && fee.Cmp(m.zone.maxWithdrawalFee) > 0 {
 		return sentZoneWithdrawal{}, "", false, fmt.Errorf("%w: fee %s exceeds Zone.MaxWithdrawalFee %s", ErrZoneWithdrawalFeeTooHigh, fee, m.zone.maxWithdrawalFee)
+	}
+	// The client's spending options approved the amount plus the fee
+	// PaymentFee quoted; a fee that rose since would debit more than they
+	// allowed.
+	if limit, ok := paymentctx.FeeLimit(ctx); ok && fee.Cmp(limit) > 0 {
+		return sentZoneWithdrawal{}, "", false, fmt.Errorf("%w: fee %s exceeds the fee %s the client's spending limits approved", ErrZoneWithdrawalFeeTooHigh, fee, limit)
 	}
 	// The payment debits the amount plus the fee, so that total is what the
 	// payment policy's limits must allow, as mppx checks it against

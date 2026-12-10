@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"mime"
 	"net"
 	"net/http"
@@ -334,6 +335,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// authorize is the spending approval a method that implements
 		// paymentctx.Authorizer runs itself, before a new payment only.
 		var authorize func(context.Context) error
+		// feeLimit is the fee on top of the amount the spending options
+		// approved for the selected offer, which the method must not exceed.
+		var feeLimit *big.Int
 		for _, candidate := range candidates {
 			if err := t.validatePaymentOrigin(request, candidate); err != nil {
 				rejected = err
@@ -354,12 +358,12 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				// A resumed payment's approval is deferred to the method,
 				// which runs it only if it pays anew (see createCredential
 				// for an OnChallenge hook's own Credential).
-				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
+				deferred, fee, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
 				if err != nil {
 					rejected = err
 					continue
 				}
-				authorize = deferred
+				authorize, feeLimit = deferred, fee
 			}
 			selected = candidate
 			break
@@ -421,7 +425,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		created := cred == nil
 		if created {
-			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize)
+			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize, feeLimit)
 			if err != nil {
 				if retry.Body != nil {
 					_ = retry.Body.Close()
@@ -735,7 +739,7 @@ func closeRequestBody(req *http.Request) {
 // payment, or nil. It masks any approval ctx inherited, and runs before an
 // OnChallenge hook's own Credential is sent, since that Credential did not
 // come from the method that would resume the payment.
-func (t *Transport) createCredential(ctx context.Context, selected challengeCandidate, origin string, authorize func(context.Context) error) (*mpp.Credential, error) {
+func (t *Transport) createCredential(ctx context.Context, selected challengeCandidate, origin string, authorize func(context.Context) error, feeLimit *big.Int) (*mpp.Credential, error) {
 	// create runs the method at most once: a method may broadcast a payment on
 	// every call, so a hook that calls createCredential and then returns
 	// (nil, nil), or calls it twice, must not pay twice.
@@ -757,6 +761,7 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 		// again under a new one.
 		ctx = paymentctx.WithOrigin(ctx, origin)
 		ctx = paymentctx.WithAuthorize(ctx, authorize)
+		ctx = paymentctx.WithFeeLimit(ctx, feeLimit)
 		createdVal, createdErr = paymentctx.RetryPending(ctx, max(t.maxRetries, 1), func() (*mpp.Credential, error) {
 			return selected.method.CreateCredential(ctx, selected.challenge)
 		})

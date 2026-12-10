@@ -2281,3 +2281,46 @@ func TestZoneSharedPendingErrorKeepsOriginRedaction(t *testing.T) {
 		})
 	}
 }
+
+// PaymentFee quotes the Zone withdrawal fee for a challenge the method pays
+// from its Zone, and nothing for one it pays on Tempo.
+func TestZonePaymentFeeQuotesWithdrawalFee(t *testing.T) {
+	t.Parallel()
+	zoneRPC := &zoneTestRPC{mode: "ok"}
+	method, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, nil)
+	fee, err := method.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, nil))
+	require.NoError(t, err)
+	require.NotNil(t, fee)
+	assert.Equal(t, int64(zoneTestFee), fee.Int64())
+
+	fee, err = method.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, func(p *tempo.ChargeRequestParams) { p.Zones = nil }))
+	require.NoError(t, err)
+	assert.Nil(t, fee)
+
+	plain, err := New(Config{PrivateKey: testPrivateKey, RPC: &zoneTestTempoRPC{}, PaymentPolicy: allowAll})
+	require.NoError(t, err)
+	fee, err = plain.PaymentFee(context.Background(), paymentctx.Marker{}, zoneChallenge(t, nil))
+	require.NoError(t, err)
+	assert.Nil(t, fee)
+	assert.Empty(t, zoneRPC.sent)
+}
+
+// A withdrawal fee that rose above the one the client's spending options
+// approved is refused before signing; one at or below it is paid.
+func TestZoneRefusesWithdrawalFeeAboveSpendingApproval(t *testing.T) {
+	t.Parallel()
+	zoneRPC := &zoneTestRPC{mode: "ok"}
+	method, _ := newZoneMethod(t, zoneRPC, zoneTestChainID, nil)
+	challenge := zoneChallenge(t, nil)
+	ctx := paymentctx.WithFeeLimit(context.Background(), big.NewInt(zoneTestFee-1))
+	_, err := method.CreateCredential(ctx, challenge)
+	require.ErrorIs(t, err, ErrZoneWithdrawalFeeTooHigh)
+	require.ErrorContains(t, err, "spending limits approved")
+	assert.Empty(t, zoneRPC.sent)
+	assert.Nil(t, method.pendingZoneWithdrawal(zoneWithdrawalKey(challenge)))
+
+	ctx = paymentctx.WithFeeLimit(context.Background(), big.NewInt(zoneTestFee))
+	_, err = method.CreateCredential(ctx, challenge)
+	require.NoError(t, err)
+	assert.Len(t, zoneRPC.sent, 1)
+}

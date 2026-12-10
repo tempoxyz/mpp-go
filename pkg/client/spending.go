@@ -145,17 +145,38 @@ func (s spending) validate() error {
 // with method. When method reports that challenge resumes a payment it
 // already made (paymentctx.Authorizer), the WithAuthorize hook is returned,
 // to run at most once, for the method to call only if it pays anew, rather
-// than called here.
-func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Challenge) (func(context.Context) error, error) {
+// than called here. For a new payment by a method that quotes a fee on top of
+// the amount (paymentctx.FeeQuoter, such as a Zone withdrawal fee), the
+// limits and the hook see the amount plus that fee, which is returned for the
+// method to hold its payment to.
+func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Challenge) (func(context.Context) error, *big.Int, error) {
 	if !s.enabled() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if challenge.Intent != mpp.IntentCharge {
-		return nil, &PaymentLimitExceededError{Limit: s.limit(), Reason: "intent"}
+		return nil, nil, &PaymentLimitExceededError{Limit: s.limit(), Reason: "intent"}
 	}
 	requirement, err := RequirementFor(challenge)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	resumer, ok := method.(paymentctx.Authorizer)
+	resumes := ok && resumer.ResumesPayment(paymentctx.Marker{}, challenge)
+	// A resumed payment was counted when it started; a new one debits the
+	// amount plus any fee the method adds, so the limits cover the full debit.
+	var fee *big.Int
+	if quoter, ok := method.(paymentctx.FeeQuoter); ok && !resumes {
+		quoted, err := quoter.PaymentFee(ctx, paymentctx.Marker{}, challenge)
+		if err != nil {
+			return nil, nil, fmt.Errorf("mpp: cannot check spending limits: quote payment fee: %w", err)
+		}
+		if quoted != nil && quoted.Sign() < 0 {
+			return nil, nil, errors.New("mpp: cannot check spending limits: payment fee must be non-negative")
+		}
+		if quoted != nil && quoted.Sign() > 0 {
+			fee = new(big.Int).Set(quoted)
+			requirement.Amount = new(big.Int).Add(requirement.Amount, fee)
+		}
 	}
 	if s.maxPaymentSet {
 		key := assetKey(requirement.Network, requirement.Asset)
@@ -167,15 +188,15 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 			}
 			found = true
 			if requirement.Amount.Cmp(s.maxPayment[i].Amount) > 0 {
-				return nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "amount"}
+				return nil, nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "amount"}
 			}
 		}
 		if !found {
-			return nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "asset"}
+			return nil, nil, &PaymentLimitExceededError{Limit: "maxPayment", Reason: "asset"}
 		}
 	}
 	if s.authorize == nil {
-		return nil, nil
+		return nil, fee, nil
 	}
 	run := func(ctx context.Context) error {
 		// The hook gets its own copy of the request and metadata, so a change
@@ -190,7 +211,7 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 		}
 		return nil
 	}
-	if resumer, ok := method.(paymentctx.Authorizer); ok && resumer.ResumesPayment(paymentctx.Marker{}, challenge) {
+	if resumes {
 		var (
 			once sync.Once
 			err  error
@@ -198,9 +219,9 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 		return func(ctx context.Context) error {
 			once.Do(func() { err = run(ctx) })
 			return err
-		}, nil
+		}, nil, nil
 	}
-	return nil, run(ctx)
+	return nil, fee, run(ctx)
 }
 
 // RequirementFor reads what a charge Challenge asks to pay from its request,
