@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tempoxyz/mpp-go/pkg/client"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/stripe"
@@ -162,8 +164,9 @@ func TestChargeRejectsReplayedPaymentIntent(t *testing.T) {
 	params.Authorization = header
 	_, err = payments.Charge(context.Background(), params)
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
-	assert.Contains(t, err.Error(), "Payment has already been processed.")
+	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+	assert.False(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
+	assert.Contains(t, err.Error(), "Payment has already been processed")
 }
 
 func TestChargeRejectsUnsettledPaymentIntents(t *testing.T) {
@@ -525,4 +528,47 @@ func TestComposeRefusesCredentialForUnavailableStripeOffer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "100", challenge.Request["amount"])
 	assert.Empty(t, fake.recorded())
+}
+
+// A HEAD response has no body, so a replayed Credential's invalid-challenge
+// 402 reaches the client as a bare 402 with a fresh Challenge. The client
+// must not pay that Challenge with a new SPT.
+func TestTransportDoesNotPayAgainAfterReplayedHeadRetry(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStripe(t, "succeeded")
+	payments := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
+	paid := server.ChargeMiddleware(payments, server.ChargeParams{Amount: "1.00"})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			// The paid request settles, but its response is lost and the
+			// request arrives again: the second answer is a replay.
+			paid.ServeHTTP(httptest.NewRecorder(), r.Clone(r.Context()))
+		}
+		paid.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	var tokens int
+	payer, err := stripeclient.New(stripeclient.Config{CreateToken: func(context.Context, stripeclient.Terms) (string, error) {
+		tokens++
+		return fmt.Sprintf("spt_%d", tokens), nil
+	}})
+	require.NoError(t, err)
+	transport, err := client.NewHTTPTransport([]client.Method{payer}, http.DefaultTransport)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodHead, srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
+	assert.Equal(t, 1, tokens, "CreateToken calls: no second SPT")
+	keys := map[string]bool{}
+	for _, request := range fake.recorded() {
+		keys[request.headers.Get("Idempotency-Key")] = true
+	}
+	assert.Len(t, keys, 1, "Stripe idempotency keys: no second PaymentIntent")
 }

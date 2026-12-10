@@ -873,14 +873,19 @@ func TestTransport_PayRedirects_RefusesBrokenRedirectChain(t *testing.T) {
 // Challenge to it is not paid again, and the Transport returns the payment to
 // reconcile, as mppx does.
 func TestTransport_RoundTrip_DoesNotRepayAfterHashCredential(t *testing.T) {
-	testDoesNotRepayAfterPushCredential(t, map[string]any{"type": "hash", "hash": "0x01"})
+	testDoesNotRepayAfterPushCredential(t, http.MethodGet, map[string]any{"type": "hash", "hash": "0x01"})
 }
 
 func TestTransport_RoundTrip_DoesNotRepayAfterZoneCredential(t *testing.T) {
-	testDoesNotRepayAfterPushCredential(t, map[string]any{"type": "zone", "hash": "0x01", "senderTag": "0x02", "zoneId": 3})
+	testDoesNotRepayAfterPushCredential(t, http.MethodGet, map[string]any{"type": "zone", "hash": "0x01", "senderTag": "0x02", "zoneId": 3})
 }
 
-func testDoesNotRepayAfterPushCredential(t *testing.T, payload map[string]any) {
+// A bodiless 402 to a HEAD retry still reports the pushed payment to reconcile.
+func TestTransport_RoundTrip_ReportsHashCredentialOnHeadRetry(t *testing.T) {
+	testDoesNotRepayAfterPushCredential(t, http.MethodHead, map[string]any{"type": "hash", "hash": "0x01"})
+}
+
+func testDoesNotRepayAfterPushCredential(t *testing.T, httpMethod string, payload map[string]any) {
 	t.Helper()
 	var challenges []*mpp.Challenge
 	callCount := 0
@@ -899,7 +904,7 @@ func testDoesNotRepayAfterPushCredential(t *testing.T, payload map[string]any) {
 	cred := newTestCredential("tempo")
 	cred.Payload = payload
 	method := &mockMethod{name: "tempo", cred: cred}
-	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	req, err := http.NewRequest(httpMethod, srv.URL, nil)
 	require.NoError(t, err)
 
 	resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)

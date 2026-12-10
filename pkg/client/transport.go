@@ -318,8 +318,14 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// replay), a sent push Credential or an unreadable caller Credential,
 		// whose 402 is returned below.
 		replayed := sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge
+		// A response to HEAD carries no body, so a 402 to a paid HEAD retry
+		// cannot say whether the Credential was rejected or already settled
+		// (invalid-challenge): it may be a replay, so no new Challenge is paid.
+		// Only a Credential that was sent counts: a Payment-shaped value in
+		// another header is metadata. A push Credential is handled below.
 		pushed := sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
-		payable := !replayed && !pushed
+		unknownHead := sent && sentCred != nil && !pushed && problem == nil && baseRequest.Method == http.MethodHead
+		payable := !replayed && !unknownHead && !pushed
 		if t.requireHTTPS && payable {
 			// Refused before any offer is approved (WithAuthorize,
 			// WithMaxPayment) or any Credential is created, so nothing is
@@ -381,6 +387,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 		key := newCredentialKey(selected.challenge.ToEcho())
+		if unknownHead && key != sentCredential {
+			// Only resending the same Credential is safe here; see unknownHead.
+			return resp, nil
+		}
 		// The Challenge the last request answered is offered again: send the
 		// same Credential, without paying again, as mppx does. Any other
 		// Challenge gets a new Credential, and so does the same Challenge
