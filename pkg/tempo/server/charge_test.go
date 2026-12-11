@@ -477,10 +477,10 @@ func TestChargeHTTPFlow_KeychainFeePayerSigningForm(t *testing.T) {
 				if broadcast.KeyAuthorization == nil {
 					return "", nil, fmt.Errorf("broadcast omitted key authorization")
 				}
-				// The local fee payer pays gas in its first allowed fee token (OUSD
-				// on Moderato), not in the charge currency.
-				if broadcast.FeeToken != common.HexToAddress(tempo.OUSDAddress) {
-					return "", nil, fmt.Errorf("broadcast fee token = %s, want %s", broadcast.FeeToken.Hex(), tempo.OUSDAddress)
+				// The local fee payer pays gas in its allowed fee token (pathUSD on
+				// Moderato), not in the charge currency.
+				if broadcast.FeeToken != common.HexToAddress(tempo.PathUSDAddress) {
+					return "", nil, fmt.Errorf("broadcast fee token = %s, want %s", broadcast.FeeToken.Hex(), tempo.PathUSDAddress)
 				}
 				// Nodes hash keychain inner signatures with a 27/28 recovery ID,
 				// so the broadcast uses that encoding for either input form.
@@ -1863,7 +1863,7 @@ func TestChargeFlow_FeePayerTransactionFailsPreflightBeforeBroadcast(t *testing.
 			"eth_call object missing from") {
 			return *new(*temporpc.JSONRPCResponse), *new(error)
 		}
-		wantFeeToken := common.HexToAddress(tempo.OUSDAddress).Hex()
+		wantFeeToken := common.HexToAddress(tempo.PathUSDAddress).Hex()
 		if !assert.Equalf(t, wantFeeToken, callObject["feeToken"],
 			"eth_call feeToken = %v, want %s", callObject["feeToken"], wantFeeToken) {
 			return *new(*temporpc.JSONRPCResponse), *new(error)
@@ -1954,7 +1954,7 @@ func TestChargeFlow_LocalFeePayerSponsorsCurrencyWithoutFeePolicy(t *testing.T) 
 	require.Len(t, rpc.sentRawTxs, 1)
 	broadcast, err := deserializeTestTx(rpc.sentRawTxs[0])
 	require.NoError(t, err)
-	assert.Equal(t, common.HexToAddress(tempo.OUSDAddress), broadcast.FeeToken)
+	assert.Equal(t, common.HexToAddress(tempo.PathUSDAddress), broadcast.FeeToken)
 }
 
 func TestChargeFlow_CustomFeePayerPolicyAllowsConfiguredToken(t *testing.T) {
