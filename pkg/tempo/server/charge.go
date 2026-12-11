@@ -107,8 +107,8 @@ type IntentConfig struct {
 	// tried in this order and independent of the charge currency. A hosted fee
 	// payer chooses its own fee token, which must be listed when this list is
 	// set; when nil, a hosted fee payer's choice is not restricted, as in
-	// mppx. When nil, a local fee payer pays in pathUSD or, on mainnet,
-	// USDC.e. A non-nil list must name at least one valid address.
+	// mppx. When nil, a local fee payer pays in OUSD, then USDC.e on mainnet,
+	// then pathUSD. A non-nil list must name at least one valid address.
 	AllowedFeeTokens []string
 	// FeePayerPolicy sets the sponsorship limits applied to every allowed fee
 	// token, as mppx's feePayerPolicy does. Nil fields keep the defaults
@@ -3127,6 +3127,7 @@ func defaultFeePayerPolicies() map[string]FeePayerPolicy {
 		"0x20c0000000000000000000000000000000000000": policy,
 		tempotx.AlphaUSDAddress.Hex():                policy,
 		tempo.USDCEAddress:                           policy,
+		tempo.OUSDAddress:                            policy,
 	}
 }
 
@@ -3139,9 +3140,9 @@ func defaultFeePayerPolicy() FeePayerPolicy {
 }
 
 // allowedFeeTokens returns the ordered fee tokens a local fee payer may pay
-// gas in: the configured AllowedFeeTokens, or mppx's defaults of
-// pathUSD plus the chain's default currency (USDC.e on mainnet), limited to
-// tokens with a fee-payer policy.
+// gas in: the configured AllowedFeeTokens, or the defaults of OUSD, then
+// USDC.e on mainnet, then pathUSD (OUSD only on mainnet and Moderato, where
+// it is deployed), limited to tokens with a fee-payer policy.
 func (i *Intent) allowedFeeTokens(ctx context.Context, rpc tempo.RPCClient, request tempo.ChargeRequest) ([]common.Address, error) {
 	if i.feeTokens != nil {
 		return i.feeTokens, nil
@@ -3150,10 +3151,14 @@ func (i *Intent) allowedFeeTokens(ctx context.Context, rpc tempo.RPCClient, requ
 	if err != nil {
 		return nil, err
 	}
-	candidates := []common.Address{common.HexToAddress(tempo.PathUSDAddress)}
+	var candidates []common.Address
+	if tempo.IsKnownChainID(chainID) {
+		candidates = append(candidates, common.HexToAddress(tempo.OUSDAddress))
+	}
 	if chainID == tempotx.ChainIdMainnet {
 		candidates = append(candidates, common.HexToAddress(tempo.USDCEAddress))
 	}
+	candidates = append(candidates, common.HexToAddress(tempo.PathUSDAddress))
 	allowed := make([]common.Address, 0, len(candidates))
 	for _, token := range candidates {
 		if _, ok := i.feePayerPolicy[token.Hex()]; ok {

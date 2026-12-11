@@ -37,20 +37,28 @@ func TestSponsoredOUSDChargeWithDefaultsEndToEnd(t *testing.T) {
 		wantLookups  []common.Address
 	}{
 		{
-			name:         "mainnet pays gas in funded USDC.e",
+			name:         "mainnet prefers funded OUSD",
 			chainID:      tempotx.ChainIdMainnet,
-			balances:     map[common.Address]*big.Int{usdceToken: big.NewInt(1)},
+			balances:     map[common.Address]*big.Int{ousdToken: big.NewInt(1), usdceToken: big.NewInt(1), pathUSDToken: big.NewInt(1)},
 			wantOffers:   []string{ousdAddress, usdceAddress},
-			wantFeeToken: usdceToken,
-			wantLookups:  []common.Address{pathUSDToken, usdceToken},
+			wantFeeToken: ousdToken,
+			wantLookups:  []common.Address{ousdToken},
 		},
 		{
-			name:         "mainnet prefers funded pathUSD",
+			name:         "mainnet pays gas in funded USDC.e before pathUSD",
 			chainID:      tempotx.ChainIdMainnet,
 			balances:     map[common.Address]*big.Int{pathUSDToken: big.NewInt(1), usdceToken: big.NewInt(1)},
 			wantOffers:   []string{ousdAddress, usdceAddress},
+			wantFeeToken: usdceToken,
+			wantLookups:  []common.Address{ousdToken, usdceToken},
+		},
+		{
+			name:         "mainnet pays gas in funded pathUSD",
+			chainID:      tempotx.ChainIdMainnet,
+			balances:     map[common.Address]*big.Int{pathUSDToken: big.NewInt(1)},
+			wantOffers:   []string{ousdAddress, usdceAddress},
 			wantFeeToken: pathUSDToken,
-			wantLookups:  []common.Address{pathUSDToken},
+			wantLookups:  []common.Address{ousdToken, usdceToken, pathUSDToken},
 		},
 		{
 			name:         "moderato pays gas in funded pathUSD",
@@ -58,14 +66,14 @@ func TestSponsoredOUSDChargeWithDefaultsEndToEnd(t *testing.T) {
 			balances:     map[common.Address]*big.Int{pathUSDToken: big.NewInt(5)},
 			wantOffers:   []string{ousdAddress, pathUSDAddress},
 			wantFeeToken: pathUSDToken,
-			wantLookups:  []common.Address{pathUSDToken},
+			wantLookups:  []common.Address{ousdToken, pathUSDToken},
 		},
 		{
-			name:         "moderato falls back to first allowed token when unfunded",
+			name:         "moderato falls back to OUSD when unfunded",
 			chainID:      tempotx.ChainIdModerato,
 			wantOffers:   []string{ousdAddress, pathUSDAddress},
-			wantFeeToken: pathUSDToken,
-			wantLookups:  []common.Address{pathUSDToken},
+			wantFeeToken: ousdToken,
+			wantLookups:  []common.Address{ousdToken, pathUSDToken},
 		},
 	}
 
@@ -129,10 +137,10 @@ func TestLocalFeePayerAllowedFeeTokens(t *testing.T) {
 		request tempo.ChargeRequest
 		want    []common.Address
 	}{
-		{name: "mainnet defaults", intent: defaults, request: chain(tempotx.ChainIdMainnet), want: []common.Address{pathUSDToken, usdceToken}},
-		{name: "moderato defaults", intent: defaults, request: chain(tempotx.ChainIdModerato), want: []common.Address{pathUSDToken}},
+		{name: "mainnet defaults", intent: defaults, request: chain(tempotx.ChainIdMainnet), want: []common.Address{ousdToken, usdceToken, pathUSDToken}},
+		{name: "moderato defaults", intent: defaults, request: chain(tempotx.ChainIdModerato), want: []common.Address{ousdToken, pathUSDToken}},
 		{name: "unknown chain defaults", intent: defaults, request: chain(999999), want: []common.Address{pathUSDToken}},
-		{name: "chain from rpc", intent: defaults, rpc: &mockRPC{chainID: tempotx.ChainIdMainnet}, want: []common.Address{pathUSDToken, usdceToken}},
+		{name: "chain from rpc", intent: defaults, rpc: &mockRPC{chainID: tempotx.ChainIdMainnet}, want: []common.Address{ousdToken, usdceToken, pathUSDToken}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -144,7 +152,6 @@ func TestLocalFeePayerAllowedFeeTokens(t *testing.T) {
 			got, err := tt.intent.allowedFeeTokens(context.Background(), rpc, tt.request)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
-			assert.NotContains(t, got, ousdToken)
 		})
 	}
 
@@ -234,7 +241,6 @@ func TestSponsoredChargeRejectsFeeTokenOutsideAllowlist(t *testing.T) {
 		chainID  int64
 		feeToken string
 	}{
-		{name: "OUSD is not a default fee token", chainID: tempotx.ChainIdMainnet, feeToken: ousdAddress},
 		{name: "USDC.e is not a default Moderato fee token", chainID: tempotx.ChainIdModerato, feeToken: usdceAddress},
 		{name: "AlphaUSD is not a default Moderato fee token", chainID: tempotx.ChainIdModerato, feeToken: tempotx.AlphaUSDAddress.Hex()},
 	}
