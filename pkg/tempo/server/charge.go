@@ -3178,13 +3178,18 @@ func (i *Intent) allowedFeeTokens(ctx context.Context, rpc tempo.RPCClient, requ
 var attodollarsPerFeeTokenUnit = big.NewInt(1_000_000_000_000)
 
 // feePayerGasBudget returns the most tx can charge its fee payer for gas, in
-// fee token units: gas times maxFeePerGas, rounded up. It is at least 1.
+// fee token units, including the sponsored preflight's extra gas: (gas +
+// sponsoredSimulationGasBuffer) times maxFeePerGas, rounded up. It is at least 1.
 func feePayerGasBudget(tx *tempotx.Tx) *big.Int {
 	budget := big.NewInt(1)
 	if tx == nil || tx.MaxFeePerGas == nil || tx.MaxFeePerGas.Sign() <= 0 {
 		return budget
 	}
-	cost := new(big.Int).Mul(new(big.Int).SetUint64(tx.Gas), tx.MaxFeePerGas)
+	// Cover the gas the sponsored preflight adds too, so the chosen token can
+	// pay for the padded simulation as well as the broadcast.
+	gas := new(big.Int).SetUint64(tx.Gas)
+	gas.Add(gas, big.NewInt(sponsoredSimulationGasBuffer))
+	cost := new(big.Int).Mul(gas, tx.MaxFeePerGas)
 	cost.Add(cost, new(big.Int).Sub(attodollarsPerFeeTokenUnit, big.NewInt(1)))
 	cost.Quo(cost, attodollarsPerFeeTokenUnit)
 	if cost.Cmp(budget) > 0 {
