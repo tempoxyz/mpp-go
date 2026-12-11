@@ -212,7 +212,7 @@ func TestLocalFeePayerResolveFeeToken(t *testing.T) {
 			intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), FeePayerPrivateKey: feePayerKey, FeeToken: tt.feeToken})
 			require.NoError(t, err)
 			rpc := &mockRPC{balances: tt.balances}
-			got, err := intent.resolveFeeToken(context.Background(), rpc, tt.allowed, big.NewInt(100))
+			got, err := intent.resolveFeeToken(context.Background(), rpc, tt.allowed, func(common.Address) *big.Int { return big.NewInt(100) })
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
@@ -222,6 +222,28 @@ func TestLocalFeePayerResolveFeeToken(t *testing.T) {
 			assert.Equal(t, tt.lookups, rpc.balanceCalls)
 		})
 	}
+}
+
+func TestFeePayerGasBudgetUsesThePolicyCappedPreflightGas(t *testing.T) {
+	t.Parallel()
+
+	feePerGas := big.NewInt(20_000_000_000)
+	policy := defaultFeePayerPolicy()
+	// Below the policy gas cap the budget includes the full preflight buffer.
+	small := &tempotx.Tx{Gas: 100_000, MaxFeePerGas: feePerGas}
+	assert.Zero(t, feePayerGasBudget(small, policy).Cmp(big.NewInt(2_120)))
+	// At the cap the preflight adds no gas, so neither does the budget, and a
+	// later token holding exactly the capped cost beats earlier dust.
+	capped := &tempotx.Tx{Gas: feePayerMaxGas, MaxFeePerGas: feePerGas}
+	budget := feePayerGasBudget(capped, policy)
+	assert.Zero(t, budget.Cmp(new(big.Int).SetUint64(feePayerMaxGas*20_000/1_000_000)))
+
+	intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), FeePayerPrivateKey: feePayerKey})
+	require.NoError(t, err)
+	rpc := &mockRPC{balances: map[common.Address]*big.Int{ousdToken: big.NewInt(1), pathUSDToken: new(big.Int).Set(budget)}}
+	got, err := intent.resolveFeeToken(context.Background(), rpc, []common.Address{ousdToken, pathUSDToken}, func(common.Address) *big.Int { return feePayerGasBudget(capped, policy) })
+	require.NoError(t, err)
+	assert.Equal(t, pathUSDToken, got)
 }
 
 func TestLocalFeePayerFailedBalanceLookupCountsAsUnfunded(t *testing.T) {

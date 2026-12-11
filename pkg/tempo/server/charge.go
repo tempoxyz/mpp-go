@@ -952,7 +952,15 @@ func (i *Intent) validateTransaction(
 				feeToken = tx.FeeToken
 			}
 			if i.feePayerSigner != nil {
-				feeToken, err = i.resolveFeeToken(ctx, validated.rpc, allowed, feePayerGasBudget(tx))
+				feeToken, err = i.resolveFeeToken(ctx, validated.rpc, allowed, func(token common.Address) *big.Int {
+					// Size each token's budget by its own sponsor policy, as
+					// the preflight does.
+					policy, err := i.sponsorPolicyFor(token)
+					if err != nil {
+						policy = defaultFeePayerPolicy()
+					}
+					return feePayerGasBudget(tx, policy)
+				})
 				if err != nil {
 					return err
 				}
@@ -3177,18 +3185,16 @@ func (i *Intent) allowedFeeTokens(ctx context.Context, rpc tempo.RPCClient, requ
 // maxFeePerGas) to the 6-decimal units of a USD TIP-20 fee token.
 var attodollarsPerFeeTokenUnit = big.NewInt(1_000_000_000_000)
 
-// feePayerGasBudget returns the most tx can charge its fee payer for gas, in
-// fee token units, including the sponsored preflight's extra gas: (gas +
-// sponsoredSimulationGasBuffer) times maxFeePerGas, rounded up. It is at least 1.
-func feePayerGasBudget(tx *tempotx.Tx) *big.Int {
+// feePayerGasBudget returns the most tx can charge its fee payer for gas in
+// a fee token with sponsor policy, in fee token units: the sponsored
+// preflight's gas (sponsoredSimulationGas, which covers the broadcast too)
+// times maxFeePerGas, rounded up. It is at least 1.
+func feePayerGasBudget(tx *tempotx.Tx, policy FeePayerPolicy) *big.Int {
 	budget := big.NewInt(1)
 	if tx == nil || tx.MaxFeePerGas == nil || tx.MaxFeePerGas.Sign() <= 0 {
 		return budget
 	}
-	// Cover the gas the sponsored preflight adds too, so the chosen token can
-	// pay for the padded simulation as well as the broadcast.
-	gas := new(big.Int).SetUint64(tx.Gas)
-	gas.Add(gas, big.NewInt(sponsoredSimulationGasBuffer))
+	gas := new(big.Int).SetUint64(sponsoredSimulationGas(tx, policy))
 	cost := new(big.Int).Mul(gas, tx.MaxFeePerGas)
 	cost.Add(cost, new(big.Int).Sub(attodollarsPerFeeTokenUnit, big.NewInt(1)))
 	cost.Quo(cost, attodollarsPerFeeTokenUnit)
@@ -3199,11 +3205,11 @@ func feePayerGasBudget(tx *tempotx.Tx) *big.Int {
 }
 
 // resolveFeeToken picks the local fee payer's fee token: the configured
-// FeeToken, else the first allowed token whose balance covers gasBudget,
-// else the first allowed token the fee payer holds any balance of, else
-// pathUSD when allowed, else the first allowed token. The result must be
-// allowed.
-func (i *Intent) resolveFeeToken(ctx context.Context, rpc tempo.RPCClient, allowed []common.Address, gasBudget *big.Int) (common.Address, error) {
+// FeeToken, else the first allowed token whose balance covers its gas budget
+// (gasBudget(token)), else the first allowed token the fee payer holds any
+// balance of, else pathUSD when allowed, else the first allowed token. The
+// result must be allowed.
+func (i *Intent) resolveFeeToken(ctx context.Context, rpc tempo.RPCClient, allowed []common.Address, gasBudget func(common.Address) *big.Int) (common.Address, error) {
 	if i.feeToken != (common.Address{}) {
 		if !slices.Contains(allowed, i.feeToken) {
 			return common.Address{}, mpp.ErrInvalidPayload("fee payer transaction fee token is not supported")
@@ -3217,7 +3223,7 @@ func (i *Intent) resolveFeeToken(ctx context.Context, rpc tempo.RPCClient, allow
 		if !ok || balance.Sign() <= 0 {
 			continue
 		}
-		if balance.Cmp(gasBudget) >= 0 {
+		if balance.Cmp(gasBudget(token)) >= 0 {
 			return token, nil
 		}
 		if held == nil {
