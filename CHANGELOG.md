@@ -1,5 +1,16 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.1`
+
+### Patch Changes
+
+- Bumped `github.com/tempoxyz/tempo-go` to v0.8.1. Errors from tempo-go's `pkg/client` no longer include the RPC URL's path or query, only its scheme and host. (by @brendanjryan, [#383](https://github.com/tempoxyz/mpp-go/pull/383))
+- Stopped the client from paying a new Challenge when a paid `HEAD` retry gets a 402 with no problem details. A `HEAD` response has no body to report `invalid-challenge`, so the client returns the 402 instead of paying twice. (by @brendanjryan, [#378](https://github.com/tempoxyz/mpp-go/pull/378))
+- Rejected Tempo proof credentials signed by the source account's own key once that account has a config commitment, as mppx does: registering a TIP-1107 config retires the root key. A commitment that cannot be read rejects the proof with a verification failure ("failed to fetch config commitment") rather than a signature mismatch. (by @brendanjryan, [#382](https://github.com/tempoxyz/mpp-go/pull/382))
+- Returned a replayed-credential error (`invalid-challenge`) instead of `verification-failed` when Stripe reports an idempotently replayed PaymentIntent, so clients stop instead of paying the fresh Challenge, as in mppx. (by @brendanjryan, [#378](https://github.com/tempoxyz/mpp-go/pull/378))
+- Fixed the Tempo client starting a second Zone withdrawal when a retry's Challenge changed terms (such as its amount) for the same recipient while an earlier withdrawal was still unresolved; it now fails with `ZoneSettlementPendingError` naming the earlier Challenge, as mpp-rs does. A Challenge from another known origin is not held back, and is still paid on Tempo when it expires too soon for a Zone withdrawal. A retry the Zone cannot pay, such as a pull-only Challenge, is held back too rather than paid on Tempo, and is approved by `WithAuthorize` and `WithMaxPayment` while the Transport selects an offer, so a refusal moves on to the next offer. (by @brendanjryan, [#381](https://github.com/tempoxyz/mpp-go/pull/381))
+- Counted the Zone withdrawal fee in `client.WithMaxPayment` and `client.WithAuthorize` checks for Zone-funded Tempo charges, read just before the withdrawal is sent, as mppx does. (by @brendanjryan, [#379](https://github.com/tempoxyz/mpp-go/pull/379))
+
 ## `github.com/tempoxyz/mpp-go@0.13.0`
 
 ### Minor Changes
