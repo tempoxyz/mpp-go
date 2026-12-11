@@ -1,5 +1,5 @@
 ---
-github.com/tempoxyz/mpp-go: minor
+github.com/tempoxyz/mpp-go: patch
 ---
 
-A local fee payer without `AllowedFeeTokens` now pays gas in OUSD first: its default fee tokens are OUSD, USDC.e, then pathUSD on mainnet, and OUSD, then pathUSD on Moderato (other chains keep pathUSD). It still uses the first of these it holds a balance of, falling back to the first. OUSD now has a default fee-payer policy, so sponsored transactions that pay gas in OUSD are accepted by default.
+Local fee payers without `AllowedFeeTokens` defaulted to OUSD first, then USDC.e on mainnet, then pathUSD, and picked the first whose balance covered the gas budget, else pathUSD. OUSD got a default fee-payer policy.

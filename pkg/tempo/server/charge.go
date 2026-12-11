@@ -116,8 +116,10 @@ type IntentConfig struct {
 	// MaxPriorityFeePerGas is lowered to a MaxFeePerGas set below its default.
 	FeePayerPolicy *FeePayerPolicy
 	// FeeToken fixes the fee token a local fee payer pays gas in. When empty,
-	// the local fee payer uses the first allowed fee token it holds a balance
-	// of, or the first allowed fee token. It must be an allowed fee token (New
+	// the local fee payer uses the first allowed fee token whose balance
+	// covers the transaction's gas budget (gas times maxFeePerGas), else the
+	// first it holds any balance of, else pathUSD when allowed, else the first
+	// allowed fee token. It must be an allowed fee token (New
 	// and NewIntent reject one missing from AllowedFeeTokens) and is ignored
 	// for a hosted fee payer.
 	FeeToken string
@@ -950,7 +952,7 @@ func (i *Intent) validateTransaction(
 				feeToken = tx.FeeToken
 			}
 			if i.feePayerSigner != nil {
-				feeToken, err = i.resolveFeeToken(ctx, validated.rpc, allowed)
+				feeToken, err = i.resolveFeeToken(ctx, validated.rpc, allowed, feePayerGasBudget(tx))
 				if err != nil {
 					return err
 				}
@@ -3171,10 +3173,32 @@ func (i *Intent) allowedFeeTokens(ctx context.Context, rpc tempo.RPCClient, requ
 	return allowed, nil
 }
 
+// attodollarsPerFeeTokenUnit converts a gas cost in attodollars (gas times
+// maxFeePerGas) to the 6-decimal units of a USD TIP-20 fee token.
+var attodollarsPerFeeTokenUnit = big.NewInt(1_000_000_000_000)
+
+// feePayerGasBudget returns the most tx can charge its fee payer for gas, in
+// fee token units: gas times maxFeePerGas, rounded up. It is at least 1.
+func feePayerGasBudget(tx *tempotx.Tx) *big.Int {
+	budget := big.NewInt(1)
+	if tx == nil || tx.MaxFeePerGas == nil || tx.MaxFeePerGas.Sign() <= 0 {
+		return budget
+	}
+	cost := new(big.Int).Mul(new(big.Int).SetUint64(tx.Gas), tx.MaxFeePerGas)
+	cost.Add(cost, new(big.Int).Sub(attodollarsPerFeeTokenUnit, big.NewInt(1)))
+	cost.Quo(cost, attodollarsPerFeeTokenUnit)
+	if cost.Cmp(budget) > 0 {
+		return cost
+	}
+	return budget
+}
+
 // resolveFeeToken picks the local fee payer's fee token: the configured
-// FeeToken, else the first allowed token the fee payer holds a balance of,
-// else the first allowed token. The result must be allowed.
-func (i *Intent) resolveFeeToken(ctx context.Context, rpc tempo.RPCClient, allowed []common.Address) (common.Address, error) {
+// FeeToken, else the first allowed token whose balance covers gasBudget,
+// else the first allowed token the fee payer holds any balance of, else
+// pathUSD when allowed, else the first allowed token. The result must be
+// allowed.
+func (i *Intent) resolveFeeToken(ctx context.Context, rpc tempo.RPCClient, allowed []common.Address, gasBudget *big.Int) (common.Address, error) {
 	if i.feeToken != (common.Address{}) {
 		if !slices.Contains(allowed, i.feeToken) {
 			return common.Address{}, mpp.ErrInvalidPayload("fee payer transaction fee token is not supported")
@@ -3182,10 +3206,24 @@ func (i *Intent) resolveFeeToken(ctx context.Context, rpc tempo.RPCClient, allow
 		return i.feeToken, nil
 	}
 	account := i.feePayerSigner.Address()
+	var held *common.Address
 	for _, token := range allowed {
-		if hasTokenBalance(ctx, rpc, token, account) {
+		balance, ok := tokenBalance(ctx, rpc, token, account)
+		if !ok || balance.Sign() <= 0 {
+			continue
+		}
+		if balance.Cmp(gasBudget) >= 0 {
 			return token, nil
 		}
+		if held == nil {
+			held = &token
+		}
+	}
+	if held != nil {
+		return *held, nil
+	}
+	if pathUSD := common.HexToAddress(tempo.PathUSDAddress); slices.Contains(allowed, pathUSD) {
+		return pathUSD, nil
 	}
 	return allowed[0], nil
 }
@@ -3224,22 +3262,25 @@ func (i *Intent) clock() time.Time {
 	return time.Now()
 }
 
-// hasTokenBalance reports whether account holds a nonzero TIP-20 balance.
-// Lookup failures count as no balance.
-func hasTokenBalance(ctx context.Context, rpc tempo.RPCClient, token, account common.Address) bool {
+// tokenBalance returns account's TIP-20 balance of token, and false when
+// the lookup fails.
+func tokenBalance(ctx context.Context, rpc tempo.RPCClient, token, account common.Address) (*big.Int, bool) {
 	response, err := rpc.SendRequest(ctx, "eth_call", map[string]any{
 		"to":   token.Hex(),
 		"data": "0x" + balanceOfSelector + addressToWord(account),
 	}, "latest")
 	if err != nil || response.CheckError() != nil {
-		return false
+		return nil, false
 	}
 	result, ok := response.Result.(string)
 	if !ok {
-		return false
+		return nil, false
 	}
 	balance, err := hexutil.DecodeBig(normalizeHexQuantity(result))
-	return err == nil && balance.Sign() > 0
+	if err != nil {
+		return nil, false
+	}
+	return balance, true
 }
 
 // normalizeHexQuantity strips leading zeros from a 32-byte eth_call word so
