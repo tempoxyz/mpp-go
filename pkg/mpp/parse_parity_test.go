@@ -22,7 +22,6 @@ func TestParseChallengeFindsPaymentAmongOtherSchemes(t *testing.T) {
 		{name: "before Bearer", header: payment + `, Bearer realm="fallback"`},
 		{name: "before Basic", header: payment + `, Basic realm="x"`},
 		{name: "before token68", header: payment + `, Bearer token68==`},
-		{name: "tab after scheme", header: "Payment\t" + payment[len("Payment "):]},
 	}
 
 	for _, tt := range tests {
@@ -160,7 +159,7 @@ func TestParseCredentialAcceptsLegacyOpaqueObject(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestChallengesFromResponseAcceptsTabAfterScheme(t *testing.T) {
+func TestChallengesFromResponseRejectsTabAfterScheme(t *testing.T) {
 	t.Parallel()
 
 	header, err := FormatChallenge(newTestChallenge(t))
@@ -168,10 +167,60 @@ func TestChallengesFromResponseAcceptsTabAfterScheme(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusPaymentRequired, Header: http.Header{}}
 	resp.Header.Add(HeaderWWWAuthenticate, "Payment\t"+header[len("Payment "):])
 
-	challenges, err := ChallengesFromResponse(resp)
-	require.NoError(t, err)
-	require.Len(t, challenges, 1)
-	assert.Equal(t, "tempo", challenges[0].Method)
+	_, err = ChallengesFromResponse(resp)
+	assert.ErrorContains(t, err, "invalid Payment scheme separator")
+}
+
+func TestParseChallengeRejectsAuthParamGrammarViolations(t *testing.T) {
+	t.Parallel()
+
+	params := ` id="abc", realm="api.example.com", method="tempo", intent="charge", request="e30"`
+	tests := []struct {
+		name   string
+		header string
+		want   string
+	}{
+		{name: "tab separator", header: "Payment\t" + params[1:], want: "invalid Payment scheme separator"},
+		{name: "tab after space", header: "Payment \t" + params[1:], want: "invalid Payment scheme separator"},
+		{name: "control", header: "Payment" + params + ", description=\"a\x01b\"", want: "control character"},
+		{name: "escaped delete", header: "Payment" + params + ", description=\"a\\\x7fb\"", want: "control character"},
+		{name: "line feed", header: "Payment" + params + ", description=\"a\nb\"", want: "control character"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := ParseChallenge(tt.header)
+			assert.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+func TestParseChallengeAcceptsTabsTheGrammarAllows(t *testing.T) {
+	t.Parallel()
+
+	params := `id="abc", realm="api.example.com", method="tempo", intent="charge", request="e30"`
+	for _, header := range []string{
+		"Payment \t, " + params,
+		"Payment " + params + ", description=\"a\tb\"",
+	} {
+		c, err := ParseChallenge(header)
+		require.NoError(t, err, header)
+		assert.Equal(t, "abc", c.ID)
+	}
+}
+
+func TestFormatChallengeRejectsControlCharacters(t *testing.T) {
+	t.Parallel()
+
+	c := newTestChallenge(t)
+	c.Description = "a\x01b"
+	_, err := FormatChallenge(c)
+	assert.ErrorContains(t, err, "control characters")
+
+	c.Description = "a\tb"
+	_, err = FormatChallenge(c)
+	assert.NoError(t, err)
 }
 
 func TestChallengeUnmarshalJSONOpaqueObject(t *testing.T) {
