@@ -129,8 +129,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
 	"time"
@@ -142,22 +144,36 @@ import (
 )
 
 func main() {
+	limit := client.AssetLimit{
+		Network: "eip155:42431",
+		Asset:   tempo.OUSDAddress,
+		Amount:  big.NewInt(500_000), // 0.50 OUSD per payment
+	}
 	method, err := charge.New(charge.Config{
-		PrivateKey: os.Getenv("MPP_PRIVATE_KEY"),
-		RPCURL:     "https://rpc.moderato.tempo.xyz",
-		// Allow at most 0.50 OUSD per payment.
-		PaymentPolicy: charge.MaxAmount(tempo.OUSDAddress, "0.50", 6),
+		PrivateKey:    os.Getenv("MPP_PRIVATE_KEY"),
+		RPCURL:        "https://rpc.moderato.tempo.xyz",
+		PaymentPolicy: charge.MaxAtomicAmount(limit.Asset, limit.Amount),
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	c := client.New([]client.Method{method})
+	// Skip offers outside the limit before choosing a Challenge.
+	c := client.New([]client.Method{method}, client.WithMaxPayment(limit))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	response, err := c.Get(ctx, "https://api.example.com/paid")
 	if err != nil {
-		log.Fatal("request failed; check payment status before retrying")
+		switch {
+		case errors.Is(err, client.ErrPaymentLimitExceeded), errors.Is(err, charge.ErrPaymentPolicy):
+			log.Fatal("payment declined: check the amount, currency and network")
+		case errors.Is(err, client.ErrNoMethodFound):
+			log.Fatal("no supported payment method")
+		case errors.Is(err, client.ErrHTTPSRequired):
+			log.Fatal("use an HTTPS endpoint")
+		default:
+			log.Fatal("request failed; check payment status before retrying")
+		}
 	}
 	defer response.Body.Close()
 
