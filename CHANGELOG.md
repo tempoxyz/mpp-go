@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.2`
+
+### Patch Changes
+
+- Challenge parsing rejected quoted values containing control characters and a Payment scheme followed by anything but a space, matching mppx. Formatting a challenge with control characters failed. (by @brendanjryan, [#385](https://github.com/tempoxyz/mpp-go/pull/385))
+
 ## `github.com/tempoxyz/mpp-go@0.13.1`
 
 ### Patch Changes
