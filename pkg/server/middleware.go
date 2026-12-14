@@ -404,3 +404,29 @@ func writeProblem(w http.ResponseWriter, err error) {
 	w.WriteHeader(problem.Status)
 	json.NewEncoder(w).Encode(problem.ProblemDetails(""))
 }
+
+// ChargeFunc wraps a fixed-price handler with [ChargeMiddleware]. The amount
+// uses the same units as ChargeParams.Amount. For other route options, use
+// [ChargeMiddleware] directly.
+//
+//	mux.Handle("GET /weather", payment.ChargeFunc("0.50", weather))
+func (m *Mpp) ChargeFunc(amount string, next http.HandlerFunc) http.Handler {
+	if next == nil {
+		panic("server: nil charge handler")
+	}
+	return ChargeMiddleware(m, ChargeParams{Amount: amount})(next)
+}
+
+// PaymentFromRequest returns the Credential and Receipt from the request
+// context. It returns nil, nil, false if either is absent or r is nil.
+// It reads context values only; it does not verify a payment.
+func PaymentFromRequest(r *http.Request) (*mpp.Credential, *mpp.Receipt, bool) {
+	if r == nil {
+		return nil, nil, false
+	}
+	cred, receipt := CredentialFromContext(r.Context()), ReceiptFromContext(r.Context())
+	if cred == nil || receipt == nil {
+		return nil, nil, false
+	}
+	return cred, receipt, true
+}
