@@ -88,7 +88,7 @@ jobs:
       matrix:
         # The minimum Go version go.mod declares (the lowest 1.26 release
         # govulncheck reports clean), and the latest release.
-        go-version: ['1.26.11', 'stable']
+        go-version: ['minimum', 'stable']
     permissions:
       contents: read
       id-token: write
@@ -104,7 +104,8 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         id: setup-go
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version: ${{ matrix.go-version == 'stable' && 'stable' || '' }}
+          go-version-file: ${{ matrix.go-version == 'minimum' && 'go.mod' || '' }}
           cache: false
       - name: Cache Go modules
         id: go-cache
