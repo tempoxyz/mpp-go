@@ -137,3 +137,11 @@ func parseUnits(value string, decimals int) (*big.Int, error) {
 	}
 	return units, nil
 }
+
+// MaxAmountAnyCurrency applies the same per-payment limit to every currency.
+// It is equivalent to MaxAmount("", maxAmount, decimals). Use it only when
+// all accepted tokens share the same decimals and value; it does not check
+// token addresses or convert between currencies.
+func MaxAmountAnyCurrency(maxAmount string, decimals int) PaymentPolicy {
+	return MaxAmount("", maxAmount, decimals)
+}
