@@ -1,5 +1,16 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.3`
+
+### Patch Changes
+
+- Added NewHTTPClient and MaxAmountAnyCurrency for Tempo charge clients. (by @brendanjryan, [#395](https://github.com/tempoxyz/mpp-go/pull/395))
+- Added checks that build the client and server quickstarts in separate Go modules. (by @brendanjryan, [#394](https://github.com/tempoxyz/mpp-go/pull/394))
+- Updated the Go quickstarts to install the packages they import and check setup and response errors. (by @brendanjryan, [#393](https://github.com/tempoxyz/mpp-go/pull/393))
+- Added ChargeFunc for fixed-price HTTP handlers and PaymentFromRequest for reading the Credential and Receipt together. (by @brendanjryan, [#396](https://github.com/tempoxyz/mpp-go/pull/396))
+- Updated the Go and Node setup actions and the release tooling used to verify and publish the SDK. (by @brendanjryan, [#392](https://github.com/tempoxyz/mpp-go/pull/392))
+- Raised the minimum Go version to 1.26.12 for standard library security fixes. Updated the Go SDK and test dependencies together, including go-ethereum 1.17.11 and the MCP Go SDK 1.9.1. (by @brendanjryan, [#390](https://github.com/tempoxyz/mpp-go/pull/390))
+
 ## `github.com/tempoxyz/mpp-go@0.13.2`
 
 ### Patch Changes
