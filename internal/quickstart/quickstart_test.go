@@ -11,6 +11,9 @@ import (
 // Build each complete README program as a separate consumer. The SDK's own
 // go.sum and the other side's imports must not fill in missing dependencies.
 func TestQuickStart(t *testing.T) {
+	if testing.Short() || (os.Getenv("GITHUB_ACTIONS") != "true" && os.Getenv("MPP_TEST_QUICKSTART") != "1") {
+		t.Skip("set MPP_TEST_QUICKSTART=1 to run go get in fresh modules")
+	}
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
