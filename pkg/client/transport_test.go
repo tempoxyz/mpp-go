@@ -1203,8 +1203,9 @@ func TestTransport_RoundTrip_UnknownOutcomeNamesCallerPushTransaction(t *testing
 	assert.Zero(t, method.calls)
 }
 
-func TestTransport_RoundTrip_TabAfterPaymentScheme(t *testing.T) {
+func TestTransport_RoundTrip_RejectsTabAfterPaymentScheme(t *testing.T) {
 	var challenge *mpp.Challenge
+	paid := false
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "" {
@@ -1213,6 +1214,7 @@ func TestTransport_RoundTrip_TabAfterPaymentScheme(t *testing.T) {
 			w.WriteHeader(http.StatusPaymentRequired)
 			return
 		}
+		paid = true
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -1222,9 +1224,9 @@ func TestTransport_RoundTrip_TabAfterPaymentScheme(t *testing.T) {
 	tr := newTestTransport([]Method{method}, nil)
 	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
 	resp, err := tr.RoundTrip(req)
-	if !assert.NoError(t, err) {
-		return
+	if err == nil {
+		defer resp.Body.Close()
+		assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
 	}
-	defer resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.False(t, paid, "a tab may not separate the Payment scheme from its auth-params")
 }
