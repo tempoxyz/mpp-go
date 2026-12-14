@@ -270,9 +270,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 
-		// An expired caller credential may already have settled. Let the caller
+		// An expired caller or Stripe credential may already have settled. Let the caller
 		// reconcile it instead of automatically authorizing a replacement.
-		if callerPaid && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired {
+		if (callerPaid || (sent && sentChallenge != nil && sentChallenge.Method == "stripe")) && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired {
 			return resp, nil
 		}
 
