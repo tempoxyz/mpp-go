@@ -418,15 +418,17 @@ func (m *Mpp) ChargeFunc(amount string, next http.HandlerFunc) http.Handler {
 }
 
 // PaymentFromRequest returns the Credential and Receipt from the request
-// context. It returns nil, nil, false if either is absent or r is nil.
+// context. The boolean reports whether a Credential is present. A custom
+// intent may return a nil Receipt even on success. A nil request or missing
+// Credential returns nil, nil, false.
 // It reads context values only; it does not verify a payment.
 func PaymentFromRequest(r *http.Request) (*mpp.Credential, *mpp.Receipt, bool) {
 	if r == nil {
 		return nil, nil, false
 	}
-	cred, receipt := CredentialFromContext(r.Context()), ReceiptFromContext(r.Context())
-	if cred == nil || receipt == nil {
+	cred := CredentialFromContext(r.Context())
+	if cred == nil {
 		return nil, nil, false
 	}
-	return cred, receipt, true
+	return cred, ReceiptFromContext(r.Context()), true
 }

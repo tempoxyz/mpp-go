@@ -579,10 +579,19 @@ func TestChargeFunc(t *testing.T) {
 
 func TestPaymentFromRequestMissing(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	for _, req := range []*http.Request{nil, r, r.WithContext(ContextWithPayment(r.Context(), nil, &mpp.Receipt{})), r.WithContext(ContextWithPayment(r.Context(), &mpp.Credential{}, nil))} {
+	for _, req := range []*http.Request{nil, r, r.WithContext(ContextWithPayment(r.Context(), nil, &mpp.Receipt{}))} {
 		cred, receipt, ok := PaymentFromRequest(req)
 		require.False(t, ok)
 		require.Nil(t, cred)
 		require.Nil(t, receipt)
 	}
+}
+
+func TestPaymentFromRequestWithoutReceipt(t *testing.T) {
+	want := &mpp.Credential{Source: "did:key:z6Mkrdemo"}
+	ctx := ContextWithPayment(t.Context(), want, nil)
+	cred, receipt, ok := PaymentFromRequest(httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil))
+	require.True(t, ok)
+	require.Same(t, want, cred)
+	require.Nil(t, receipt)
 }
