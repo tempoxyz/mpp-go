@@ -37,8 +37,11 @@ Package docs:
 
 ## Install
 
+In your Go module, install the package for the side you use (or both):
+
 ```bash
-go get github.com/tempoxyz/mpp-go
+go get github.com/tempoxyz/mpp-go/pkg/tempo/client
+go get github.com/tempoxyz/mpp-go/pkg/tempo/server
 ```
 
 ## Quick Start
@@ -52,6 +55,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
@@ -59,15 +63,18 @@ import (
 )
 
 func main() {
-	method, _ := charge.New(charge.Config{
+	method, err := charge.New(charge.Config{
 		// Development only; use a shared persistent Store in production.
 		Store:     tempo.NewMemoryStore(),
 		RPCURL:    "https://rpc.moderato.tempo.xyz",
 		Recipient: "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	// Secret must be at least 32 bytes (generate with: openssl rand -base64 32).
-	payment, err := server.New(method, "api.example.com", "replace-me-with-a-32-byte-min-secret")
+	// Set MPP_SECRET_KEY to at least 32 random bytes (openssl rand -base64 32).
+	payment, err := server.New(method, "api.example.com", os.Getenv("MPP_SECRET_KEY"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -82,7 +89,7 @@ func main() {
 		})
 	}))
 
-	_ = http.ListenAndServe(":8080", handler)
+	log.Fatal(http.ListenAndServe(":8080", handler))
 }
 ```
 
@@ -114,6 +121,8 @@ verification delegates replay protection to the relay.
 
 ### Client
 
+Set `MPP_PRIVATE_KEY` to a funded Moderato testnet key and replace the example URL with your paid endpoint.
+
 ```go
 package main
 
@@ -121,35 +130,52 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
+	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/client"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
+	"github.com/tempoxyz/mpp-go/pkg/tempo"
 	charge "github.com/tempoxyz/mpp-go/pkg/tempo/client"
 )
 
 func main() {
-	method, _ := charge.New(charge.Config{
+	method, err := charge.New(charge.Config{
 		PrivateKey: os.Getenv("MPP_PRIVATE_KEY"),
 		RPCURL:     "https://rpc.moderato.tempo.xyz",
-		// Pay at most 0.50 per request, in any of the 6-decimal Tempo stablecoins.
-		PaymentPolicy: charge.MaxAmount("", "0.50", 6),
+		// Allow at most 0.50 OUSD per payment.
+		PaymentPolicy: charge.MaxAmount(tempo.OUSDAddress, "0.50", 6),
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	c := client.New([]client.Method{method})
-	response, err := c.Get(context.Background(), "https://api.example.com/paid")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	response, err := c.Get(ctx, "https://api.example.com/paid")
 	if err != nil {
-		panic(err)
+		log.Fatal("request failed; check payment status before retrying")
 	}
 	defer response.Body.Close()
 
-	receipt, _ := mpp.ParseReceipt(response.Header.Get("Payment-Receipt"))
+	if response.StatusCode != http.StatusOK {
+		log.Fatalf("unexpected HTTP status: %d", response.StatusCode)
+	}
+	receipt, err := mpp.ReceiptFromResponse(response)
+	if err != nil {
+		log.Fatal("missing or invalid payment receipt")
+	}
 
 	var body struct {
 		Data  string `json:"data"`
 		Payer string `json:"payer"`
 	}
-	_ = json.NewDecoder(response.Body).Decode(&body)
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+		log.Fatal("invalid response body")
+	}
 
 	fmt.Printf("paid request for %q from %s with receipt %s\n", body.Data, body.Payer, receipt.Reference)
 }
