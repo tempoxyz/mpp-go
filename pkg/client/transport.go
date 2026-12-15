@@ -644,13 +644,20 @@ func parseCallerCredential(value string) (*mpp.Credential, error) {
 		value = scheme + " " + strings.TrimLeft(token, " \t")
 	}
 	cred, err := mpp.ParseCredential(value)
-	if errors.Is(err, mpp.ErrUnsupportedCredentialHeader) {
-		// The caller's own credential echoes a header a received challenge
-		// may not select. It still names the payment the caller made (a push
-		// credential's is already on chain), so read it without that header.
-		cred, err = parseCredentialWithoutHeader(value)
+	if err == nil {
+		return cred, nil
 	}
-	return cred, err
+	// The caller's own credential may predate a stricter parse: its echo
+	// may omit realm (servers now require it) or name a header a received
+	// challenge may not select. It still names the payment the caller made
+	// (a push credential's is already on chain), so read it with a missing
+	// realm as empty and, when the header is the problem, without that header.
+	if legacy, legacyErr := parseLegacyCallerCredential(value, false); legacyErr == nil {
+		return legacy, nil
+	} else if errors.Is(err, mpp.ErrUnsupportedCredentialHeader) || errors.Is(legacyErr, mpp.ErrUnsupportedCredentialHeader) {
+		return parseLegacyCallerCredential(value, true)
+	}
+	return nil, err
 }
 
 // challengeFromEcho returns the Challenge cred echoes, or nil for a nil cred.
@@ -672,9 +679,10 @@ func challengeFromEcho(cred *mpp.Credential) *mpp.Challenge {
 	}
 }
 
-// parseCredentialWithoutHeader parses a Payment credential after removing the
-// header member of its challenge echo.
-func parseCredentialWithoutHeader(value string) (*mpp.Credential, error) {
+// parseLegacyCallerCredential parses a Payment credential after reading a
+// missing or null realm in its challenge echo as empty and, when dropHeader is
+// set, removing the echo's header member.
+func parseLegacyCallerCredential(value string, dropHeader bool) (*mpp.Credential, error) {
 	_, token, _ := strings.Cut(value, " ")
 	data, err := mpp.B64Decode(strings.TrimSpace(token))
 	if err != nil {
@@ -684,7 +692,12 @@ func parseCredentialWithoutHeader(value string) (*mpp.Credential, error) {
 	if !ok {
 		return nil, errors.New("mpp: credential challenge must be an object")
 	}
-	delete(challenge, "header")
+	if realm, ok := challenge["realm"]; !ok || realm == nil {
+		challenge["realm"] = ""
+	}
+	if dropHeader {
+		delete(challenge, "header")
+	}
 	encoded, err := json.Marshal(data)
 	if err != nil {
 		return nil, err

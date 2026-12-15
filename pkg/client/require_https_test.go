@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -168,5 +169,31 @@ func TestTransportRequireHTTPSFindsCustomFieldCredential(t *testing.T) {
 		_, err = transport.RoundTrip(req)
 		assert.ErrorIs(t, err, ErrHTTPSRequired)
 		assert.False(t, dispatched)
+	}
+}
+
+func TestTransportRequireHTTPSFindsCustomFieldCredentialWithoutRealm(t *testing.T) {
+	for name, challenge := range map[string]string{
+		"missing": `{"id":"abc","method":"tempo","intent":"charge","request":"e30"}`,
+		"null":    `{"id":"abc","realm":null,"method":"tempo","intent":"charge","request":"e30"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(`{"challenge":`+challenge+`,"payload":{}}`))
+			_, err := mpp.ParseCredential(value)
+			require.Error(t, err)
+			dispatched := false
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				dispatched = true
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+			})
+			transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Payment-Credential", value)
+			_, err = transport.RoundTrip(req)
+			assert.ErrorIs(t, err, ErrHTTPSRequired)
+			assert.False(t, dispatched)
+		})
 	}
 }
