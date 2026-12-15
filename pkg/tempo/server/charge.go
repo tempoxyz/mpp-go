@@ -855,6 +855,21 @@ func (i *Intent) validateProof(
 	if err != nil {
 		return mpp.ErrVerificationFailed("failed to construct proof payload")
 	}
+	// A TIP-1165 pre-authorized signature bundles the root key's
+	// authorization of an access key the chain may not have registered yet,
+	// as mppx verifies it (viem's verifyHash in allowAccessKey mode).
+	if raw, err := hexutil.Decode(validated.payload.Signature); err == nil && isPreAuthorizedSignature(raw) {
+		valid, err := verifyPreAuthorizedProof(ctx, validated.rpc, chainID, common.HexToAddress(source.address), proofHash, raw)
+		if err != nil {
+			return mpp.ErrVerificationFailed("failed to verify proof signature")
+		}
+		if !valid {
+			return mpp.ErrInvalidPayload("proof signature does not match source")
+		}
+		validated.challengeBound = true
+		validated.sender = common.HexToAddress(source.address)
+		return nil
+	}
 	proofSigner, err := recoverProofSigner(proofHash, validated.payload.Signature, common.HexToAddress(source.address))
 	if err != nil {
 		return mpp.ErrInvalidPayload("proof signature is invalid")
@@ -2586,28 +2601,11 @@ func isActiveAccessKey(ctx context.Context, rpc tempo.RPCClient, account, access
 	if err != nil {
 		return false, err
 	}
-	if len(resultBytes) < 160 {
-		return false, fmt.Errorf("getKey result too short")
+	key, err := parseAccessKeyInfo(resultBytes)
+	if err != nil {
+		return false, err
 	}
-	// A key is active only when the keychain stores it under its own,
-	// non-zero key ID.
-	keyID := common.BytesToAddress(resultBytes[44:64])
-	if keyID == (common.Address{}) || keyID != accessKey {
-		return false, nil
-	}
-	// As mppx (Actions.accessKey.getMetadata): a key is active while it is
-	// not revoked and its expiry is in the future, so a stored expiry of 0
-	// (an unknown key) is inactive.
-	expiry := new(big.Int).SetBytes(resultBytes[64:96])
-	if expiry.Cmp(big.NewInt(time.Now().Unix())) <= 0 {
-		return false, nil
-	}
-	for _, value := range resultBytes[128:160] {
-		if value != 0 {
-			return false, nil
-		}
-	}
-	return true, nil
+	return key.active(accessKey), nil
 }
 
 // configurableAccountAddress is the TIP-1107 configurable account precompile.
