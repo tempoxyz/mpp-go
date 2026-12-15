@@ -335,9 +335,8 @@ func TestDefaultFeePayerPoliciesUnchanged(t *testing.T) {
 		"0x20C0000000000000000000000000000000000000": want,
 		"0x20C0000000000000000000000000000000000001": want,
 		"0x20C000000000000000000000b9537d11c60E8b50": want,
+		"0x20c0000000000000000000006a37DA5C996874BE": want,
 	}, intent.feePayerPolicy)
-	_, ok := intent.feePayerPolicy[common.HexToAddress(ousdAddress).Hex()]
-	assert.False(t, ok, "OUSD must not be a default sponsored fee token")
 
 	raw := defaultFeePayerPolicies()
 	keys := make([]string, 0, len(raw))
@@ -348,6 +347,7 @@ func TestDefaultFeePayerPoliciesUnchanged(t *testing.T) {
 		"0x20c0000000000000000000000000000000000000",
 		"0x20C0000000000000000000000000000000000001",
 		"0x20C000000000000000000000b9537d11c60E8b50",
+		"0x20c0000000000000000000006a37DA5C996874BE",
 	}, keys)
 }
 

@@ -32,6 +32,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	mppserver "github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/feetoken"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/rpccache"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/txsend"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/zone"
@@ -107,8 +108,9 @@ type IntentConfig struct {
 	// tried in this order and independent of the charge currency. A hosted fee
 	// payer chooses its own fee token, which must be listed when this list is
 	// set; when nil, a hosted fee payer's choice is not restricted, as in
-	// mppx. When nil, a local fee payer pays in pathUSD or, on mainnet,
-	// USDC.e. A non-nil list must name at least one valid address.
+	// mppx. When nil, a local fee payer pays in OUSD, the chain's default
+	// currency (USDC.e on mainnet), then pathUSD, as in mppx. A non-nil list
+	// must name at least one valid address.
 	AllowedFeeTokens []string
 	// FeePayerPolicy sets the sponsorship limits applied to every allowed fee
 	// token, as mppx's feePayerPolicy does. Nil fields keep the defaults
@@ -116,8 +118,11 @@ type IntentConfig struct {
 	// MaxPriorityFeePerGas is lowered to a MaxFeePerGas set below its default.
 	FeePayerPolicy *FeePayerPolicy
 	// FeeToken fixes the fee token a local fee payer pays gas in. When empty,
-	// the local fee payer uses the first allowed fee token it holds a balance
-	// of, or the first allowed fee token. It must be an allowed fee token (New
+	// the local fee payer uses the first allowed fee token whose balance
+	// covers the transaction's gas budget (gas times maxFeePerGas), else the
+	// first it holds any balance of, else the first allowed fee token
+	// (pathUSD in place of a leading OUSD), as in mppx. It must be an allowed
+	// fee token (New
 	// and NewIntent reject one missing from AllowedFeeTokens) and is ignored
 	// for a hosted fee payer.
 	FeeToken string
@@ -950,7 +955,15 @@ func (i *Intent) validateTransaction(
 				feeToken = tx.FeeToken
 			}
 			if i.feePayerSigner != nil {
-				feeToken, err = i.resolveFeeToken(ctx, validated.rpc, allowed)
+				feeToken, err = i.resolveFeeToken(ctx, validated.rpc, allowed, func(token common.Address) *big.Int {
+					// Size each token's budget by its own sponsor policy, as
+					// the preflight does.
+					policy, err := i.sponsorPolicyFor(token)
+					if err != nil {
+						policy = defaultFeePayerPolicy()
+					}
+					return feePayerGasBudget(tx, policy)
+				})
 				if err != nil {
 					return err
 				}
@@ -3127,6 +3140,7 @@ func defaultFeePayerPolicies() map[string]FeePayerPolicy {
 		"0x20c0000000000000000000000000000000000000": policy,
 		tempotx.AlphaUSDAddress.Hex():                policy,
 		tempo.USDCEAddress:                           policy,
+		tempo.OUSDAddress:                            policy,
 	}
 }
 
@@ -3139,8 +3153,8 @@ func defaultFeePayerPolicy() FeePayerPolicy {
 }
 
 // allowedFeeTokens returns the ordered fee tokens a local fee payer may pay
-// gas in: the configured AllowedFeeTokens, or mppx's defaults of
-// pathUSD plus the chain's default currency (USDC.e on mainnet), limited to
+// gas in: the configured AllowedFeeTokens, or mppx's defaults of OUSD, the
+// chain's default currency (USDC.e on mainnet), then pathUSD, limited to
 // tokens with a fee-payer policy.
 func (i *Intent) allowedFeeTokens(ctx context.Context, rpc tempo.RPCClient, request tempo.ChargeRequest) ([]common.Address, error) {
 	if i.feeTokens != nil {
@@ -3150,10 +3164,7 @@ func (i *Intent) allowedFeeTokens(ctx context.Context, rpc tempo.RPCClient, requ
 	if err != nil {
 		return nil, err
 	}
-	candidates := []common.Address{common.HexToAddress(tempo.PathUSDAddress)}
-	if chainID == tempotx.ChainIdMainnet {
-		candidates = append(candidates, common.HexToAddress(tempo.USDCEAddress))
-	}
+	candidates := feetoken.DefaultTokens(chainID)
 	allowed := make([]common.Address, 0, len(candidates))
 	for _, token := range candidates {
 		if _, ok := i.feePayerPolicy[token.Hex()]; ok {
@@ -3166,23 +3177,44 @@ func (i *Intent) allowedFeeTokens(ctx context.Context, rpc tempo.RPCClient, requ
 	return allowed, nil
 }
 
+// attodollarsPerFeeTokenUnit converts a gas cost in attodollars (gas times
+// maxFeePerGas) to the 6-decimal units of a USD TIP-20 fee token.
+var attodollarsPerFeeTokenUnit = big.NewInt(1_000_000_000_000)
+
+// feePayerGasBudget returns the most tx can charge its fee payer for gas in
+// a fee token with sponsor policy, in fee token units: the sponsored
+// preflight's gas (sponsoredSimulationGas, which covers the broadcast too)
+// times maxFeePerGas, rounded up. It is at least 1.
+func feePayerGasBudget(tx *tempotx.Tx, policy FeePayerPolicy) *big.Int {
+	budget := big.NewInt(1)
+	if tx == nil || tx.MaxFeePerGas == nil || tx.MaxFeePerGas.Sign() <= 0 {
+		return budget
+	}
+	gas := new(big.Int).SetUint64(sponsoredSimulationGas(tx, policy))
+	cost := new(big.Int).Mul(gas, tx.MaxFeePerGas)
+	cost.Add(cost, new(big.Int).Sub(attodollarsPerFeeTokenUnit, big.NewInt(1)))
+	cost.Quo(cost, attodollarsPerFeeTokenUnit)
+	if cost.Cmp(budget) > 0 {
+		return cost
+	}
+	return budget
+}
+
 // resolveFeeToken picks the local fee payer's fee token: the configured
-// FeeToken, else the first allowed token the fee payer holds a balance of,
-// else the first allowed token. The result must be allowed.
-func (i *Intent) resolveFeeToken(ctx context.Context, rpc tempo.RPCClient, allowed []common.Address) (common.Address, error) {
+// FeeToken, else the first allowed token whose balance covers its gas budget
+// (gasBudget(token)), else the first allowed token the fee payer holds any
+// balance of, else the first allowed token (pathUSD in place of a leading
+// OUSD), as mppx's resolveFeeToken. When another balance could not be read,
+// that fallback beats a held token that does not cover its budget. The
+// result must be allowed.
+func (i *Intent) resolveFeeToken(ctx context.Context, rpc tempo.RPCClient, allowed []common.Address, gasBudget func(common.Address) *big.Int) (common.Address, error) {
 	if i.feeToken != (common.Address{}) {
 		if !slices.Contains(allowed, i.feeToken) {
 			return common.Address{}, mpp.ErrInvalidPayload("fee payer transaction fee token is not supported")
 		}
 		return i.feeToken, nil
 	}
-	account := i.feePayerSigner.Address()
-	for _, token := range allowed {
-		if hasTokenBalance(ctx, rpc, token, account) {
-			return token, nil
-		}
-	}
-	return allowed[0], nil
+	return feetoken.Resolve(ctx, rpc, i.feePayerSigner.Address(), allowed, gasBudget), nil
 }
 
 // coSignWithFeeToken co-signs a copy of the sender-signed transaction with
@@ -3217,34 +3249,6 @@ func (i *Intent) clock() time.Time {
 		return i.now()
 	}
 	return time.Now()
-}
-
-// hasTokenBalance reports whether account holds a nonzero TIP-20 balance.
-// Lookup failures count as no balance.
-func hasTokenBalance(ctx context.Context, rpc tempo.RPCClient, token, account common.Address) bool {
-	response, err := rpc.SendRequest(ctx, "eth_call", map[string]any{
-		"to":   token.Hex(),
-		"data": "0x" + balanceOfSelector + addressToWord(account),
-	}, "latest")
-	if err != nil || response.CheckError() != nil {
-		return false
-	}
-	result, ok := response.Result.(string)
-	if !ok {
-		return false
-	}
-	balance, err := hexutil.DecodeBig(normalizeHexQuantity(result))
-	return err == nil && balance.Sign() > 0
-}
-
-// normalizeHexQuantity strips leading zeros from a 32-byte eth_call word so
-// it decodes as a hex quantity.
-func normalizeHexQuantity(value string) string {
-	trimmed := strings.TrimLeft(strings.TrimPrefix(strings.TrimPrefix(value, "0x"), "0X"), "0")
-	if trimmed == "" {
-		return "0x0"
-	}
-	return "0x" + trimmed
 }
 
 func chargeChainID(ctx context.Context, rpc tempo.RPCClient, request tempo.ChargeRequest) (int64, error) {

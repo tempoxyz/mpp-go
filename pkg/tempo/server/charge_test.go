@@ -94,6 +94,8 @@ type mockRPC struct {
 	// calls are recorded in balanceCalls, not callRequests or onCall.
 	balances     map[common.Address]*big.Int
 	balanceCalls []common.Address
+	// balanceErrors fails the balanceOf eth_calls of these tokens.
+	balanceErrors map[common.Address]bool
 }
 
 type recordingStore struct {
@@ -173,6 +175,9 @@ func (m *mockRPC) SendRequest(_ context.Context, method string, params ...interf
 				if data, _ := callObject["data"].(string); strings.HasPrefix(data, "0x70a08231") {
 					token := common.HexToAddress(callObject["to"].(string))
 					m.balanceCalls = append(m.balanceCalls, token)
+					if m.balanceErrors[token] {
+						return nil, errors.New("balance unavailable")
+					}
 					balance := m.balances[token]
 					if balance == nil {
 						balance = new(big.Int)
