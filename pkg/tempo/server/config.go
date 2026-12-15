@@ -1,6 +1,7 @@
 package chargeserver
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -83,6 +84,14 @@ type Config struct {
 	//
 	// Deprecated: Use CredentialGrace, which also covers hash credentials.
 	ZoneCredentialGrace time.Duration
+	// PrepareBroadcast receives a transaction credential's exact final bytes
+	// before broadcast; see IntentConfig.PrepareBroadcast. It can't be
+	// combined with Relay.
+	PrepareBroadcast func(ctx context.Context, serializedTransaction string) error
+	// SimulateBeforeBroadcast set to false skips the pre-broadcast
+	// simulations of payer-funded transactions; see
+	// IntentConfig.SimulateBeforeBroadcast. It can't be combined with Relay.
+	SimulateBeforeBroadcast *bool
 	// Relay delegates credential validation and finalization to Tempo API or
 	// a compatible MPP relay. It cannot be combined with Intent.
 	Relay *RelayConfig
@@ -105,6 +114,11 @@ func New(config Config) (*Method, error) {
 	// hash or zone credential settled before its challenge expired.
 	if config.Relay != nil && resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace) != 0 {
 		return nil, fmt.Errorf("tempo server: CredentialGrace is not supported with Relay")
+	}
+	// A relay broadcasts credentials itself, so the local broadcast that
+	// runs these never does.
+	if config.Relay != nil && (config.PrepareBroadcast != nil || (config.SimulateBeforeBroadcast != nil && !*config.SimulateBeforeBroadcast)) {
+		return nil, fmt.Errorf("tempo server: PrepareBroadcast and SimulateBeforeBroadcast false are not supported with Relay")
 	}
 	if _, err := resolveCurrencies(config.Currencies, config.ChainID); err != nil {
 		return nil, err
@@ -140,6 +154,9 @@ func New(config Config) (*Method, error) {
 			Store:              config.Store,
 			ExpireReplayKeys:   config.ExpireReplayKeys,
 			CredentialGrace:    resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace),
+
+			PrepareBroadcast:        config.PrepareBroadcast,
+			SimulateBeforeBroadcast: config.SimulateBeforeBroadcast,
 		})
 		if err != nil {
 			return nil, err
