@@ -604,7 +604,8 @@ func isPaymentMember(member string) bool {
 // payment already made. Only when neither field holds a Payment credential is
 // another field used (a challenge may name a custom credential field), and a
 // Payment-shaped value there that does not parse is not unreadable, so
-// unrelated metadata such as "X-Status: Payment pending" cannot block payment.
+// unrelated metadata such as "X-Status: Payment pending" cannot block payment,
+// unless it is a credential refused only for its realm or header.
 func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp.Challenge, cred *mpp.Credential) {
 	supported, other := paymentCredentialValues(header)
 	if len(supported) > 0 {
@@ -626,12 +627,21 @@ func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp
 	// Every value is read, since header map order is random: one that
 	// parses is the caller's Credential, whichever field holds it.
 	for _, value := range other {
-		if cred, err := parseCallerCredential(value); err == nil {
+		cred, err := parseCallerCredential(value)
+		if err == nil {
 			return true, false, challengeFromEcho(cred), cred
 		}
+		// A value that passed every check but realm or header is a
+		// credential, not metadata, even when its compatibility read fails.
+		unreadable = unreadable || errors.Is(err, errCallerCredentialUnreadable)
 	}
-	return true, false, nil, nil
+	return true, unreadable, nil, nil
 }
+
+// errCallerCredentialUnreadable marks a caller's credential that the strict
+// parse refused only for its realm or header and that the compatibility read
+// could not recover.
+var errCallerCredentialUnreadable = errors.New("mpp: caller credential unreadable")
 
 // parseCallerCredential parses a Payment credential the caller set.
 func parseCallerCredential(value string) (*mpp.Credential, error) {
@@ -657,12 +667,16 @@ func parseCallerCredential(value string) (*mpp.Credential, error) {
 	if !errors.Is(err, mpp.ErrUnsupportedCredentialHeader) && !isMissingRealm(err) {
 		return nil, err
 	}
-	if legacy, legacyErr := parseLegacyCallerCredential(value, false); legacyErr == nil {
-		return legacy, nil
-	} else if errors.Is(err, mpp.ErrUnsupportedCredentialHeader) || errors.Is(legacyErr, mpp.ErrUnsupportedCredentialHeader) {
-		return parseLegacyCallerCredential(value, true)
+	legacy, legacyErr := parseLegacyCallerCredential(value, false)
+	if legacyErr != nil && (errors.Is(err, mpp.ErrUnsupportedCredentialHeader) || errors.Is(legacyErr, mpp.ErrUnsupportedCredentialHeader)) {
+		legacy, legacyErr = parseLegacyCallerCredential(value, true)
 	}
-	return nil, err
+	if legacyErr != nil {
+		// The rewrite can push an in-limit value over the size limit: the
+		// value is still a credential, so it is reported as unreadable.
+		return nil, fmt.Errorf("%w: %w", errCallerCredentialUnreadable, err)
+	}
+	return legacy, nil
 }
 
 // isMissingRealm reports whether err is ParseCredential's refusal of a
