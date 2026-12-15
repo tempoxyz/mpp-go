@@ -652,12 +652,23 @@ func parseCallerCredential(value string) (*mpp.Credential, error) {
 	// challenge may not select. It still names the payment the caller made
 	// (a push credential's is already on chain), so read it with a missing
 	// realm as empty and, when the header is the problem, without that header.
+	// Only those two failures fall back: both are found after the size and
+	// encoding checks, so a credential that fails those stays unreadable.
+	if !errors.Is(err, mpp.ErrUnsupportedCredentialHeader) && !isMissingRealm(err) {
+		return nil, err
+	}
 	if legacy, legacyErr := parseLegacyCallerCredential(value, false); legacyErr == nil {
 		return legacy, nil
 	} else if errors.Is(err, mpp.ErrUnsupportedCredentialHeader) || errors.Is(legacyErr, mpp.ErrUnsupportedCredentialHeader) {
 		return parseLegacyCallerCredential(value, true)
 	}
 	return nil, err
+}
+
+// isMissingRealm reports whether err is ParseCredential's refusal of a
+// challenge echo without realm.
+func isMissingRealm(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "credential challenge missing required field: realm")
 }
 
 // challengeFromEcho returns the Challenge cred echoes, or nil for a nil cred.

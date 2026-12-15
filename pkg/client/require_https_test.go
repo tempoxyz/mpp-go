@@ -197,3 +197,17 @@ func TestTransportRequireHTTPSFindsCustomFieldCredentialWithoutRealm(t *testing.
 		})
 	}
 }
+
+func TestCallerCredentialOverSizeLimitStaysUnreadable(t *testing.T) {
+	padding := strings.Repeat(" ", 64*1024)
+	raw := `{"challenge":{"id":"abc","method":"tempo","intent":"charge","request":"e30"},"payload":{}` + padding + `}`
+	value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(raw))
+	_, err := parseCallerCredential(value)
+	assert.Error(t, err)
+	header := http.Header{}
+	header.Set(mpp.HeaderAuthorization, value)
+	sent, unreadable, _, cred := callerCredential(header)
+	assert.True(t, sent)
+	assert.True(t, unreadable)
+	assert.Nil(t, cred)
+}
