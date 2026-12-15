@@ -10,7 +10,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -154,7 +153,7 @@ func TestLocalFeePayerAllowedFeeTokens(t *testing.T) {
 	}{
 		{name: "mainnet defaults", intent: defaults, request: chain(tempotx.ChainIdMainnet), want: []common.Address{ousdToken, usdceToken, pathUSDToken}},
 		{name: "moderato defaults", intent: defaults, request: chain(tempotx.ChainIdModerato), want: []common.Address{ousdToken, pathUSDToken}},
-		{name: "unknown chain defaults", intent: defaults, request: chain(999999), want: []common.Address{pathUSDToken}},
+		{name: "unknown chain defaults", intent: defaults, request: chain(999999), want: []common.Address{ousdToken, pathUSDToken}},
 		{name: "chain from rpc", intent: defaults, rpc: &mockRPC{chainID: tempotx.ChainIdMainnet}, want: []common.Address{ousdToken, usdceToken, pathUSDToken}},
 	}
 	for _, tt := range tests {
@@ -190,6 +189,7 @@ func TestLocalFeePayerResolveFeeToken(t *testing.T) {
 		feeToken string
 		allowed  []common.Address
 		balances map[common.Address]*big.Int
+		unread   map[common.Address]bool
 		want     common.Address
 		lookups  []common.Address
 		wantErr  string
@@ -203,6 +203,9 @@ func TestLocalFeePayerResolveFeeToken(t *testing.T) {
 		{name: "balance equal to the gas budget covers it", allowed: defaults, balances: map[common.Address]*big.Int{usdceToken: big.NewInt(100)}, want: usdceToken, lookups: []common.Address{ousdToken, usdceToken}},
 		{name: "none covering uses first held token", allowed: defaults, balances: map[common.Address]*big.Int{usdceToken: big.NewInt(1), pathUSDToken: big.NewInt(2)}, want: usdceToken, lookups: defaults},
 		{name: "none held falls back to pathUSD", allowed: defaults, want: pathUSDToken, lookups: defaults},
+		{name: "none held without a leading OUSD falls back to the first allowed", allowed: []common.Address{usdceToken, pathUSDToken}, want: usdceToken, lookups: []common.Address{usdceToken, pathUSDToken}},
+		{name: "unread balances fall back to pathUSD", allowed: defaults, unread: map[common.Address]bool{ousdToken: true, usdceToken: true, pathUSDToken: true}, want: pathUSDToken, lookups: defaults},
+		{name: "unread pathUSD fallback beats dust OUSD", allowed: defaults, balances: map[common.Address]*big.Int{ousdToken: big.NewInt(1)}, unread: map[common.Address]bool{pathUSDToken: true}, want: pathUSDToken, lookups: defaults},
 		{name: "configured fee token wins without lookups", allowed: []common.Address{pathUSDToken, usdceToken}, feeToken: usdceAddress, balances: map[common.Address]*big.Int{pathUSDToken: big.NewInt(1)}, want: usdceToken},
 		{name: "configured fee token outside allowlist", allowed: []common.Address{pathUSDToken, usdceToken}, feeToken: ousdAddress, wantErr: "fee payer transaction fee token is not supported"},
 	}
@@ -211,7 +214,7 @@ func TestLocalFeePayerResolveFeeToken(t *testing.T) {
 			t.Parallel()
 			intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), FeePayerPrivateKey: feePayerKey, FeeToken: tt.feeToken})
 			require.NoError(t, err)
-			rpc := &mockRPC{balances: tt.balances}
+			rpc := &mockRPC{balances: tt.balances, balanceErrors: tt.unread}
 			got, err := intent.resolveFeeToken(context.Background(), rpc, tt.allowed, func(common.Address) *big.Int { return big.NewInt(100) })
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
@@ -244,19 +247,6 @@ func TestFeePayerGasBudgetUsesThePolicyCappedPreflightGas(t *testing.T) {
 	got, err := intent.resolveFeeToken(context.Background(), rpc, []common.Address{ousdToken, pathUSDToken}, func(common.Address) *big.Int { return feePayerGasBudget(capped, policy) })
 	require.NoError(t, err)
 	assert.Equal(t, pathUSDToken, got)
-}
-
-func TestLocalFeePayerFailedBalanceLookupCountsAsUnfunded(t *testing.T) {
-	t.Parallel()
-
-	_, ok := tokenBalance(context.Background(), &staticCallRPC{result: "0xnothex"}, pathUSDToken, usdceToken)
-	assert.False(t, ok)
-	empty, ok := tokenBalance(context.Background(), &staticCallRPC{result: ""}, pathUSDToken, usdceToken)
-	assert.True(t, ok)
-	assert.Zero(t, empty.Sign())
-	balance, ok := tokenBalance(context.Background(), &staticCallRPC{result: "0x" + "00000000000000000000000000000000000000000000000000000000000f4240"}, pathUSDToken, usdceToken)
-	assert.True(t, ok)
-	assert.Zero(t, balance.Cmp(big.NewInt(1_000_000)))
 }
 
 func TestNewIntentRejectsInvalidFeeToken(t *testing.T) {
@@ -411,16 +401,6 @@ func broadcastFeeToken(t *testing.T, rpc *mockRPC) common.Address {
 	broadcast, err := deserializeTestTx(rpc.sentRawTxs[0])
 	require.NoError(t, err)
 	return broadcast.FeeToken
-}
-
-// staticCallRPC answers every eth_call with a fixed result.
-type staticCallRPC struct {
-	mockRPC
-	result string
-}
-
-func (r *staticCallRPC) SendRequest(context.Context, string, ...interface{}) (*temporpc.JSONRPCResponse, error) {
-	return &temporpc.JSONRPCResponse{Result: r.result}, nil
 }
 
 func TestFeeTokenRequiresLocalFeePayer(t *testing.T) {

@@ -27,6 +27,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/internal/tempoproof"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/feetoken"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/rpccache"
 )
 
@@ -82,7 +83,11 @@ type Config struct {
 	TrustedProofRealms []TrustedProofRealm
 	// FeeToken is the TIP-20 token address the payer pays its transaction fee
 	// in when the challenge is not fee-sponsored, as mppx's charge client
-	// feeToken option. Empty pays the fee in the charge currency. Set it for
+	// feeToken option. Empty pays the fee in the charge currency, or, when the
+	// payer's balance of a default fee token currency (OUSD, the chain's
+	// default currency, pathUSD) does not cover the amount plus 0.05 of gas,
+	// in the first other default fee token whose balance covers the gas, as
+	// mppx does. An access key always pays in the charge currency. Set it for
 	// an access key whose spending limits do not cover the charge currency's
 	// fee, such as a key limited to OUSD fees paying a USDC.e charge.
 	// Sponsored transactions ignore it: the fee payer chooses the fee token.
@@ -730,6 +735,14 @@ func (m *Method) buildTransfer(
 		feeToken := token
 		if m.feeToken != nil {
 			feeToken = *m.feeToken
+		} else if m.accessKey == nil {
+			// Paying gas in the payment currency needs the amount plus gas;
+			// when the payer's balance does not cover both, pay gas in
+			// another supported fee token that covers it, as mppx does. An
+			// access key keeps the payment currency, which its spending
+			// limits cover.
+			amount, _ := new(big.Int).SetString(request.Amount, 10)
+			feeToken = feetoken.Payer(ctx, rpc, m.account(), chainID, token, amount)
 		}
 		builder.SetNonce(nonce).SetFeeToken(feeToken)
 		if challengeExpires != "" {
