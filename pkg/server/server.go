@@ -199,6 +199,18 @@ type ChargeRequestBuilder interface {
 	BuildChargeRequest(params ChargeParams) (map[string]any, error)
 }
 
+// ChallengeRebuilder lets a method build the retry Challenge after it rejects
+// a Credential from a fresh request, as mppx's rebuildChallengeOnFailure:
+// Charge builds the method's requests again without the Credential (keeping
+// the request body), as a fresh 402 would, so the retry reflects state that
+// verification changed, such as a retired single-use recipient. A rebuild
+// that fails, panics or takes longer than 2 seconds falls back to the
+// original Challenge, which methods that don't implement it, or return false,
+// always reuse.
+type ChallengeRebuilder interface {
+	RebuildChallengeOnFailure() bool
+}
+
 // ErrOfferUnavailable is wrapped by the error a ChargeRequestBuilder or
 // ChargeOffersBuilder returns when its method can't offer the charge, as
 // mppx's canOffer returning false: for example an amount below the payment
@@ -777,6 +789,16 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		return nil, err
 	}
 
+	if result.verifyFailed {
+		if challenges := m.rebuildRetryChallenges(ctx, params, verifyParams); challenges != nil {
+			challenge := challenges[0]
+			if selected < len(challenges) {
+				challenge = challenges[selected]
+			}
+			return &ChargeResult{Challenge: challenge, Challenges: challenges}, err
+		}
+	}
+
 	chargeResult := &ChargeResult{
 		Challenge:  result.Challenge,
 		Credential: result.Credential,
@@ -791,6 +813,55 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		chargeResult.Challenges = challenges
 	}
 	return chargeResult, err
+}
+
+// retryChallengeTimeout is the longest wait for a ChallengeRebuilder rebuild
+// of the retry Challenges, as mppx's retryChallengeTimeoutMs. The failed
+// verification's 402 and PaymentFailed wait on it.
+var retryChallengeTimeout = 2 * time.Second
+
+// rebuildRetryChallenges issues the Challenges a fresh 402 would after the
+// method rejected a Credential, when the method is a ChallengeRebuilder that
+// opts in. It returns nil, keeping the original Challenge, when the method
+// doesn't opt in or the rebuild fails or outlasts retryChallengeTimeout.
+func (m *Mpp) rebuildRetryChallenges(ctx context.Context, params ChargeParams, verifyParams VerifyParams) []*mpp.Challenge {
+	rebuilder, ok := m.method.(ChallengeRebuilder)
+	if !ok || !rebuilder.RebuildChallengeOnFailure() {
+		return nil
+	}
+	params.Authorization = ""
+	params.PaymentAuthorization = ""
+	verifyParams.Authorization = ""
+	ctx, cancel := context.WithTimeout(ctx, retryChallengeTimeout)
+	defer cancel()
+	rebuilt := make(chan []*mpp.Challenge, 1)
+	go func() {
+		var challenges []*mpp.Challenge
+		defer func() {
+			_ = recover()
+			rebuilt <- challenges
+		}()
+		requests, err := m.buildChargeRequests(params)
+		if err != nil {
+			return
+		}
+		issued := make([]*mpp.Challenge, len(requests))
+		for i, request := range requests {
+			verifyParams.Request = request
+			result, err := VerifyOrChallenge(ctx, verifyParams)
+			if err != nil || result == nil || result.Challenge == nil {
+				return
+			}
+			issued[i] = result.Challenge
+		}
+		challenges = issued
+	}()
+	select {
+	case challenges := <-rebuilt:
+		return challenges
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 // chargeOfferChallenges issues a fresh Challenge for every offer, reusing the
