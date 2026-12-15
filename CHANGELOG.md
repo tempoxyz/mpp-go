@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.4`
+
+### Patch Changes
+
+- `DefaultCurrencyForChain` returned pathUSD instead of AlphaUSD on Moderato and other non-mainnet chains, matching mppx and pympp, because the Moderato faucet stopped sending AlphaUSD. (by @brendanjryan, [#397](https://github.com/tempoxyz/mpp-go/pull/397))
+
 ## `github.com/tempoxyz/mpp-go@0.13.3`
 
 ### Patch Changes
