@@ -86,16 +86,16 @@ func TestNewMethodDefaultCurrencies(t *testing.T) {
 			want:        []string{ousdAddress, usdceAddress},
 		},
 		{
-			name:        "unknown chain keeps legacy single default",
+			name:        "unknown chain falls back to pathUSD alone",
 			config:      methodConfig{Intent: customIntent, ChainID: 999999},
 			wantChainID: 999999,
-			want:        []string{tempotx.AlphaUSDAddress.Hex()},
+			want:        []string{pathUSDAddress},
 		},
 		{
-			name:        "unrecognized rpc url without chain id keeps legacy single default",
+			name:        "unrecognized rpc url without chain id falls back to pathUSD alone",
 			config:      methodConfig{Intent: customIntent},
 			wantChainID: 0,
-			want:        []string{tempotx.AlphaUSDAddress.Hex()},
+			want:        []string{pathUSDAddress},
 		},
 		{
 			name:        "zero config offers mainnet defaults",

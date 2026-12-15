@@ -307,6 +307,11 @@ func readQuotedAuthParamValue(input string, start int) (value string, next int, 
 			if isLegacyUnicodeEscape(input[i:]) {
 				escaped = true
 			}
+			// A quoted-pair quotes HTAB, SP or a visible octet only, so an
+			// escaped control character is refused as well (RFC 9110 §5.6.4).
+			if isQuotedControl(rune(input[i])) {
+				return "", 0, false, fmt.Errorf("mpp: invalid quoted-string value: control character")
+			}
 			// RFC 9110 quoted-pair: drop the backslash and keep the next
 			// octet as is. \uXXXX is not an escape, so "\u2014" reads "u2014".
 			builder.WriteByte(input[i])
@@ -314,6 +319,9 @@ func readQuotedAuthParamValue(input string, start int) (value string, next int, 
 		case '"':
 			return builder.String(), i + 1, escaped, nil
 		default:
+			if isQuotedControl(rune(ch)) {
+				return "", 0, false, fmt.Errorf("mpp: invalid quoted-string value: control character")
+			}
 			builder.WriteByte(ch)
 			i++
 		}
@@ -336,6 +344,42 @@ func isLegacyUnicodeEscape(s string) bool {
 	return true
 }
 
+// isQuotedControl reports whether r is a control character a quoted-string
+// cannot hold: every one but HTAB (RFC 9110 §5.6.4).
+func isQuotedControl(r rune) bool {
+	return (r < 0x20 && r != '\t') || r == 0x7f
+}
+
+// hasQuotedControl reports whether value holds a character isQuotedControl
+// refuses.
+func hasQuotedControl(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if isQuotedControl(rune(value[i])) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkSchemeSeparator checks the whitespace between the Payment scheme and
+// its auth-params, as mppx does. start is the index paymentChallengeStart
+// returned, just past that whitespace. challenge = auth-scheme
+// [ 1*SP ( token68 / #auth-param ) ] (RFC 9110 §11.3), so a tab may not
+// separate them; a tab after the spaces is OWS only before the comma of an
+// empty list element.
+func checkSchemeSeparator(header string, start int) error {
+	end := start
+	for end > 0 && (header[end-1] == ' ' || header[end-1] == '\t') {
+		end--
+	}
+	rest := header[end:]
+	afterSpaces := strings.TrimLeft(rest, " ")
+	if rest[0] != ' ' || (strings.HasPrefix(afterSpaces, "\t") && !strings.HasPrefix(strings.TrimLeft(afterSpaces, " \t"), ",")) {
+		return fmt.Errorf("mpp: invalid Payment scheme separator")
+	}
+	return nil
+}
+
 func isHexDigit(ch byte) bool {
 	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
 }
@@ -353,6 +397,10 @@ func ParseChallenge(header string) (*Challenge, error) {
 	if start < 0 {
 		scheme, _, _ := strings.Cut(header, " ")
 		return nil, fmt.Errorf("mpp: expected Payment scheme, got %q", scheme)
+	}
+
+	if err := checkSchemeSeparator(header, start); err != nil {
+		return nil, err
 	}
 
 	params, legacy, err := parseAuthParams(header[start:])
@@ -476,6 +524,11 @@ func formatAuthenticate(c *Challenge, realm string, strict bool) (string, error)
 		if strict && strings.ContainsAny(v, "\r\n") {
 			return fmt.Errorf("mpp: invalid %s auth-param: contains CR or LF", k)
 		}
+		// Parsers refuse a quoted value with any other control character
+		// but HTAB, as mppx does, so never format one.
+		if strict && hasQuotedControl(v) {
+			return fmt.Errorf("mpp: invalid %s auth-param: contains control characters", k)
+		}
 		if strict && k != "description" && hasRuneAboveLatin1(v) {
 			return fmt.Errorf("mpp: invalid %s auth-param: contains characters above U+00FF", k)
 		}
@@ -575,9 +628,10 @@ func b64EncodeRequestWithError(request map[string]any) (string, error) {
 }
 
 func escapeQuoted(value string) string {
-	// Strip CR and LF unconditionally so the non-strict formatAuthenticate
-	// can never emit a header value that splits the HTTP response. FormatChallenge
-	// rejects such values earlier with an error; this keeps the default path safe too.
+	// Strip CR, LF and the other control characters but HTAB unconditionally
+	// so the non-strict formatAuthenticate can never emit a header value that
+	// splits the HTTP response or that parsers refuse. FormatChallenge rejects
+	// such values earlier with an error; this keeps the default path safe too.
 	var builder strings.Builder
 	for len(value) > 0 {
 		r, size := utf8.DecodeRuneInString(value)
@@ -587,9 +641,10 @@ func escapeQuoted(value string) string {
 			continue
 		}
 		value = value[size:]
-		switch r {
-		case '\r', '\n':
+		if isQuotedControl(r) {
 			continue
+		}
+		switch r {
 		case '\\':
 			builder.WriteString(`\\`)
 		case '"':
