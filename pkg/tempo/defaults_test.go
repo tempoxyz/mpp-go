@@ -14,18 +14,18 @@ func TestDefaultCurrencyForChain(t *testing.T) {
 		assert.Failf(t, "", "DefaultCurrencyForChain(mainnet) = %q, want %q", got, USDCEAddress)
 		return
 	}
-	if got := DefaultCurrencyForChain(tempotx.ChainIdModerato); got != tempotx.AlphaUSDAddress.Hex() {
-		assert.Failf(t, "", "DefaultCurrencyForChain(moderato) = %q, want %q", got, tempotx.AlphaUSDAddress.Hex())
+	if got := DefaultCurrencyForChain(tempotx.ChainIdModerato); got != PathUSDAddress {
+		assert.Failf(t, "", "DefaultCurrencyForChain(moderato) = %q, want %q", got, PathUSDAddress)
 		return
 	}
-	if got := DefaultCurrencyForChain(999999); got != tempotx.AlphaUSDAddress.Hex() {
-		assert.Failf(t, "", "DefaultCurrencyForChain(unknown) = %q, want %q", got, tempotx.AlphaUSDAddress.Hex())
+	if got := DefaultCurrencyForChain(999999); got != PathUSDAddress {
+		assert.Failf(t, "", "DefaultCurrencyForChain(unknown) = %q, want %q", got, PathUSDAddress)
 		return
 	}
 	// Pin exact values: the single-currency default must not move to OUSD.
 	assert.Equal(t, "0x20C000000000000000000000b9537d11c60E8b50", DefaultCurrencyForChain(tempotx.ChainIdMainnet))
-	assert.Equal(t, "0x20C0000000000000000000000000000000000001", DefaultCurrencyForChain(tempotx.ChainIdModerato))
-	assert.Equal(t, "0x20C0000000000000000000000000000000000001", DefaultCurrencyForChain(0))
+	assert.Equal(t, "0x20c0000000000000000000000000000000000000", DefaultCurrencyForChain(tempotx.ChainIdModerato))
+	assert.Equal(t, "0x20c0000000000000000000000000000000000000", DefaultCurrencyForChain(0))
 }
 
 func TestDefaultCurrenciesForChain(t *testing.T) {
