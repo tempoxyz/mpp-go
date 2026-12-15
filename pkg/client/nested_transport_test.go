@@ -1,6 +1,8 @@
 package client
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -49,5 +51,46 @@ func TestTransport_NestedExpiredCredentialDoesNotAuthorizeReplacement(t *testing
 	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
 	assert.Equal(t, 1, innerMethod.calls)
 	assert.Zero(t, outerMethod.calls)
+	assert.Equal(t, 2, rounds)
+}
+
+// An inner Transport that declines to pay leaves the payment to the outer
+// one. When the outer Transport's push Credential is answered with a new
+// Challenge, the outer Transport still reports the broadcast payment to
+// reconcile: the inner Transport does not mark a 402 that answers a
+// Credential it did not create.
+func TestTransport_NestedOuterPushCredentialKeepsReconciliation(t *testing.T) {
+	first := challengeForURL(t, "http://api.example.com", "tempo", nil)
+	second := challengeForURL(t, "http://api.example.com", "tempo", nil)
+	second.ID = "second"
+	rounds := 0
+	server := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rounds++
+		h := http.Header{}
+		if rounds == 1 {
+			h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(first))
+		} else {
+			h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(second))
+		}
+		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: h, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+	})
+	decline := func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		return nil, fmt.Errorf("left to the outer Transport: %w", ErrPaymentDeclined)
+	}
+	innerMethod := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+	pushed := newTestCredential("tempo")
+	pushed.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+	outerMethod := &mockMethod{name: "tempo", cred: pushed}
+	inner := newTestTransport([]Method{innerMethod}, server, WithOnChallenge(decline))
+	outer := newTestTransport([]Method{outerMethod}, inner)
+	req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+	require.NoError(t, err)
+	resp, err := outer.RoundTrip(req)
+	assert.Nil(t, resp)
+	var unknown *PaymentOutcomeUnknownError
+	require.ErrorAs(t, err, &unknown)
+	assert.Equal(t, "0x01", unknown.TransactionHash)
+	assert.Zero(t, innerMethod.calls)
+	assert.Equal(t, 1, outerMethod.calls)
 	assert.Equal(t, 2, rounds)
 }

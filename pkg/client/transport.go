@@ -225,11 +225,14 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	if sentChallenge != nil && sentCred != nil {
 		sentCredential = newCredentialKey(sentCred.Challenge)
 	}
-	// A 402 returned after a Credential was sent is the answer to that
-	// Credential: a Transport this one is stacked inside never saw it, so
-	// the 402 is marked for it not to pay a new Challenge.
+	// A 402 returned after this Transport sent its own Credential is the
+	// answer to that Credential: a Transport this one is stacked inside never
+	// saw it, so the 402 is marked for it not to pay a new Challenge. A
+	// Credential that came with the request belongs to the caller (or to an
+	// outer Transport), which handles its own answer, so its 402 is not
+	// marked.
 	defer func() {
-		if err == nil && sent && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
+		if err == nil && sent && !callerPaid && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
 			final.mark(resp)
 		}
 	}()
