@@ -1,5 +1,13 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.6`
+
+### Patch Changes
+
+- Logged the cause of every 500 internal payment error through `log/slog`, and warned from the Tempo server's `New` when `Config.Recipient` is empty. `server.New` without a secret now names `MPP_SECRET_KEY`, and Tempo client policy errors carry their prefix once and give amounts in display and base units. (by @brendanjryan, [#414](https://github.com/tempoxyz/mpp-go/pull/414))
+- Fixed the Tempo charge client to pay an unsponsored transaction's fee in the payer's fee-token preference, read from the fee manager, when one is set and no `FeeToken` is configured, as mppx does. Before, it set the charge currency and overrode the preference. A preference that cannot be read keeps the earlier choice; access keys keep the charge currency. (by @brendanjryan, [#401](https://github.com/tempoxyz/mpp-go/pull/401))
+- Changed the client's spending approval for a payment that adds a fee (a Tempo Zone withdrawal) to run again when a retry of the same Challenge pays anew with a higher fee than the one approved, so `WithMaxPayment` and `WithAuthorize` see the new total. (by @brendanjryan, [#400](https://github.com/tempoxyz/mpp-go/pull/400))
+
 ## `github.com/tempoxyz/mpp-go@0.13.5`
 
 ### Patch Changes
