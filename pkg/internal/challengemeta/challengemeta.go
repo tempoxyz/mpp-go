@@ -40,6 +40,11 @@ func HasHashExpiryGrace(opaque map[string]string) bool {
 	return opaque[ExpiryGraceKey] == ExpiryGraceValue
 }
 
+// LegacyIdentityKey is the issuance-only identity nonce of earlier mppx
+// releases. Clients comparing payment terms ignore it, as mppx's
+// ChallengeMeta.routeMeta.
+const LegacyIdentityKey = "_mppx_identity"
+
 // ReservedKeys are the keys issuance sets on its own. They are not part of
 // the terms a Challenge asks to pay: two Challenges that differ only in them
 // accept each other's Credentials.
