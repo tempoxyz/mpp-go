@@ -56,10 +56,12 @@ func Fallback(tokens []common.Address) common.Address {
 // minBalance(token), else the first with any balance, else Fallback(tokens),
 // as mppx's resolveFeeToken. A balance known to be below its budget fails
 // the transaction, so when another balance could not be read, the fallback
-// beats it. It returns the zero address for an empty list.
+// beats it, unless the fallback's own balance was read as zero. It returns
+// the zero address for an empty list.
 func Resolve(ctx context.Context, rpc tempo.RPCClient, account common.Address, tokens []common.Address, minBalance func(common.Address) *big.Int) common.Address {
 	var funded *common.Address
 	unread := false
+	empty := map[common.Address]bool{}
 	for _, token := range tokens {
 		balance, ok := Balance(ctx, rpc, token, account)
 		if !ok {
@@ -67,6 +69,7 @@ func Resolve(ctx context.Context, rpc tempo.RPCClient, account common.Address, t
 			continue
 		}
 		if balance.Sign() <= 0 {
+			empty[token] = true
 			continue
 		}
 		if balance.Cmp(minBalance(token)) >= 0 {
@@ -80,7 +83,7 @@ func Resolve(ctx context.Context, rpc tempo.RPCClient, account common.Address, t
 	if funded == nil {
 		return fallback
 	}
-	if unread && fallback != *funded {
+	if unread && fallback != *funded && !empty[fallback] {
 		return fallback
 	}
 	return *funded

@@ -89,6 +89,7 @@ func TestResolve(t *testing.T) {
 		{name: "falls back to pathUSD rather than OUSD when balances cannot be read", tokens: mainnet, failAll: true, want: pathUSD, reads: mainnet},
 		{name: "prefers an unread pathUSD fallback over OUSD dust below the gas budget", tokens: mainnet, balances: map[common.Address]*big.Int{ousd: big.NewInt(1), pathUSD: unread}, want: pathUSD, reads: mainnet},
 		{name: "keeps a short pathUSD when it is the fallback and another read fails", tokens: mainnet, balances: map[common.Address]*big.Int{ousd: unread, pathUSD: big.NewInt(1)}, want: pathUSD, reads: mainnet},
+		{name: "keeps a short OUSD over a pathUSD fallback read as zero when another read fails", tokens: mainnet, balances: map[common.Address]*big.Int{ousd: big.NewInt(1), usdce: unread, pathUSD: big.NewInt(0)}, want: ousd, reads: mainnet},
 		{name: "falls back to pathUSD rather than OUSD when no token is funded", tokens: mainnet, want: pathUSD, reads: mainnet},
 		{name: "falls back to the first token when OUSD does not lead", tokens: []common.Address{usdce, pathUSD}, want: usdce, reads: []common.Address{usdce, pathUSD}},
 		{name: "balance equal to the gas budget covers it", tokens: mainnet, balances: map[common.Address]*big.Int{usdce: big.NewInt(2_000)}, want: usdce, reads: []common.Address{ousd, usdce}},
