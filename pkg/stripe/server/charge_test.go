@@ -202,6 +202,48 @@ func TestChargeReportsStripeErrorMessage(t *testing.T) {
 	assert.Contains(t, err.Error(), "Stripe PaymentIntent failed: Your card was declined.")
 }
 
+func TestChargeRejectsStripeIdempotencyConflict(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name     string
+		status   int
+		replayed bool
+		body     string
+		want     string
+	}{
+		{name: "in flight", status: http.StatusConflict, body: `{"error":{"code":"idempotency_key_in_use"}}`, want: "Payment is already being processed"},
+		{name: "replayed error", status: http.StatusInternalServerError, replayed: true, body: `{}`, want: "Payment has already been processed"},
+		{name: "idempotency error type", status: http.StatusBadRequest, body: `{"error":{"type":"idempotency_error"}}`, want: "Payment is already being processed"},
+		{name: "idempotency key in use", status: http.StatusBadRequest, body: `{"error":{"code":"idempotency_key_in_use"}}`, want: "Payment is already being processed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			stripeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.replayed {
+					w.Header().Set("Idempotent-Replayed", "true")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			t.Cleanup(stripeServer.Close)
+			method, err := stripecharge.New(stripecharge.Config{
+				APIBase:   stripeServer.URL,
+				Currency:  "usd",
+				Decimals:  2,
+				NetworkID: "profile_123",
+				SecretKey: stripeKey,
+			})
+			require.NoError(t, err)
+			payments := newServer(t, method, realm, hmacSecret)
+			_, _, err = pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+			assert.Contains(t, err.Error(), test.want)
+		})
+	}
+}
+
 func TestChargeBindsCredentialExternalID(t *testing.T) {
 	t.Parallel()
 	fake := newFakeStripe(t, "succeeded")
