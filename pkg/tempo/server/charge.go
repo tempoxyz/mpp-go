@@ -45,6 +45,19 @@ const receiptRetryAttempts = 20
 // detached from the request context.
 const receiptWaitBudget = receiptRetryAttempts*receiptRetryDelay + 5*time.Second
 
+// Verification steps reported with mpp.WithPaymentStage, named as in mppx's
+// Tempo charge so the server's PaymentFailed hook can tell where a payment
+// failed (mpp.PaymentStage).
+const (
+	stageTryClaim                      = "tryClaim"
+	stageSimulateTempoTransaction      = "simulateTempoTransaction"
+	stagePreflightSponsorship          = "preflightSponsorship"
+	stagePrepareSponsoredTransaction   = "prepareSponsoredTransaction"
+	stageFillHostedFeePayerTransaction = "fillHostedFeePayerTransaction"
+	stageAssertTransactionPolicy       = "assertTransactionPolicy"
+	stageSendRawTransaction            = "sendRawTransaction"
+)
+
 // replayClaimExpiryGrace extends replay keys past their challenge's expiry to
 // absorb clock skew between verifiers and the store.
 const replayClaimExpiryGrace = 10 * time.Minute
@@ -984,7 +997,7 @@ func (i *Intent) validateTransaction(
 		// tempo-go exposes the signing primitives already; this package keeps the
 		// sponsor policy checks local until a shared helper exists upstream.
 		if err := validateFeePayerTransaction(tx, credential.Challenge.Expires, policy); err != nil {
-			return err
+			return mpp.WithPaymentStage(err, stageAssertTransactionPolicy)
 		}
 		if !tx.AwaitingFeePayer {
 			return mpp.ErrInvalidPayload("fee payer transaction must be marked as awaiting a fee payer")
@@ -1046,7 +1059,7 @@ func (i *Intent) validateTransaction(
 		}
 		if included == nil {
 			if err := simulateTransactionExecution(ctx, validated.rpc, tx); err != nil {
-				return err
+				return mpp.WithPaymentStage(err, stageSimulateTempoTransaction)
 			}
 		}
 	}
@@ -1266,7 +1279,7 @@ func (i *Intent) broadcastTransaction(
 		// before claiming and asking it to sign.
 		if i.feePayerSigner == nil {
 			if err := simulateSponsoredSenderExecution(ctx, rpc, tx); err != nil {
-				return nil, err
+				return nil, mpp.WithPaymentStage(err, stagePreflightSponsorship)
 			}
 			senderSimulated = true
 		}
@@ -1288,7 +1301,7 @@ func (i *Intent) broadcastTransaction(
 			tx.FeeToken = feeToken
 			tx.AwaitingFeePayer = false
 			if err := tempotx.AddFeePayerSignature(tx, i.feePayerSigner); err != nil {
-				return nil, mpp.ErrVerificationFailed("failed to co-sign fee payer transaction")
+				return nil, mpp.WithPaymentStage(mpp.ErrVerificationFailed("failed to co-sign fee payer transaction"), stagePrepareSponsoredTransaction)
 			}
 		} else if i.hostedFeePayer != nil {
 			// As mppx's fillHostedFeePayerTransaction: only the sponsor's
@@ -1297,10 +1310,10 @@ func (i *Intent) broadcastTransaction(
 			// recovered from the signature below.
 			signature, hostedFeeToken, err := i.hostedFeePayer.fill(ctx, tx)
 			if err != nil {
-				return nil, err
+				return nil, mpp.WithPaymentStage(err, stageFillHostedFeePayerTransaction)
 			}
 			if i.feeTokens != nil && !slices.Contains(i.feeTokens, hostedFeeToken) {
-				return nil, mpp.ErrInvalidPayload("fee payer transaction fee token is not supported")
+				return nil, mpp.WithPaymentStage(mpp.ErrInvalidPayload("fee payer transaction fee token is not supported"), stageFillHostedFeePayerTransaction)
 			}
 			tx.FeeToken = hostedFeeToken
 			tx.AwaitingFeePayer = false
@@ -1317,7 +1330,7 @@ func (i *Intent) broadcastTransaction(
 			return nil, err
 		}
 		if err := validateFeePayerTransaction(tx, credential.Challenge.Expires, policy); err != nil {
-			return nil, err
+			return nil, mpp.WithPaymentStage(err, stageAssertTransactionPolicy)
 		}
 		if tx.AwaitingFeePayer {
 			return nil, mpp.ErrVerificationFailed("co-signed transaction must clear the awaiting fee payer marker")
@@ -1390,7 +1403,7 @@ func (i *Intent) broadcastTransaction(
 	if request.MethodDetails.FeePayer {
 		if !senderSimulated {
 			if err := simulateSponsoredSenderExecution(ctx, rpc, tx); err != nil {
-				return nil, err
+				return nil, mpp.WithPaymentStage(err, stagePreflightSponsorship)
 			}
 		}
 		// The sender's simulation above is the gas-bounded check: it
@@ -1411,18 +1424,18 @@ func (i *Intent) broadcastTransaction(
 			}
 			simulated, err = feePayerSimulationTransaction(tx, i.feePayerSigner, credential.Challenge.Expires, policy)
 			if err != nil {
-				return nil, mpp.ErrVerificationFailed("failed to co-sign fee payer simulation")
+				return nil, mpp.WithPaymentStage(mpp.ErrVerificationFailed("failed to co-sign fee payer simulation"), stagePreflightSponsorship)
 			}
 		}
 		tolerateOutOfGas := simulated.Gas-tx.Gas < sponsoredSimulationGasBuffer
 		if err := simulateSponsoredTransactionExecution(ctx, rpc, simulated, tx, sponsorAddress, tolerateOutOfGas); err != nil {
-			return nil, err
+			return nil, mpp.WithPaymentStage(err, stagePreflightSponsorship)
 		}
 	} else {
 		// Match mppx's final pre-broadcast simulation to narrow the window
 		// in which account or contract state can change after validation.
 		if err := simulateTransactionExecution(ctx, rpc, tx); err != nil {
-			return nil, err
+			return nil, mpp.WithPaymentStage(err, stageSimulateTempoTransaction)
 		}
 	}
 	if err := validateChallengeExpiry(credential, 0); err != nil {
@@ -1475,7 +1488,7 @@ func (i *Intent) broadcastTransaction(
 		// memo, and this attempt's record must not let a retry settle it.
 		if txsend.IsDuplicateSubmission(err) && recordedHash && !request.MethodDetails.FeePayer && !validated.challengeBound {
 			forgetRefused()
-			return nil, mpp.ErrVerificationFailed("transaction was already submitted elsewhere")
+			return nil, mpp.WithPaymentStage(mpp.ErrVerificationFailed("transaction was already submitted elsewhere"), stageSendRawTransaction)
 		}
 		// The node may have included the transaction before its RPC reply
 		// failed, or hold it from a pending earlier broadcast. The check
@@ -1487,13 +1500,13 @@ func (i *Intent) broadcastTransaction(
 			// earlier attempt broadcast that is still pending, may include
 			// it later.
 			if !isBroadcastRefused(err) {
-				return nil, broadcastOutcomeUnknown(credential.Challenge.ID)
+				return nil, mpp.WithPaymentStage(broadcastOutcomeUnknown(credential.Challenge.ID), stageSendRawTransaction)
 			}
 			// The node refused the transaction, which may be because it is
 			// already on chain from elsewhere: this attempt's record must
 			// not let a retry settle it.
 			forgetRefused()
-			return nil, mpp.ErrVerificationFailed("transaction submission failed")
+			return nil, mpp.WithPaymentStage(mpp.ErrVerificationFailed("transaction submission failed"), stageSendRawTransaction)
 		}
 		// An included transaction can never be broadcast again, whether or
 		// not it succeeded, so its claims stay.
@@ -1686,10 +1699,12 @@ func (i *Intent) claimReplayKey(ctx context.Context, credential *mpp.Credential,
 				(!isProofCredential(credential) && challengemeta.HasHashExpiryGrace(credential.Challenge.Opaque)) {
 				grace = MaxCredentialGrace
 			}
-			return store.PutIfAbsentUntil(ctx, key, value, expiresAt.Add(grace))
+			accepted, err := store.PutIfAbsentUntil(ctx, key, value, expiresAt.Add(grace))
+			return accepted, mpp.WithPaymentStage(err, stageTryClaim)
 		}
 	}
-	return i.store.PutIfAbsent(ctx, key, value)
+	accepted, err := i.store.PutIfAbsent(ctx, key, value)
+	return accepted, mpp.WithPaymentStage(err, stageTryClaim)
 }
 
 // replayClaimExpiry returns when a replay key claimed for credential may
