@@ -17,6 +17,13 @@ import (
 // balanceOfSelector is the TIP-20 balanceOf(address) selector.
 const balanceOfSelector = "70a08231"
 
+// userTokensSelector is the fee manager's userTokens(address) selector.
+const userTokensSelector = "ed498fa8"
+
+// FeeManagerAddress is the Tempo fee manager precompile, which stores each
+// account's fee-token preference.
+var FeeManagerAddress = common.HexToAddress("0xfeec000000000000000000000000000000000000")
+
 // DefaultBudget is the gas budget, in base units of a 6-decimal stablecoin,
 // assumed for a transaction that is not prepared yet: the default fee payer
 // policy's maxTotalFee (0.05 USD), as mppx's defaultFeeBudget.
@@ -101,12 +108,21 @@ func Resolve(ctx context.Context, rpc tempo.RPCClient, account common.Address, t
 }
 
 // Payer returns the fee token for a payer paying its own fees in currency,
-// the payment currency: when currency is one of DefaultTokens and the
-// payer's balance of it does not cover amount plus DefaultBudget, the first
-// other default fee token whose balance covers DefaultBudget, as mppx's
-// payerFeeToken. Otherwise, or when a balance cannot be read, it returns
-// currency.
+// the payment currency, as mppx's payerFeeToken: the token the chain would
+// charge without one. That is the payer's fee-token preference when set,
+// else currency. When currency is one of DefaultTokens and the payer's
+// balance of it does not cover amount plus DefaultBudget, it is the first
+// other default fee token whose balance covers DefaultBudget. A preference or
+// balance that cannot be read keeps currency (mppx leaves the choice to the
+// chain when the preference cannot be read).
 func Payer(ctx context.Context, rpc tempo.RPCClient, account common.Address, chainID int64, currency common.Address, amount *big.Int) common.Address {
+	preferred, ok := UserToken(ctx, rpc, account)
+	if !ok {
+		return currency
+	}
+	if preferred != (common.Address{}) {
+		return preferred
+	}
 	tokens := DefaultTokens(chainID)
 	if !slices.Contains(tokens, currency) || amount == nil {
 		return currency
@@ -125,6 +141,27 @@ func Payer(ctx context.Context, rpc tempo.RPCClient, account common.Address, cha
 		}
 	}
 	return currency
+}
+
+// UserToken returns account's fee-token preference from the fee manager
+// (the zero address when it has none), and false when the lookup fails.
+func UserToken(ctx context.Context, rpc tempo.RPCClient, account common.Address) (common.Address, bool) {
+	response, err := rpc.SendRequest(ctx, "eth_call", map[string]any{
+		"to":   FeeManagerAddress.Hex(),
+		"data": "0x" + userTokensSelector + strings.Repeat("0", 24) + strings.TrimPrefix(strings.ToLower(account.Hex()), "0x"),
+	}, "latest")
+	if err != nil || response == nil || response.CheckError() != nil {
+		return common.Address{}, false
+	}
+	result, ok := response.Result.(string)
+	if !ok {
+		return common.Address{}, false
+	}
+	word, err := hexutil.Decode(result)
+	if err != nil || len(word) != 32 {
+		return common.Address{}, false
+	}
+	return common.BytesToAddress(word[12:]), true
 }
 
 // Balance returns account's TIP-20 balance of token, and false when the
