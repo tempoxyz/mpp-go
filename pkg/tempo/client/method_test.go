@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -844,6 +845,55 @@ func TestCreateCredentialProofHonoursPaymentPolicy(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, string(tempo.CredentialTypeProof), credential.Payload["type"])
+		})
+	}
+}
+
+// A policy rejection names the policy once and gives the amount in display
+// and base units.
+func TestCreateCredentialPolicyErrorText(t *testing.T) {
+	t.Parallel()
+
+	challenge := buildChallenge(t, tempo.ChargeRequestParams{
+		Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431,
+	})
+	overBudget := errors.New("over budget")
+	for _, tt := range []struct {
+		name     string
+		policy   PaymentPolicy
+		want     string
+		sentinel bool
+	}{
+		{
+			name:     "MaxAmount",
+			policy:   MaxAmount(testCurrency, "0.05", 6),
+			want:     "tempo client: payment rejected by policy: amount 0.5 (500000 base units) exceeds MaxAmount 0.05 (50000 base units)",
+			sentinel: true,
+		},
+		{
+			name:     "MaxAtomicAmount",
+			policy:   MaxAtomicAmount(testCurrency, big.NewInt(50_000)),
+			want:     "tempo client: payment rejected by policy: amount 500000 base units exceeds MaxAtomicAmount 50000",
+			sentinel: true,
+		},
+		{
+			name:   "custom",
+			policy: func(context.Context, tempo.ChargeRequest) error { return overBudget },
+			want:   "tempo client: payment rejected by policy: over budget",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rpc := &mockRPC{chainID: 42431}
+			method, err := New(Config{PrivateKey: testPrivateKey, RPC: rpc, PaymentPolicy: tt.policy})
+			require.NoError(t, err)
+			_, err = method.CreateCredential(context.Background(), challenge)
+			require.EqualError(t, err, tt.want)
+			assert.Equal(t, tt.sentinel, errors.Is(err, ErrPaymentPolicy))
+			if !tt.sentinel {
+				require.ErrorIs(t, err, overBudget)
+			}
+			assert.Empty(t, rpc.sentRawTxs)
 		})
 	}
 }

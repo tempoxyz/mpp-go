@@ -1,9 +1,11 @@
 package server_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -175,4 +177,50 @@ func TestIdentityErrorUnknownStatusIsInternalError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	rejection.ServeHTTP(rec, nil)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+}
+
+// captureDefaultLog sends slog's default logger to a buffer for the rest of
+// the test. Tests that call it must not run in parallel.
+func captureDefaultLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+// The response hides an internal error's cause, so the server logs it.
+func TestWritePaymentResponseLogsInternalErrors(t *testing.T) {
+	logs := captureDefaultLog(t)
+
+	rec := httptest.NewRecorder()
+	server.WritePaymentResponse(rec, errors.New("tempo server: recipient must be configured"))
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "recipient")
+	assert.Contains(t, logs.String(), "level=ERROR")
+	assert.Contains(t, logs.String(), `msg="mpp: internal payment error" error="tempo server: recipient must be configured"`)
+
+	logs.Reset()
+	rec = httptest.NewRecorder()
+	server.WritePaymentResponse(rec, mpp.ErrInternalPayment().WithCause(errors.New("rpc unavailable")))
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Contains(t, logs.String(), `error="rpc unavailable"`)
+
+	logs.Reset()
+	rec = httptest.NewRecorder()
+	server.WritePaymentResponse(rec, nil)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Contains(t, logs.String(), "no challenges could be generated")
+}
+
+// Rejected Credentials and payment-required responses are not server errors.
+func TestWritePaymentResponseDoesNotLogClientErrors(t *testing.T) {
+	logs := captureDefaultLog(t)
+
+	challenge := writerTestChallenge(t, "api.example.com", "tempo")
+	server.WritePaymentResponse(httptest.NewRecorder(), nil, challenge)
+	server.WritePaymentResponse(httptest.NewRecorder(), mpp.ErrVerificationFailed("bad signature"), challenge)
+	server.WritePaymentResponse(httptest.NewRecorder(), mpp.ErrMalformedCredential("bad base64"))
+	assert.Empty(t, logs.String())
 }

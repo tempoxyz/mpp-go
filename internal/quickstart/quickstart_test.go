@@ -55,3 +55,32 @@ func TestQuickStart(t *testing.T) {
 		})
 	}
 }
+
+// The README states the minimum Go version, the go line in go.mod.
+func TestReadmeGoVersion(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := ""
+	for line := range strings.Lines(string(mod)) {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "go "); ok {
+			version = v
+			break
+		}
+	}
+	if version == "" {
+		t.Fatal("go.mod has no go line")
+	}
+	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "Requires Go " + version + " or later."; !strings.Contains(string(readme), want) {
+		t.Fatalf("README.md does not say %q", want)
+	}
+}
