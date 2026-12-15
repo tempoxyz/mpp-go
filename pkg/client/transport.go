@@ -326,7 +326,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// another header is metadata. A push Credential is handled below.
 		pushed := sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
 		unknownHead := sent && sentCred != nil && !pushed && problem == nil && baseRequest.Method == http.MethodHead
-		payable := !replayed && !unknownHead && !pushed
+		// payment-expired answering a sent Credential does not say whether it
+		// settled: servers check expiry before the payment, so a request that
+		// was paid and is sent again after the Challenge expires gets the same
+		// answer. Only that same Credential may be sent again: paying a new
+		// Challenge could pay twice, so its 402 is returned below.
+		expired := sent && sentCred != nil && !pushed && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired
+		payable := !replayed && !unknownHead && !pushed && !expired
 		if t.requireHTTPS && payable {
 			// Refused before any offer is approved (WithAuthorize,
 			// WithMaxPayment) or any Credential is created, so nothing is
@@ -390,8 +396,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 		key := newCredentialKey(selected.challenge.ToEcho())
-		if unknownHead && key != sentCredential {
-			// Only resending the same Credential is safe here; see unknownHead.
+		if (unknownHead || expired) && key != sentCredential {
+			// Only resending the same Credential is safe here; see unknownHead
+			// and expired.
 			return resp, nil
 		}
 		// The Challenge the last request answered is offered again: send the
