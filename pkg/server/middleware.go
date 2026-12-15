@@ -273,7 +273,7 @@ func WritePaymentResponse(w http.ResponseWriter, err error, challenges ...*mpp.C
 		setAuthenticateHeaders(w.Header(), headers)
 		// The 402 carries a payment-required problem as its body, as mppx
 		// sends it, so a client that reads only the body learns why.
-		writeProblem(w, mpp.ErrPaymentRequired(challenges[0].Realm, challenges[0].Description))
+		writeProblem(w, mpp.ErrPaymentRequired(challenges[0].Realm, challenges[0].Description), challenges...)
 		return
 	}
 	if len(challenges) > 0 && !IsPaymentOutcomeUnknown(err) {
@@ -283,6 +283,8 @@ func WritePaymentResponse(w http.ResponseWriter, err error, challenges ...*mpp.C
 			return
 		}
 		setAuthenticateHeaders(w.Header(), headers)
+		writeProblem(w, err, challenges...)
+		return
 	}
 	writeProblem(w, err)
 }
@@ -380,8 +382,9 @@ func setAuthenticateHeaders(header http.Header, values []string) {
 	}
 }
 
-// writeProblem serializes err as RFC 9457 problem details.
-func writeProblem(w http.ResponseWriter, err error) {
+// writeProblem serializes err as RFC 9457 problem details. challenges are
+// the offers sent in WWW-Authenticate, which a 402 problem's hint describes.
+func writeProblem(w http.ResponseWriter, err error, challenges ...*mpp.Challenge) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.Header().Set("Cache-Control", "no-store")
 
@@ -393,7 +396,7 @@ func writeProblem(w http.ResponseWriter, err error) {
 			w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
 		}
 		w.WriteHeader(pe.Status)
-		json.NewEncoder(w).Encode(pe.ProblemDetails(""))
+		json.NewEncoder(w).Encode(problemDetails(pe, challenges))
 		return
 	}
 
