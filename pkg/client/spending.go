@@ -152,8 +152,9 @@ func (s spending) validate() error {
 // approve refuses challenge unless the spending options allow paying it
 // with method. When method reports that challenge resumes a payment it
 // already made (paymentctx.Authorizer), the WithAuthorize hook is returned,
-// to run at most once, for the method to call only if it pays anew, rather
-// than called here. So is the approval of a new payment that may add a fee
+// to run once per payment, for the method to call only if it pays anew,
+// rather than called here. A later call with a higher fee than the one
+// approved runs the approval again. So is the approval of a new payment that may add a fee
 // to the amount (paymentctx.FeeAdder, such as a Zone withdrawal fee): only
 // the amount is checked here, and the method runs the approval with the fee
 // it reads just before paying, so the limits and the hook see the full debit.
@@ -205,15 +206,40 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 	}
 	if resumes || addsFee {
 		var (
-			once sync.Once
-			err  error
+			mu       sync.Mutex
+			ran      bool
+			approved *big.Int
+			err      error
 		)
 		return func(ctx context.Context, fee *big.Int) error {
-			once.Do(func() { err = run(ctx, fee) })
+			mu.Lock()
+			defer mu.Unlock()
+			// An approval covers a payment that debits no more than the one
+			// it approved. A new payment with a higher fee, such as a fresh
+			// Zone withdrawal on a retry, is checked again.
+			if ran && (err != nil || !feeAbove(fee, approved)) {
+				return err
+			}
+			ran, err = true, run(ctx, fee)
+			if err == nil && fee != nil {
+				approved = new(big.Int).Set(fee)
+			}
 			return err
 		}, nil
 	}
 	return nil, run(ctx, nil)
+}
+
+// feeAbove reports whether fee is higher than approved, a fee an earlier
+// approval checked (nil for none).
+func feeAbove(fee, approved *big.Int) bool {
+	if fee == nil {
+		return false
+	}
+	if approved == nil {
+		return fee.Sign() > 0
+	}
+	return fee.Cmp(approved) > 0
 }
 
 // checkMaxPayment refuses requirement unless a WithMaxPayment limit names

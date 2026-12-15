@@ -219,6 +219,13 @@ type ChargeOffersBuilder interface {
 // challenge IDs. It matches the canonical mppx reference (assertSecretKey).
 const minimumSecretKeyBytes = 32
 
+// keygenCommand generates a secret key long enough for New.
+const keygenCommand = "openssl rand -hex 32"
+
+// errNoSecretKey is New's error when it gets no secret key and MPP_SECRET_KEY
+// is unset or empty.
+var errNoSecretKey = fmt.Errorf("server: no secret key: pass one to server.New or set MPP_SECRET_KEY to at least %d bytes (generate one with %s)", minimumSecretKeyBytes, keygenCommand)
+
 // Mpp is the server-side payment handler.
 type Mpp struct {
 	method    Method
@@ -305,12 +312,13 @@ func New(method Method, realm, secretKey string, opts ...Option) (*Mpp, error) {
 		return nil, fmt.Errorf("server: payment method is required")
 	}
 	if secretKey == "" {
-		// An unset MPP_SECRET_KEY leaves the key empty, which the length
-		// check below rejects.
 		secretKey, _ = DetectSecretKey()
+		if secretKey == "" {
+			return nil, errNoSecretKey
+		}
 	}
 	if len(secretKey) < minimumSecretKeyBytes {
-		return nil, fmt.Errorf("server: secret key must be at least %d bytes", minimumSecretKeyBytes)
+		return nil, fmt.Errorf("server: secret key must be at least %d bytes (generate one with %s)", minimumSecretKeyBytes, keygenCommand)
 	}
 	m := &Mpp{
 		method:       method,
