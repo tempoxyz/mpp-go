@@ -632,6 +632,46 @@ func TestNewChallengeRound_SameChallengeResendsSameCredential(t *testing.T) {
 	})
 }
 
+// A payment-expired answer to a Credential the client created does not say
+// whether it settled: a request that was paid and is sent again after its
+// Challenge expires gets the same answer. The fresh Challenge it offers is not
+// paid, whatever its position among the offers, and the 402 is returned.
+func TestNewChallengeRound_ExpiredCredentialIsNotReplaced(t *testing.T) {
+	const paymentExpiredProblem = `{"type":"https://paymentauth.org/problems/payment-expired","status":402}`
+	charge, fresh := roundChallenge("10000", "1"), roundChallenge("10000", "2")
+	for name, offers := range map[string][]*mpp.Challenge{
+		"fresh only":              {fresh},
+		"fresh before the same":   {fresh, charge},
+		"fresh with another cost": {roundChallenge("20000", "3")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, entry := range roundEntryPoints {
+				t.Run(entry, func(t *testing.T) {
+					server := &roundServer{handle: func(_ int, credential *mpp.Credential, w http.ResponseWriter) {
+						switch {
+						case credential == nil:
+							writeChallenges(w, "", charge)
+						case credential.Challenge.ID == charge.ID:
+							writeChallenges(w, paymentExpiredProblem, offers...)
+						default:
+							t.Error("paid a fresh Challenge after the sent Credential expired")
+							writePaid(w)
+						}
+					}}
+					method := &roundMethod{}
+
+					resp, err := roundClient(t, entry, server, []Method{method})(newRoundRequest(t))
+					require.NoError(t, err)
+					assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode, "the 402 is returned")
+					assert.Contains(t, readBody(t, resp), "payment-expired")
+					assert.Equal(t, []string{charge.ID}, method.paidIDs(), "exactly one payment")
+					assert.Len(t, server.requests(), 2)
+				})
+			}
+		})
+	}
+}
+
 const invalidPayloadProblem = `{"type":"https://paymentauth.org/problems/invalid-payload","title":"Invalid payload","status":402}`
 
 // An invalid-payload problem rejects the Credential itself: when its 402

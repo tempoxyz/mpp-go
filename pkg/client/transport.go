@@ -192,12 +192,13 @@ func isLoopbackHost(host string) bool {
 }
 
 // RoundTrip implements http.RoundTripper with automatic 402 handling.
-func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error) {
 	if t.configErr != nil {
 		closeRequestBody(req)
 		return nil, t.configErr
 	}
 
+	req, final := withFinalPayments(req)
 	baseRequest, preferences := t.prepareRequest(req)
 	request := baseRequest
 	// sentCredential identifies the Challenge sentCred answers: the
@@ -224,9 +225,20 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if sentChallenge != nil && sentCred != nil {
 		sentCredential = newCredentialKey(sentCred.Challenge)
 	}
+	// A 402 returned after this Transport sent its own Credential is the
+	// answer to that Credential: a Transport this one is stacked inside never
+	// saw it, so the 402 is marked for it not to pay a new Challenge. A
+	// Credential that came with the request belongs to the caller (or to an
+	// outer Transport), which handles its own answer, so its 402 is not
+	// marked.
+	defer func() {
+		if err == nil && sent && !callerPaid && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
+			final.mark(resp)
+		}
+	}()
 
 	for retries := 0; ; retries++ {
-		resp, err := t.inner.RoundTrip(request)
+		resp, err = t.inner.RoundTrip(request)
 		if err != nil {
 			if sent {
 				// The server may have settled the payment before the
@@ -247,6 +259,12 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusPaymentRequired {
+			return resp, nil
+		}
+		if final.marked(resp) {
+			// A Transport stacked inside this one already sent a Credential
+			// for this request, and this 402 answers it: paying a new
+			// Challenge could pay twice.
 			return resp, nil
 		}
 
@@ -326,7 +344,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// another header is metadata. A push Credential is handled below.
 		pushed := sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
 		unknownHead := sent && sentCred != nil && !pushed && problem == nil && baseRequest.Method == http.MethodHead
-		payable := !replayed && !unknownHead && !pushed
+		// payment-expired answering a sent Credential does not say whether it
+		// settled: servers check expiry before the payment, so a request that
+		// was paid and is sent again after the Challenge expires gets the same
+		// answer. Only that same Credential may be sent again: paying a new
+		// Challenge could pay twice, so its 402 is returned below.
+		expired := sent && sentCred != nil && !pushed && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired
+		payable := !replayed && !unknownHead && !pushed && !expired
 		if t.requireHTTPS && payable {
 			// Refused before any offer is approved (WithAuthorize,
 			// WithMaxPayment) or any Credential is created, so nothing is
@@ -390,8 +414,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 		key := newCredentialKey(selected.challenge.ToEcho())
-		if unknownHead && key != sentCredential {
-			// Only resending the same Credential is safe here; see unknownHead.
+		if (unknownHead || expired) && key != sentCredential {
+			// Only resending the same Credential is safe here; see unknownHead
+			// and expired.
 			return resp, nil
 		}
 		// The Challenge the last request answered is offered again: send the
@@ -1137,6 +1162,42 @@ func (t *Transport) parseChallenges(header http.Header) ([]mpp.Challenge, []erro
 		}
 	}
 	return challenges, errs
+}
+
+type finalPaymentsContextKey struct{}
+
+// finalPayments is shared, through the request context, by stacked
+// Transports: it records the 402 responses that answer a Credential an inner
+// Transport sent, which an outer Transport returns without paying.
+type finalPayments struct {
+	mu        sync.Mutex
+	responses map[*http.Response]struct{}
+}
+
+// withFinalPayments returns req with a finalPayments in its context, reusing
+// one an outer Transport already added.
+func withFinalPayments(req *http.Request) (*http.Request, *finalPayments) {
+	if final, ok := req.Context().Value(finalPaymentsContextKey{}).(*finalPayments); ok {
+		return req, final
+	}
+	final := &finalPayments{}
+	return req.WithContext(context.WithValue(req.Context(), finalPaymentsContextKey{}, final)), final
+}
+
+func (f *finalPayments) mark(resp *http.Response) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.responses == nil {
+		f.responses = make(map[*http.Response]struct{})
+	}
+	f.responses[resp] = struct{}{}
+}
+
+func (f *finalPayments) marked(resp *http.Response) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.responses[resp]
+	return ok
 }
 
 func withPaymentOrigin(ctx context.Context, origin string) context.Context {
