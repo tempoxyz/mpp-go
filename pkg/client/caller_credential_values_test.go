@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/base64"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,34 @@ func TestTransport_RoundTrip_DoesNotPayAfterUnreadableLaterAuthorizationValue(t 
 			require.NoError(t, err)
 			// "e30" decodes to {}, which is not a Credential.
 			req.Header[name] = []string{"Basic dXNlcjpwYXNz", "Payment e30"}
+
+			resp, err := newTestTransport([]Method{method}, inner).RoundTrip(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
+			assert.Zero(t, method.calls)
+		})
+	}
+}
+
+// TestTransport_RoundTrip_DoesNotPayAfterRefusedRealmlessCredential returns
+// the 402 when the caller sent a Credential without a realm: a server that
+// settled it before requiring the realm refuses it before its replay check,
+// so paying the new Challenge could pay twice.
+func TestTransport_RoundTrip_DoesNotPayAfterRefusedRealmlessCredential(t *testing.T) {
+	challenge := challengeForURL(t, "http://api.example.com", "tempo", map[string]any{"amount": "1"})
+	inner := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		header := http.Header{}
+		header.Set("WWW-Authenticate", mpptest.FormatChallenge(challenge))
+		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody}, nil
+	})
+	raw := `{"challenge":{"id":"settled","method":"tempo","intent":"charge","request":"e30"},"payload":{"type":"transaction","signature":"0x01"}}`
+	for _, name := range []string{"Authorization", "Payment-Authorization"} {
+		t.Run(name, func(t *testing.T) {
+			method := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+			require.NoError(t, err)
+			req.Header.Set(name, mpp.SchemePayment+" "+base64.RawURLEncoding.EncodeToString([]byte(raw)))
 
 			resp, err := newTestTransport([]Method{method}, inner).RoundTrip(req)
 			require.NoError(t, err)
