@@ -195,6 +195,14 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		result, err := next(ctx, method, req)
 		for attempt := 0; ; attempt++ {
+			// A ReconciliationError from a payment layer nearer the
+			// transport is final: it still carries the server's answer
+			// for diagnostics, but that answer must not start another
+			// payment round here, which could pay twice.
+			var reconciliation *ReconciliationError
+			if errors.As(err, &reconciliation) {
+				return result, err
+			}
 			data, invalidPayload, ok := paymentRequired(result, err)
 			if !ok {
 				if sentPush != nil && err != nil {

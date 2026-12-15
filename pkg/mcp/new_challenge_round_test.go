@@ -662,6 +662,53 @@ func TestMCPNewChallengeRound_ExpiredCredentialIsKeptOnEveryExit(t *testing.T) {
 	}
 }
 
+// With two payment layers, a ReconciliationError from the layer nearer the
+// transport is final for the outer one too: the server's payment-expired
+// answer it carries never starts a payment for the fresh Challenge it offers.
+func TestMCPNewChallengeRound_StackedLayersKeepReconciliationFinal(t *testing.T) {
+	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	server := &roundServer{}
+	srv := server.serve(func(n int, challengeID string) error {
+		switch challengeID {
+		case "":
+			return paymentRequiredError(t, "", charge)
+		case charge.ID:
+			return paymentError(t, mpp.MCPPaymentVerificationFailedCode, 402, string(mpp.ErrorTypePaymentExpired), fresh)
+		}
+		t.Errorf("call %d paid a fresh Challenge after the sent Credential expired", n)
+		return nil
+	})
+	// failAfterFirst orders the first round's candidates and fails every
+	// later round with a local error.
+	failAfterFirst := func() mcpclient.OrderChallenges {
+		var rounds atomic.Int32
+		return func(_ context.Context, candidates []client.ChallengeCandidate) ([]client.ChallengeCandidate, error) {
+			if rounds.Add(1) == 1 {
+				return candidates, nil
+			}
+			return nil, errors.New("ordering failed")
+		}
+	}
+	payers := []*roundPayer{{}, {}}
+	c := newClient()
+	for _, payer := range payers {
+		config := roundConfig(payer)
+		config.OrderChallenges = failAfterFirst()
+		c.AddSendingMiddleware(mcpclient.Middleware(config))
+	}
+	session := connect(t, srv, c)
+
+	_, err := callPremium(context.Background(), session, nil)
+	require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+	var reconciliation *mcpclient.ReconciliationError
+	require.ErrorAs(t, err, &reconciliation)
+	assert.Equal(t, charge.ID, reconciliation.Credential.Challenge.ID, "the sent Credential is the one to reconcile")
+	assert.Equal(t, []string{charge.ID}, append(payers[0].paidIDs(), payers[1].paidIDs()...), "exactly one payment")
+	calls := server.received()
+	require.Len(t, calls, 2)
+	assert.Equal(t, charge.ID, calls[1].challengeID, "only the sent Credential is sent")
+}
+
 // An invalid-payload problem rejects the Credential itself: when its answer
 // offers the same Challenge again, the client signs a new Credential for it
 // instead of resending the rejected one. This repository's server reports
