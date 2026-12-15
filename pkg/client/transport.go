@@ -604,16 +604,22 @@ func isPaymentMember(member string) bool {
 // payment already made. Only when neither field holds a Payment credential is
 // another field used (a challenge may name a custom credential field), and a
 // Payment-shaped value there that does not parse is not unreadable, so
-// unrelated metadata such as "X-Status: Payment pending" cannot block payment.
+// unrelated metadata such as "X-Status: Payment pending" cannot block payment,
+// unless it is a credential refused only for its realm or header.
+// unreadable also reports a credential read without its realm: a server that
+// requires realm refuses it before any replay check, so its 402 cannot show
+// whether an earlier server already settled it, and paying the new Challenge
+// could pay twice.
 func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp.Challenge, cred *mpp.Credential) {
 	supported, other := paymentCredentialValues(header)
 	if len(supported) > 0 {
 		for _, value := range supported {
-			parsed, err := parseCallerCredential(value)
+			parsed, realmless, err := parseCallerCredential(value)
 			if err != nil {
 				unreadable = true
 				continue
 			}
+			unreadable = unreadable || realmless
 			if cred == nil || (!isPushCredential(cred) && isPushCredential(parsed)) {
 				cred = parsed
 			}
@@ -626,15 +632,25 @@ func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp
 	// Every value is read, since header map order is random: one that
 	// parses is the caller's Credential, whichever field holds it.
 	for _, value := range other {
-		if cred, err := parseCallerCredential(value); err == nil {
-			return true, false, challengeFromEcho(cred), cred
+		cred, realmless, err := parseCallerCredential(value)
+		if err == nil {
+			return true, realmless, challengeFromEcho(cred), cred
 		}
+		// A value that passed every check but realm or header is a
+		// credential, not metadata, even when its compatibility read fails.
+		unreadable = unreadable || errors.Is(err, errCallerCredentialUnreadable)
 	}
-	return true, false, nil, nil
+	return true, unreadable, nil, nil
 }
 
-// parseCallerCredential parses a Payment credential the caller set.
-func parseCallerCredential(value string) (*mpp.Credential, error) {
+// errCallerCredentialUnreadable marks a caller's credential that the strict
+// parse refused only for its realm or header and that the compatibility read
+// could not recover.
+var errCallerCredentialUnreadable = errors.New("mpp: caller credential unreadable")
+
+// parseCallerCredential parses a Payment credential the caller set. realmless
+// reports a credential whose challenge echo has no realm, read as empty.
+func parseCallerCredential(value string) (cred *mpp.Credential, realmless bool, err error) {
 	// The caller's own credential is read as leniently as before
 	// ParseCredential became strict: any run of spaces and tabs may separate
 	// the scheme from the token. Servers still require one space or more.
@@ -643,14 +659,47 @@ func parseCallerCredential(value string) (*mpp.Credential, error) {
 	} else if scheme, token, ok := strings.Cut(strings.TrimSpace(value), "\t"); ok {
 		value = scheme + " " + strings.TrimLeft(token, " \t")
 	}
-	cred, err := mpp.ParseCredential(value)
-	if errors.Is(err, mpp.ErrUnsupportedCredentialHeader) {
-		// The caller's own credential echoes a header a received challenge
-		// may not select. It still names the payment the caller made (a push
-		// credential's is already on chain), so read it without that header.
-		cred, err = parseCredentialWithoutHeader(value)
+	cred, err = mpp.ParseCredential(value)
+	if err == nil {
+		return cred, false, nil
 	}
-	return cred, err
+	// The caller's own credential may predate a stricter parse: its echo
+	// may omit realm (servers now require it) or name a header a received
+	// challenge may not select. It still names the payment the caller made
+	// (a push credential's is already on chain), so read it with a missing
+	// realm as empty and, when the header is the problem, without that header.
+	// Only those two failures fall back: both are found after the size and
+	// encoding checks, so a credential that fails those stays unreadable.
+	if !errors.Is(err, mpp.ErrUnsupportedCredentialHeader) && !isMissingRealm(err) {
+		return nil, false, err
+	}
+	legacy, realmless, legacyErr := parseLegacyCallerCredential(value, false)
+	if legacyErr != nil && (errors.Is(err, mpp.ErrUnsupportedCredentialHeader) || errors.Is(legacyErr, mpp.ErrUnsupportedCredentialHeader)) {
+		legacy, realmless, legacyErr = parseLegacyCallerCredential(value, true)
+	}
+	if legacyErr != nil {
+		// The rewrite can push an in-limit value over the size limit: the
+		// value is still a credential, so it is reported as unreadable.
+		// Any other failure is a check the strict parse had not reached,
+		// so the value is malformed and that failure is returned.
+		if isOverSizeLimit(legacyErr) {
+			return nil, false, fmt.Errorf("%w: %w", errCallerCredentialUnreadable, err)
+		}
+		return nil, false, legacyErr
+	}
+	return legacy, realmless, nil
+}
+
+// isOverSizeLimit reports whether err is ParseCredential's refusal of a
+// value over the size limit.
+func isOverSizeLimit(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "Authorization header exceeds maximum size")
+}
+
+// isMissingRealm reports whether err is ParseCredential's refusal of a
+// challenge echo without realm.
+func isMissingRealm(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "credential challenge missing required field: realm")
 }
 
 // challengeFromEcho returns the Challenge cred echoes, or nil for a nil cred.
@@ -672,24 +721,35 @@ func challengeFromEcho(cred *mpp.Credential) *mpp.Challenge {
 	}
 }
 
-// parseCredentialWithoutHeader parses a Payment credential after removing the
-// header member of its challenge echo.
-func parseCredentialWithoutHeader(value string) (*mpp.Credential, error) {
+// parseLegacyCallerCredential parses a Payment credential after reading a
+// missing or null realm in its challenge echo as empty and, when dropHeader is
+// set, removing the echo's header member.
+func parseLegacyCallerCredential(value string, dropHeader bool) (cred *mpp.Credential, realmless bool, err error) {
 	_, token, _ := strings.Cut(value, " ")
 	data, err := mpp.B64Decode(strings.TrimSpace(token))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	challenge, ok := data["challenge"].(map[string]any)
 	if !ok {
-		return nil, errors.New("mpp: credential challenge must be an object")
+		return nil, false, errors.New("mpp: credential challenge must be an object")
 	}
-	delete(challenge, "header")
+	if realm, ok := challenge["realm"]; !ok || realm == nil {
+		challenge["realm"] = ""
+		realmless = true
+	}
+	if dropHeader {
+		delete(challenge, "header")
+	}
 	encoded, err := json.Marshal(data)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return mpp.ParseCredential(mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString(encoded))
+	cred, err = mpp.ParseCredential(mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString(encoded))
+	if err != nil {
+		return nil, false, err
+	}
+	return cred, realmless, nil
 }
 
 // paymentCredentialValues returns every header element that uses the Payment

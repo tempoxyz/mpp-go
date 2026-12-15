@@ -249,7 +249,15 @@ func TestMalformedCredentialUsesInvalidParamsCode(t *testing.T) {
 	method := &testMethod{}
 	session := connect(t, newServer(chargeHandler(newPayment(t, method))), newClient())
 
-	for _, value := range []any{"invalid", map[string]any{"challenge": map[string]any{}}, nil} {
+	noRealm := map[string]any{"id": "x", "method": "test", "intent": "charge", "request": "e30"}
+	nullRealm := map[string]any{"id": "x", "realm": nil, "method": "test", "intent": "charge", "request": "e30"}
+	for _, value := range []any{
+		"invalid",
+		map[string]any{"challenge": map[string]any{}},
+		nil,
+		map[string]any{"challenge": noRealm, "payload": map[string]any{}},
+		map[string]any{"challenge": nullRealm, "payload": map[string]any{}},
+	} {
 		_, err := callPremium(context.Background(), session, mcp.Meta{mpp.MCPCredentialMetaKey: value})
 
 		wireErr, data := paymentData(t, err)
