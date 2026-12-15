@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.8`
+
+### Patch Changes
+
+- Changed the HTTP client and the MCP client middleware to stop after a payment-expired answer to a Credential they sent, instead of paying the fresh Challenge it offers, since the expired Credential may already have settled. The HTTP client returns the 402 and the MCP client returns a `ReconciliationError` holding the sent Credential, and either resends that Credential when it selects the same Challenge again. (by @brendanjryan, [#413](https://github.com/tempoxyz/mpp-go/pull/413))
+
 ## `github.com/tempoxyz/mpp-go@0.13.7`
 
 ### Patch Changes

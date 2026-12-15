@@ -1,4 +1,4 @@
-// changelogs:version 0.13.7
+// changelogs:version 0.13.8
 module github.com/tempoxyz/mpp-go
 
 go 1.26.12
