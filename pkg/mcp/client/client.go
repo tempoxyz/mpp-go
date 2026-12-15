@@ -225,6 +225,9 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				if sentPush != nil {
 					return result, &ReconciliationError{Credential: sentPush, Cause: err}
 				}
+				if expired {
+					return result, &ReconciliationError{Credential: last, Cause: expiredCause(err, nil)}
+				}
 				return result, err
 			}
 			cause := err
@@ -241,12 +244,11 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if payErr != nil && sentPush != nil {
 				return result, &ReconciliationError{Credential: sentPush, Cause: errors.Join(err, payErr)}
 			}
-			if expired && errors.Is(payErr, ErrPaymentReconciliationRequired) {
-				expiredCause := err
-				if expiredCause == nil {
-					expiredCause = errors.New("mpp: tool result answered the sent credential with payment-expired")
-				}
-				return result, &ReconciliationError{Credential: last, Cause: expiredCause}
+			if expired && payErr != nil {
+				// Whatever stopped the resend (a fresh Challenge selected,
+				// none payable, every origin rejected), the sent Credential
+				// is kept for reconciliation.
+				return result, &ReconciliationError{Credential: last, Cause: expiredCause(err, payErr)}
 			}
 			if unpayable && last != nil {
 				// A payment-required answer to a Credential without a
@@ -264,6 +266,24 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: paid})
 		}
 	}
+}
+
+// expiredCause returns the cause of a ReconciliationError for a
+// payment-expired answer to a sent Credential: the server's answer, joined
+// with the error that stopped the resend unless that error is
+// ErrPaymentReconciliationRequired (which the ReconciliationError already
+// matches) or already wraps the answer.
+func expiredCause(answer, payErr error) error {
+	if answer == nil {
+		answer = errors.New("mpp: tool result answered the sent credential with payment-expired")
+	}
+	if payErr == nil || errors.Is(payErr, ErrPaymentReconciliationRequired) {
+		return answer
+	}
+	if errors.Is(payErr, answer) {
+		return payErr
+	}
+	return errors.Join(answer, payErr)
 }
 
 // credentialKey identifies a Credential by the whole Challenge it pays, so a
