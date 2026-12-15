@@ -2,6 +2,7 @@ package chargeserver
 
 import (
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
@@ -22,7 +23,9 @@ type Config struct {
 	// one valid 0x-prefixed address, and case-insensitive duplicates are
 	// dropped.
 	Currencies []string
-	// Recipient is the default payee address for issued challenges.
+	// Recipient is the default payee address for issued challenges. Without
+	// it, every route must set ChargeParams.Recipient, or its requests fail
+	// with a 500 internal payment error; New logs a warning when it is empty.
 	Recipient string
 	// Decimals controls how human-readable amounts are normalized.
 	Decimals int
@@ -91,7 +94,8 @@ type Config struct {
 // New constructs a Tempo charge method from one config struct. It returns an
 // error when the configuration is invalid: a missing replay Store (without
 // Relay), an invalid currency or fee-payer configuration, or Intent combined
-// with Relay.
+// with Relay. Without Recipient it logs a warning, since only routes that set
+// ChargeParams.Recipient can then be paid.
 //
 // Without Currencies, the method accepts
 // tempo.DefaultCurrenciesForChain for the configured chain, or for the chain
@@ -159,6 +163,7 @@ func New(config Config) (*Method, error) {
 		method.intent = intent
 		method.supportsUnknownChain = true
 		method.relay = true
+		warnMissingRecipient(config.Recipient)
 		return method, nil
 	}
 	if config.FeePayer && !methodConfig.Intent.sponsors() {
@@ -167,5 +172,16 @@ func New(config Config) (*Method, error) {
 	if !hasReplayStore(methodConfig.Intent.store) {
 		return nil, fmt.Errorf("tempo server: a replay Store is required")
 	}
+	warnMissingRecipient(config.Recipient)
 	return newMethod(methodConfig), nil
+}
+
+// warnMissingRecipient logs a warning through slog's default logger when the
+// method has no default recipient. A route may still set
+// ChargeParams.Recipient, so New allows it, but a route that does not fails
+// every request with a 500 that hides the cause from the client.
+func warnMissingRecipient(recipient string) {
+	if recipient == "" {
+		slog.Warn("mpp: tempo server: Config.Recipient is empty; routes without ChargeParams.Recipient fail with a 500 internal payment error")
+	}
 }
