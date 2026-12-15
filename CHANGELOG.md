@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.7`
+
+### Patch Changes
+
+- `ParseCredential` and the MCP transport rejected a Credential whose Challenge echo had no `realm` (an empty realm was still accepted), as mppx does. The HTTP client returned the `402` instead of paying again when the caller's own Credential had no realm. (by @brendanjryan, [#410](https://github.com/tempoxyz/mpp-go/pull/410))
+
 ## `github.com/tempoxyz/mpp-go@0.13.6`
 
 ### Patch Changes
