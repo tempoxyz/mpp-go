@@ -212,6 +212,21 @@ func TestCallerCredentialOverSizeLimitStaysUnreadable(t *testing.T) {
 	assert.Nil(t, cred)
 }
 
+func TestCallerCredentialWithoutRealmOtherwiseMalformedIsMetadata(t *testing.T) {
+	// A custom-field value refused for its realm that the compatibility read
+	// finds malformed for another reason is metadata, not a credential.
+	raw := `{"challenge":{"id":"abc","method":"tempo","intent":"charge","request":"e30"},"payload":{},"source":1}`
+	value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(raw))
+	_, err := mpp.ParseCredential(value)
+	require.ErrorContains(t, err, "missing required field: realm")
+	header := http.Header{}
+	header.Set("X-Status", value)
+	sent, unreadable, _, cred := callerCredential(header)
+	assert.True(t, sent)
+	assert.False(t, unreadable)
+	assert.Nil(t, cred)
+}
+
 func TestCallerCredentialWithoutRealmAtSizeLimit(t *testing.T) {
 	// A value at the size limit that the realm rewrite pushes over it is
 	// still the caller's credential: unreadable, never metadata.

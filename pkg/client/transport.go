@@ -674,9 +674,20 @@ func parseCallerCredential(value string) (*mpp.Credential, error) {
 	if legacyErr != nil {
 		// The rewrite can push an in-limit value over the size limit: the
 		// value is still a credential, so it is reported as unreadable.
-		return nil, fmt.Errorf("%w: %w", errCallerCredentialUnreadable, err)
+		// Any other failure is a check the strict parse had not reached,
+		// so the value is malformed and that failure is returned.
+		if isOverSizeLimit(legacyErr) {
+			return nil, fmt.Errorf("%w: %w", errCallerCredentialUnreadable, err)
+		}
+		return nil, legacyErr
 	}
 	return legacy, nil
+}
+
+// isOverSizeLimit reports whether err is ParseCredential's refusal of a
+// value over the size limit.
+func isOverSizeLimit(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "Authorization header exceeds maximum size")
 }
 
 // isMissingRealm reports whether err is ParseCredential's refusal of a
