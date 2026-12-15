@@ -225,6 +225,56 @@ func TestChargeFlow_PullAttributionMemoIsRequiredWithBodyDigest(t *testing.T) {
 	})
 }
 
+// A challenge with a body digest binds the body only through a transaction
+// that names it, so a methodDetails.memo that is not this challenge's
+// attribution memo cannot replace it, sponsored or not. Only this server's own
+// earlier broadcast of an unsponsored transaction is recovered.
+func TestChargeFlow_MethodDetailsMemoCannotReplaceAttributionWithBodyDigest(t *testing.T) {
+	ctx := context.Background()
+	digest := mpp.ComputeBodyDigest([]byte(`{"prompt":"hello"}`))
+	for _, sponsored := range []bool{false, true} {
+		request := withMemo(buildRequest(t, sponsored, nil), serverMemo)
+		config := IntentConfig{Store: tempo.NewMemoryStore()}
+		if sponsored {
+			config.FeePayerPrivateKey = feePayerKey
+		}
+		rpc := newMockRPC(request)
+		config.RPC = rpc
+		challenge := buildChallenge(t, request)
+		challenge.Digest = digest
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, challenge)
+		require.NoError(t, err)
+		intent, err := NewIntent(config)
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed, "sponsored=%v", sponsored)
+		assert.ErrorContains(t, err, "memo is not bound to this challenge")
+		assert.Empty(t, rpc.sentRawTxs)
+	}
+
+	t.Run("own earlier broadcast is recovered", func(t *testing.T) {
+		request := withMemo(buildRequest(t, false, nil), serverMemo)
+		rpc := newMockRPC(request)
+		challenge := buildChallenge(t, request)
+		challenge.Digest = digest
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, challenge)
+		require.NoError(t, err)
+		signature, ok := credential.Payload["signature"].(string)
+		require.True(t, ok)
+		serialized, err := canonicalBroadcastTransaction(signature)
+		require.NoError(t, err)
+		hash, err := tempotx.ComputeHash(serialized)
+		require.NoError(t, err)
+		store := tempo.NewMemoryStore()
+		_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash.Hex()), credential.Challenge.ID)
+		require.NoError(t, err)
+		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.NoError(t, err)
+	})
+}
+
 // A challenge that configures this realm's attribution memo for another
 // challenge as its methodDetails.memo must not accept the payment bound to
 // that challenge, whose replay key may have expired.

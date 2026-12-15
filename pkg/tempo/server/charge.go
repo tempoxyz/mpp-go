@@ -898,6 +898,11 @@ func (i *Intent) validateTransaction(
 		return mpp.ErrInvalidPayload("transaction does not contain a matching Tempo transfer")
 	}
 	validated.challengeBound = boundToChallenge(transfers, credential.Challenge.Realm, credential.Challenge.ID)
+	// A sponsored envelope has no final transaction hash yet, so no earlier
+	// broadcast of it can be recovered: its memo must name the challenge now.
+	if request.MethodDetails.FeePayer && serverMemoUnbound(request, credential.Challenge.Digest, credential.Challenge.Realm, credential.Challenge.ID) {
+		return errMemoNotBound()
+	}
 
 	sender, err := verifyTransactionSender(tx)
 	if err != nil {
@@ -1034,8 +1039,10 @@ func (i *Intent) validateTransaction(
 		// in broadcastTransaction that refuses a transaction someone else
 		// submitted first. A transaction this server already broadcast for
 		// this challenge, whose outcome was unknown, is recovered under the
-		// rules it was first sent with.
-		if included == nil && !validated.challengeBound && request.MethodDetails.Memo == "" {
+		// rules it was first sent with. A methodDetails.memo on a challenge
+		// with a body digest must be that attribution memo itself.
+		unbound := !validated.challengeBound && request.MethodDetails.Memo == ""
+		if included == nil && (unbound || serverMemoUnbound(request, credential.Challenge.Digest, credential.Challenge.Realm, credential.Challenge.ID)) {
 			own, err := i.isOwnBroadcast(ctx, hash.Hex(), credential.Challenge.ID)
 			if err != nil {
 				return err
@@ -2189,8 +2196,8 @@ func expectedPushTransfers(request tempo.ChargeRequest) []expectedTransfer {
 // credential answering a challenge with the given body digest. A challenge
 // with a body digest binds the body only through a transaction that names it,
 // so its primary transfer must carry the challenge's attribution memo, as
-// mppx requires. A configured methodDetails.memo, which clients pay in place
-// of the attribution memo, is still matched exactly.
+// mppx requires. A configured methodDetails.memo is still matched exactly;
+// serverMemoUnbound refuses one that is not this attribution memo.
 func expectedTransactionTransfers(request tempo.ChargeRequest, digest string) []expectedTransfer {
 	transfers := expectedTransfers(request)
 	if digest != "" && request.MethodDetails.Memo == "" {
@@ -2366,6 +2373,18 @@ func hasChallengeNonce(challenge mpp.ChallengeEcho) bool {
 // errMemoNotBound rejects a payment whose transfer carries an attribution
 // memo for another challenge, or none where this challenge's is required:
 // a push payment, or an unsponsored pull payment (validateTransaction).
+// serverMemoUnbound reports whether a challenge with a body digest sets a
+// methodDetails.memo other than its own attribution memo. Such a challenge
+// binds its body only through a transaction that names it, so a memo shared
+// by the route cannot stand in for the attribution memo, as in mppx.
+func serverMemoUnbound(request tempo.ChargeRequest, digest, realm, challengeID string) bool {
+	memo := request.MethodDetails.Memo
+	if digest == "" || memo == "" {
+		return false
+	}
+	return !tempo.VerifyAttributionServer(memo, realm) || !tempo.VerifyAttributionChallenge(memo, challengeID)
+}
+
 func errMemoNotBound() error {
 	return mpp.ErrVerificationFailed("transaction memo is not bound to this challenge")
 }
