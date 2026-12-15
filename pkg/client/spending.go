@@ -8,9 +8,11 @@ import (
 	"maps"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -86,10 +88,17 @@ type PaymentLimitExceededError struct {
 	// payment's network and asset) or "intent" (not a charge, which a limit
 	// cannot bound).
 	Reason string
+
+	// detail says which currency, network or amount was refused.
+	detail string
 }
 
 func (e *PaymentLimitExceededError) Error() string {
-	return fmt.Sprintf("mpp: payment refused by %s (%s)", e.Limit, e.Reason)
+	message := fmt.Sprintf("mpp: payment refused by %s (%s)", e.Limit, e.Reason)
+	if e.detail != "" {
+		message += ": " + e.detail
+	}
+	return message
 }
 
 // Is reports whether target is ErrPaymentLimitExceeded.
@@ -163,7 +172,10 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 		return nil, nil
 	}
 	if challenge.Intent != mpp.IntentCharge {
-		return nil, &PaymentLimitExceededError{Limit: s.limit(), Reason: "intent"}
+		return nil, &PaymentLimitExceededError{
+			Limit: s.limit(), Reason: "intent",
+			detail: "intent " + sanitizeServerText(challenge.Intent) + " is not a charge",
+		}
 	}
 	requirement, err := RequirementFor(challenge)
 	if err != nil {
@@ -257,13 +269,62 @@ func (s spending) checkMaxPayment(requirement Requirement) error {
 		}
 		found = true
 		if requirement.Amount.Cmp(s.maxPayment[i].Amount) > 0 {
-			return &PaymentLimitExceededError{Limit: "maxPayment", Reason: "amount"}
+			return &PaymentLimitExceededError{
+				Limit: "maxPayment", Reason: "amount",
+				detail: fmt.Sprintf("amount %s base units of %s exceeds the client's limit of %s base units",
+					requirement.Amount, assetLabel(requirement.Network, requirement.Asset), s.maxPayment[i].Amount),
+			}
 		}
 	}
 	if !found {
-		return &PaymentLimitExceededError{Limit: "maxPayment", Reason: "asset"}
+		accepted := make([]string, 0, len(s.maxPayment))
+		for _, limit := range s.maxPayment {
+			if label := assetLabel(limit.Network, limit.Asset); !slices.Contains(accepted, label) {
+				accepted = append(accepted, label)
+			}
+		}
+		if len(accepted) == 0 {
+			accepted = append(accepted, "none")
+		}
+		return &PaymentLimitExceededError{
+			Limit: "maxPayment", Reason: "asset",
+			detail: "currency " + assetLabel(requirement.Network, requirement.Asset) +
+				" is not one of the client's currencies: " + strings.Join(accepted, ", "),
+		}
 	}
 	return nil
+}
+
+// assetLabel names an asset on a network in an error message.
+func assetLabel(network, asset string) string {
+	return sanitizeServerText(asset) + " on " + sanitizeServerText(network)
+}
+
+// maxServerText caps a server-provided value quoted in an error message.
+const maxServerText = 80
+
+// sanitizeServerText makes a value a server chose safe to put in an error
+// message: control and other non-graphic characters become "?", and a long
+// value is cut to maxServerText characters.
+func sanitizeServerText(value string) string {
+	return sanitizeText(value, maxServerText)
+}
+
+func sanitizeText(value string, limit int) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range value {
+		if n == limit {
+			b.WriteString("…")
+			break
+		}
+		if !unicode.IsGraphic(r) || (unicode.IsSpace(r) && r != ' ') {
+			r = '?'
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
 }
 
 // RequirementFor reads what a charge Challenge asks to pay from its request,

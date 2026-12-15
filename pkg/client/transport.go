@@ -361,13 +361,13 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			}
 		}
 		var selected challengeCandidate
-		var rejected error
+		var rejected []ChallengeRejection
 		// authorize is the spending approval a method that implements
 		// paymentctx.Authorizer runs itself, before a new payment only.
 		var authorize func(context.Context, *big.Int) error
 		for _, candidate := range candidates {
 			if err := t.validatePaymentOrigin(request, candidate); err != nil {
-				rejected = err
+				rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
 				continue
 			}
 			resend := sent && sentCred != nil && !invalidPayload && newCredentialKey(candidate.challenge.ToEcho()) == sentCredential
@@ -389,7 +389,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				// an OnChallenge hook's own Credential).
 				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
 				if err != nil {
-					rejected = err
+					rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
 					continue
 				}
 				authorize = deferred
@@ -404,7 +404,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
 			}
 			drainAndClose(resp.Body)
-			return nil, rejected
+			return nil, &ChallengesRejectedError{Rejections: rejected}
 		}
 
 		if sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge {
@@ -1285,6 +1285,57 @@ func (t *Transport) validatePaymentOrigin(req *http.Request, candidate challenge
 		return tempoproof.RealmError(challenge.Realm, requestOrigin(req.URL), "")
 	}
 	return nil
+}
+
+// ChallengesRejectedError is returned when the client refused every
+// Challenge a configured Method could pay, before creating any Credential:
+// the spending options (WithMaxPayment, WithAuthorize) or the origin checks
+// refused each one. Its message names each refused Challenge and why, as
+// pympp's NoMethodFoundError does. It unwraps to each refusal, so errors.Is
+// and errors.As still find ErrPaymentLimitExceeded and
+// *PaymentLimitExceededError.
+type ChallengesRejectedError struct {
+	// Rejections pairs each refused Challenge with its refusal, in the order
+	// the Challenges were considered.
+	Rejections []ChallengeRejection
+}
+
+// ChallengeRejection is one Challenge the client refused and why.
+type ChallengeRejection struct {
+	Challenge *mpp.Challenge
+	Err       error
+}
+
+func (e *ChallengesRejectedError) Error() string {
+	reasons := make([]string, len(e.Rejections))
+	for i, r := range e.Rejections {
+		reasons[i] = sanitizeServerText(r.Challenge.Method+"."+r.Challenge.Intent) + ": " + rejectionReason(r.Err)
+	}
+	return "mpp: no offered challenge could be paid. Rejected: " + strings.Join(reasons, "; ")
+}
+
+// Unwrap returns each refusal.
+func (e *ChallengesRejectedError) Unwrap() []error {
+	errs := make([]error, len(e.Rejections))
+	for i, r := range e.Rejections {
+		errs[i] = r.Err
+	}
+	return errs
+}
+
+// maxRejectionReason caps one refusal's text in a ChallengesRejectedError.
+const maxRejectionReason = 300
+
+// rejectionReason says why a Challenge was refused, without the "mpp: "
+// prefix. A spending limit names the currency and network it refused.
+func rejectionReason(err error) string {
+	var limit *PaymentLimitExceededError
+	reason := err.Error()
+	if errors.As(err, &limit) && limit.detail != "" {
+		reason = limit.detail
+	}
+	reason = strings.TrimSuffix(strings.TrimPrefix(reason, "mpp: "), ".")
+	return sanitizeText(reason, maxRejectionReason)
 }
 
 // configuredMethods returns the methods the Transport was built with, in
