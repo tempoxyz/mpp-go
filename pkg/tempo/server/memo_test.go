@@ -273,6 +273,32 @@ func TestChargeFlow_MethodDetailsMemoCannotReplaceAttributionWithBodyDigest(t *t
 		_, err = intent.Verify(ctx, credential, request.Map())
 		require.NoError(t, err)
 	})
+
+	t.Run("settled sponsored transaction is answered as a replay", func(t *testing.T) {
+		request := withMemo(buildRequest(t, true, nil), serverMemo)
+		rpc := newMockRPC(request)
+		challenge := buildChallenge(t, request)
+		challenge.Digest = digest
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, challenge)
+		require.NoError(t, err)
+		signature, ok := credential.Payload["signature"].(string)
+		require.True(t, ok)
+		tx, _, err := deserializeTransactionCredential(signature)
+		require.NoError(t, err)
+		sender, err := verifyTransactionSender(tx)
+		require.NoError(t, err)
+		clientTxHash, err := sponsoredTransactionHash(tx, sender)
+		require.NoError(t, err)
+		store := tempo.NewMemoryStore()
+		_, err = store.PutIfAbsent(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), credential.Challenge.ID)
+		require.NoError(t, err)
+		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc, FeePayerPrivateKey: feePayerKey})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		// A replay lets the server recover the settled payment's Receipt.
+		require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+		assert.Empty(t, rpc.sentRawTxs)
+	})
 }
 
 // A challenge that configures this realm's attribution memo for another

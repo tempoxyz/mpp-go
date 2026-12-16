@@ -898,11 +898,6 @@ func (i *Intent) validateTransaction(
 		return mpp.ErrInvalidPayload("transaction does not contain a matching Tempo transfer")
 	}
 	validated.challengeBound = boundToChallenge(transfers, credential.Challenge.Realm, credential.Challenge.ID)
-	// A sponsored envelope has no final transaction hash yet, so no earlier
-	// broadcast of it can be recovered: its memo must name the challenge now.
-	if request.MethodDetails.FeePayer && serverMemoUnbound(request, credential.Challenge.Digest, credential.Challenge.Realm, credential.Challenge.ID) {
-		return errMemoNotBound()
-	}
 
 	sender, err := verifyTransactionSender(tx)
 	if err != nil {
@@ -935,6 +930,12 @@ func (i *Intent) validateTransaction(
 		}
 		if err := i.rejectUsedCredential(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), "sponsored transaction already used"); err != nil {
 			return err
+		}
+		// A sponsored envelope has no final transaction hash yet, so no
+		// earlier broadcast of it can be recovered: unless it already settled
+		// (answered above as a replay), its memo must name the challenge now.
+		if serverMemoUnbound(request, credential.Challenge.Digest, credential.Challenge.Realm, credential.Challenge.ID) {
+			return errMemoNotBound()
 		}
 		var policy FeePayerPolicy
 		if i.usesHostedFeePayer() {
