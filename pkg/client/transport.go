@@ -192,12 +192,13 @@ func isLoopbackHost(host string) bool {
 }
 
 // RoundTrip implements http.RoundTripper with automatic 402 handling.
-func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error) {
 	if t.configErr != nil {
 		closeRequestBody(req)
 		return nil, t.configErr
 	}
 
+	req, final := withFinalPayments(req)
 	baseRequest, preferences := t.prepareRequest(req)
 	request := baseRequest
 	// sentCredential identifies the Challenge sentCred answers: the
@@ -224,9 +225,20 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if sentChallenge != nil && sentCred != nil {
 		sentCredential = newCredentialKey(sentCred.Challenge)
 	}
+	// A 402 returned after this Transport sent its own Credential is the
+	// answer to that Credential: a Transport this one is stacked inside never
+	// saw it, so the 402 is marked for it not to pay a new Challenge. A
+	// Credential that came with the request belongs to the caller (or to an
+	// outer Transport), which handles its own answer, so its 402 is not
+	// marked.
+	defer func() {
+		if err == nil && sent && !callerPaid && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
+			final.mark(resp)
+		}
+	}()
 
 	for retries := 0; ; retries++ {
-		resp, err := t.inner.RoundTrip(request)
+		resp, err = t.inner.RoundTrip(request)
 		if err != nil {
 			if sent {
 				// The server may have settled the payment before the
@@ -247,6 +259,12 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusPaymentRequired {
+			return resp, nil
+		}
+		if final.marked(resp) {
+			// A Transport stacked inside this one already sent a Credential
+			// for this request, and this 402 answers it: paying a new
+			// Challenge could pay twice.
 			return resp, nil
 		}
 
@@ -326,7 +344,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// another header is metadata. A push Credential is handled below.
 		pushed := sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
 		unknownHead := sent && sentCred != nil && !pushed && problem == nil && baseRequest.Method == http.MethodHead
-		payable := !replayed && !unknownHead && !pushed
+		// payment-expired answering a sent Credential does not say whether it
+		// settled: servers check expiry before the payment, so a request that
+		// was paid and is sent again after the Challenge expires gets the same
+		// answer. Only that same Credential may be sent again: paying a new
+		// Challenge could pay twice, so its 402 is returned below.
+		expired := sent && sentCred != nil && !pushed && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired
+		payable := !replayed && !unknownHead && !pushed && !expired
 		if t.requireHTTPS && payable {
 			// Refused before any offer is approved (WithAuthorize,
 			// WithMaxPayment) or any Credential is created, so nothing is
@@ -337,13 +361,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 		}
 		var selected challengeCandidate
-		var rejected error
+		var rejected []ChallengeRejection
 		// authorize is the spending approval a method that implements
 		// paymentctx.Authorizer runs itself, before a new payment only.
 		var authorize func(context.Context, *big.Int) error
 		for _, candidate := range candidates {
 			if err := t.validatePaymentOrigin(request, candidate); err != nil {
-				rejected = err
+				rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
 				continue
 			}
 			resend := sent && sentCred != nil && !invalidPayload && newCredentialKey(candidate.challenge.ToEcho()) == sentCredential
@@ -365,7 +389,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				// an OnChallenge hook's own Credential).
 				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
 				if err != nil {
-					rejected = err
+					rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
 					continue
 				}
 				authorize = deferred
@@ -380,7 +404,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
 			}
 			drainAndClose(resp.Body)
-			return nil, rejected
+			return nil, &ChallengesRejectedError{Rejections: rejected}
 		}
 
 		if sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge {
@@ -390,8 +414,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 		key := newCredentialKey(selected.challenge.ToEcho())
-		if unknownHead && key != sentCredential {
-			// Only resending the same Credential is safe here; see unknownHead.
+		if (unknownHead || expired) && key != sentCredential {
+			// Only resending the same Credential is safe here; see unknownHead
+			// and expired.
 			return resp, nil
 		}
 		// The Challenge the last request answered is offered again: send the
@@ -604,16 +629,22 @@ func isPaymentMember(member string) bool {
 // payment already made. Only when neither field holds a Payment credential is
 // another field used (a challenge may name a custom credential field), and a
 // Payment-shaped value there that does not parse is not unreadable, so
-// unrelated metadata such as "X-Status: Payment pending" cannot block payment.
+// unrelated metadata such as "X-Status: Payment pending" cannot block payment,
+// unless it is a credential refused only for its realm or header.
+// unreadable also reports a credential read without its realm: a server that
+// requires realm refuses it before any replay check, so its 402 cannot show
+// whether an earlier server already settled it, and paying the new Challenge
+// could pay twice.
 func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp.Challenge, cred *mpp.Credential) {
 	supported, other := paymentCredentialValues(header)
 	if len(supported) > 0 {
 		for _, value := range supported {
-			parsed, err := parseCallerCredential(value)
+			parsed, realmless, err := parseCallerCredential(value)
 			if err != nil {
 				unreadable = true
 				continue
 			}
+			unreadable = unreadable || realmless
 			if cred == nil || (!isPushCredential(cred) && isPushCredential(parsed)) {
 				cred = parsed
 			}
@@ -626,15 +657,25 @@ func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp
 	// Every value is read, since header map order is random: one that
 	// parses is the caller's Credential, whichever field holds it.
 	for _, value := range other {
-		if cred, err := parseCallerCredential(value); err == nil {
-			return true, false, challengeFromEcho(cred), cred
+		cred, realmless, err := parseCallerCredential(value)
+		if err == nil {
+			return true, realmless, challengeFromEcho(cred), cred
 		}
+		// A value that passed every check but realm or header is a
+		// credential, not metadata, even when its compatibility read fails.
+		unreadable = unreadable || errors.Is(err, errCallerCredentialUnreadable)
 	}
-	return true, false, nil, nil
+	return true, unreadable, nil, nil
 }
 
-// parseCallerCredential parses a Payment credential the caller set.
-func parseCallerCredential(value string) (*mpp.Credential, error) {
+// errCallerCredentialUnreadable marks a caller's credential that the strict
+// parse refused only for its realm or header and that the compatibility read
+// could not recover.
+var errCallerCredentialUnreadable = errors.New("mpp: caller credential unreadable")
+
+// parseCallerCredential parses a Payment credential the caller set. realmless
+// reports a credential whose challenge echo has no realm, read as empty.
+func parseCallerCredential(value string) (cred *mpp.Credential, realmless bool, err error) {
 	// The caller's own credential is read as leniently as before
 	// ParseCredential became strict: any run of spaces and tabs may separate
 	// the scheme from the token. Servers still require one space or more.
@@ -643,14 +684,47 @@ func parseCallerCredential(value string) (*mpp.Credential, error) {
 	} else if scheme, token, ok := strings.Cut(strings.TrimSpace(value), "\t"); ok {
 		value = scheme + " " + strings.TrimLeft(token, " \t")
 	}
-	cred, err := mpp.ParseCredential(value)
-	if errors.Is(err, mpp.ErrUnsupportedCredentialHeader) {
-		// The caller's own credential echoes a header a received challenge
-		// may not select. It still names the payment the caller made (a push
-		// credential's is already on chain), so read it without that header.
-		cred, err = parseCredentialWithoutHeader(value)
+	cred, err = mpp.ParseCredential(value)
+	if err == nil {
+		return cred, false, nil
 	}
-	return cred, err
+	// The caller's own credential may predate a stricter parse: its echo
+	// may omit realm (servers now require it) or name a header a received
+	// challenge may not select. It still names the payment the caller made
+	// (a push credential's is already on chain), so read it with a missing
+	// realm as empty and, when the header is the problem, without that header.
+	// Only those two failures fall back: both are found after the size and
+	// encoding checks, so a credential that fails those stays unreadable.
+	if !errors.Is(err, mpp.ErrUnsupportedCredentialHeader) && !isMissingRealm(err) {
+		return nil, false, err
+	}
+	legacy, realmless, legacyErr := parseLegacyCallerCredential(value, false)
+	if legacyErr != nil && (errors.Is(err, mpp.ErrUnsupportedCredentialHeader) || errors.Is(legacyErr, mpp.ErrUnsupportedCredentialHeader)) {
+		legacy, realmless, legacyErr = parseLegacyCallerCredential(value, true)
+	}
+	if legacyErr != nil {
+		// The rewrite can push an in-limit value over the size limit: the
+		// value is still a credential, so it is reported as unreadable.
+		// Any other failure is a check the strict parse had not reached,
+		// so the value is malformed and that failure is returned.
+		if isOverSizeLimit(legacyErr) {
+			return nil, false, fmt.Errorf("%w: %w", errCallerCredentialUnreadable, err)
+		}
+		return nil, false, legacyErr
+	}
+	return legacy, realmless, nil
+}
+
+// isOverSizeLimit reports whether err is ParseCredential's refusal of a
+// value over the size limit.
+func isOverSizeLimit(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "Authorization header exceeds maximum size")
+}
+
+// isMissingRealm reports whether err is ParseCredential's refusal of a
+// challenge echo without realm.
+func isMissingRealm(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "credential challenge missing required field: realm")
 }
 
 // challengeFromEcho returns the Challenge cred echoes, or nil for a nil cred.
@@ -672,24 +746,35 @@ func challengeFromEcho(cred *mpp.Credential) *mpp.Challenge {
 	}
 }
 
-// parseCredentialWithoutHeader parses a Payment credential after removing the
-// header member of its challenge echo.
-func parseCredentialWithoutHeader(value string) (*mpp.Credential, error) {
+// parseLegacyCallerCredential parses a Payment credential after reading a
+// missing or null realm in its challenge echo as empty and, when dropHeader is
+// set, removing the echo's header member.
+func parseLegacyCallerCredential(value string, dropHeader bool) (cred *mpp.Credential, realmless bool, err error) {
 	_, token, _ := strings.Cut(value, " ")
 	data, err := mpp.B64Decode(strings.TrimSpace(token))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	challenge, ok := data["challenge"].(map[string]any)
 	if !ok {
-		return nil, errors.New("mpp: credential challenge must be an object")
+		return nil, false, errors.New("mpp: credential challenge must be an object")
 	}
-	delete(challenge, "header")
+	if realm, ok := challenge["realm"]; !ok || realm == nil {
+		challenge["realm"] = ""
+		realmless = true
+	}
+	if dropHeader {
+		delete(challenge, "header")
+	}
 	encoded, err := json.Marshal(data)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return mpp.ParseCredential(mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString(encoded))
+	cred, err = mpp.ParseCredential(mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString(encoded))
+	if err != nil {
+		return nil, false, err
+	}
+	return cred, realmless, nil
 }
 
 // paymentCredentialValues returns every header element that uses the Payment
@@ -1079,6 +1164,42 @@ func (t *Transport) parseChallenges(header http.Header) ([]mpp.Challenge, []erro
 	return challenges, errs
 }
 
+type finalPaymentsContextKey struct{}
+
+// finalPayments is shared, through the request context, by stacked
+// Transports: it records the 402 responses that answer a Credential an inner
+// Transport sent, which an outer Transport returns without paying.
+type finalPayments struct {
+	mu        sync.Mutex
+	responses map[*http.Response]struct{}
+}
+
+// withFinalPayments returns req with a finalPayments in its context, reusing
+// one an outer Transport already added.
+func withFinalPayments(req *http.Request) (*http.Request, *finalPayments) {
+	if final, ok := req.Context().Value(finalPaymentsContextKey{}).(*finalPayments); ok {
+		return req, final
+	}
+	final := &finalPayments{}
+	return req.WithContext(context.WithValue(req.Context(), finalPaymentsContextKey{}, final)), final
+}
+
+func (f *finalPayments) mark(resp *http.Response) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.responses == nil {
+		f.responses = make(map[*http.Response]struct{})
+	}
+	f.responses[resp] = struct{}{}
+}
+
+func (f *finalPayments) marked(resp *http.Response) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.responses[resp]
+	return ok
+}
+
 func withPaymentOrigin(ctx context.Context, origin string) context.Context {
 	return withPaymentState(ctx, &paymentState{origin: origin})
 }
@@ -1164,6 +1285,57 @@ func (t *Transport) validatePaymentOrigin(req *http.Request, candidate challenge
 		return tempoproof.RealmError(challenge.Realm, requestOrigin(req.URL), "")
 	}
 	return nil
+}
+
+// ChallengesRejectedError is returned when the client refused every
+// Challenge a configured Method could pay, before creating any Credential:
+// the spending options (WithMaxPayment, WithAuthorize) or the origin checks
+// refused each one. Its message names each refused Challenge and why, as
+// pympp's NoMethodFoundError does. It unwraps to each refusal, so errors.Is
+// and errors.As still find ErrPaymentLimitExceeded and
+// *PaymentLimitExceededError.
+type ChallengesRejectedError struct {
+	// Rejections pairs each refused Challenge with its refusal, in the order
+	// the Challenges were considered.
+	Rejections []ChallengeRejection
+}
+
+// ChallengeRejection is one Challenge the client refused and why.
+type ChallengeRejection struct {
+	Challenge *mpp.Challenge
+	Err       error
+}
+
+func (e *ChallengesRejectedError) Error() string {
+	reasons := make([]string, len(e.Rejections))
+	for i, r := range e.Rejections {
+		reasons[i] = sanitizeServerText(r.Challenge.Method+"."+r.Challenge.Intent) + ": " + rejectionReason(r.Err)
+	}
+	return "mpp: no offered challenge could be paid. Rejected: " + strings.Join(reasons, "; ")
+}
+
+// Unwrap returns each refusal.
+func (e *ChallengesRejectedError) Unwrap() []error {
+	errs := make([]error, len(e.Rejections))
+	for i, r := range e.Rejections {
+		errs[i] = r.Err
+	}
+	return errs
+}
+
+// maxRejectionReason caps one refusal's text in a ChallengesRejectedError.
+const maxRejectionReason = 300
+
+// rejectionReason says why a Challenge was refused, without the "mpp: "
+// prefix. A spending limit names the currency and network it refused.
+func rejectionReason(err error) string {
+	var limit *PaymentLimitExceededError
+	reason := err.Error()
+	if errors.As(err, &limit) && limit.detail != "" {
+		reason = limit.detail
+	}
+	reason = strings.TrimSuffix(strings.TrimPrefix(reason, "mpp: "), ".")
+	return sanitizeText(reason, maxRejectionReason)
 }
 
 // configuredMethods returns the methods the Transport was built with, in

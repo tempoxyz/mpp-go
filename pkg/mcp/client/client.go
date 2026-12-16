@@ -38,8 +38,9 @@ var ErrPaymentDeclined = mppclient.ErrPaymentDeclined
 
 // ErrPaymentReconciliationRequired indicates a submitted payment must be
 // reconciled before retrying a tool call: a hash Credential's transfer is
-// already on chain, and an invalid-challenge rejection of any sent Credential
-// can mean it already settled (a replay), so paying the fresh Challenge could
+// already on chain, and an invalid-challenge or payment-expired answer to any
+// sent Credential can mean it already settled (a replay, or a settled call
+// sent again after its Challenge expired), so paying the fresh Challenge could
 // pay twice. Use errors.As to obtain its ReconciliationError.
 var ErrPaymentReconciliationRequired = errors.New("mpp: reconcile the sent payment before paying another challenge")
 
@@ -194,6 +195,14 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		result, err := next(ctx, method, req)
 		for attempt := 0; ; attempt++ {
+			// A ReconciliationError from a payment layer nearer the
+			// transport is final: it still carries the server's answer
+			// for diagnostics, but that answer must not start another
+			// payment round here, which could pay twice.
+			var reconciliation *ReconciliationError
+			if errors.As(err, &reconciliation) {
+				return result, err
+			}
 			data, invalidPayload, ok := paymentRequired(result, err)
 			if !ok {
 				if sentPush != nil && err != nil {
@@ -212,9 +221,20 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 				return result, &ReconciliationError{Credential: last, Cause: cause}
 			}
+			// payment-expired answering a sent Credential does not say
+			// whether it settled: servers check expiry before the payment, so
+			// a call that was paid and is sent again after the Challenge
+			// expires gets the same answer. Only that same Credential may be
+			// sent again, when the Challenge selected is the one it answers:
+			// paying a new Challenge could pay twice, so the answer is final,
+			// as in the HTTP Transport.
+			expired := last != nil && data.Problem["type"] == string(mpp.ErrorTypePaymentExpired)
 			if attempt == maxPaymentAttempts {
 				if sentPush != nil {
 					return result, &ReconciliationError{Credential: sentPush, Cause: err}
+				}
+				if expired {
+					return result, &ReconciliationError{Credential: last, Cause: expiredCause(err, nil)}
 				}
 				return result, err
 			}
@@ -228,9 +248,15 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				// again cannot succeed, so a new one is created.
 				resend = nil
 			}
-			paid, key, credential, unpayable, payErr := config.pay(ctx, session, params, data, resend, lastKey, cause, sentPush != nil)
+			paid, key, credential, unpayable, payErr := config.pay(ctx, session, params, data, resend, lastKey, cause, sentPush != nil || expired)
 			if payErr != nil && sentPush != nil {
 				return result, &ReconciliationError{Credential: sentPush, Cause: errors.Join(err, payErr)}
+			}
+			if expired && payErr != nil {
+				// Whatever stopped the resend (a fresh Challenge selected,
+				// none payable, every origin rejected), the sent Credential
+				// is kept for reconciliation.
+				return result, &ReconciliationError{Credential: last, Cause: expiredCause(err, payErr)}
 			}
 			if unpayable && last != nil {
 				// A payment-required answer to a Credential without a
@@ -248,6 +274,24 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: paid})
 		}
 	}
+}
+
+// expiredCause returns the cause of a ReconciliationError for a
+// payment-expired answer to a sent Credential: the server's answer, joined
+// with the error that stopped the resend unless that error is
+// ErrPaymentReconciliationRequired (which the ReconciliationError already
+// matches) or already wraps the answer.
+func expiredCause(answer, payErr error) error {
+	if answer == nil {
+		answer = errors.New("mpp: tool result answered the sent credential with payment-expired")
+	}
+	if payErr == nil || errors.Is(payErr, ErrPaymentReconciliationRequired) {
+		return answer
+	}
+	if errors.Is(payErr, answer) {
+		return payErr
+	}
+	return errors.Join(answer, payErr)
 }
 
 // credentialKey identifies a Credential by the whole Challenge it pays, so a
@@ -291,7 +335,8 @@ func isPushCredential(credential *mpp.Credential) bool {
 // with a Credential for it in their metadata, the Challenge's key and the
 // Credential. When last is set and the selected Challenge is the one it
 // answers (lastKey), it sends last again; otherwise it approves and pays the
-// Challenge. With pushSent, it only resends last and returns
+// Challenge. With resendOnly (a push Credential was sent, or payment-expired
+// answered the sent Credential), it only resends last and returns
 // ErrPaymentReconciliationRequired instead of creating a Credential.
 // unpayable reports that the answer offers no Challenge a Method may pay.
 func (config *Config) pay(
@@ -302,7 +347,7 @@ func (config *Config) pay(
 	last *mpp.Credential,
 	lastKey credentialKey,
 	cause error,
-	pushSent bool,
+	resendOnly bool,
 ) (params *mcp.CallToolParams, key credentialKey, credential *mpp.Credential, unpayable bool, err error) {
 	offered := make([]mpp.Challenge, 0, len(data.Challenges))
 	for _, challenge := range data.Challenges {
@@ -364,9 +409,10 @@ func (config *Config) pay(
 		// pending, so send that Credential again rather than paying twice.
 		return withCredential(original, last), key, last, false, nil
 	}
-	// A hash or zone credential proves an already-broadcast payment. A fresh
-	// challenge must not create another payment for the same tool call.
-	if pushSent {
+	// A hash or zone credential proves an already-broadcast payment, and an
+	// expired Credential may already have settled. A fresh challenge must not
+	// create another payment for the same tool call.
+	if resendOnly {
 		return nil, credentialKey{}, nil, false, ErrPaymentReconciliationRequired
 	}
 

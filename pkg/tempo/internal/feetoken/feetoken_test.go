@@ -27,11 +27,15 @@ var (
 
 // balancesRPC answers balanceOf eth_calls from balances (zero when absent,
 // an error for unread or when failAll is set) and records the tokens read.
+// It answers the fee manager's userTokens call with preference (none when
+// zero), or an error when preferenceFails is set.
 type balancesRPC struct {
 	tempo.RPCClient
-	balances map[common.Address]*big.Int
-	failAll  bool
-	reads    []common.Address
+	balances        map[common.Address]*big.Int
+	preference      common.Address
+	preferenceFails bool
+	failAll         bool
+	reads           []common.Address
 }
 
 func (r *balancesRPC) SendRequest(_ context.Context, method string, params ...interface{}) (*temporpc.JSONRPCResponse, error) {
@@ -39,6 +43,15 @@ func (r *balancesRPC) SendRequest(_ context.Context, method string, params ...in
 		return nil, fmt.Errorf("unexpected %s", method)
 	}
 	call := params[0].(map[string]any)
+	if strings.HasPrefix(call["data"].(string), "0x"+userTokensSelector) {
+		if common.HexToAddress(call["to"].(string)) != FeeManagerAddress {
+			return nil, errors.New("unexpected fee manager")
+		}
+		if r.preferenceFails || r.failAll {
+			return nil, errors.New("preference unavailable")
+		}
+		return &temporpc.JSONRPCResponse{Result: "0x" + strings.Repeat("0", 24) + strings.TrimPrefix(strings.ToLower(r.preference.Hex()), "0x")}, nil
+	}
 	if !strings.HasPrefix(call["data"].(string), "0x"+balanceOfSelector) {
 		return nil, errors.New("unexpected call")
 	}
@@ -114,12 +127,17 @@ func TestPayer(t *testing.T) {
 	amount := big.NewInt(1_000_000)
 	plusBudget := new(big.Int).Add(amount, big.NewInt(DefaultBudget))
 	tests := []struct {
-		name     string
-		chainID  int64
-		currency common.Address
-		balances map[common.Address]*big.Int
-		want     common.Address
+		name            string
+		chainID         int64
+		currency        common.Address
+		balances        map[common.Address]*big.Int
+		preference      common.Address
+		preferenceFails bool
+		want            common.Address
 	}{
+		{name: "pays gas in the payer's fee-token preference", chainID: tempotx.ChainIdMainnet, currency: ousd, balances: map[common.Address]*big.Int{ousd: plusBudget}, preference: usdce, want: usdce},
+		{name: "the preference wins for a currency that is not a default fee token", chainID: tempotx.ChainIdModerato, currency: usdce, preference: pathUSD, want: pathUSD},
+		{name: "keeps the payment currency when the preference cannot be read", chainID: tempotx.ChainIdMainnet, currency: ousd, balances: map[common.Address]*big.Int{ousd: amount, pathUSD: big.NewInt(DefaultBudget)}, preferenceFails: true, want: ousd},
 		{name: "pays gas in the payment currency when it covers the amount and gas", chainID: tempotx.ChainIdMainnet, currency: ousd, balances: map[common.Address]*big.Int{ousd: plusBudget}, want: ousd},
 		{name: "pays gas in the first supported fee token that covers it otherwise", chainID: tempotx.ChainIdMainnet, currency: ousd, balances: map[common.Address]*big.Int{ousd: amount, usdce: big.NewInt(1), pathUSD: big.NewInt(DefaultBudget)}, want: pathUSD},
 		{name: "keeps the payment currency when no other token covers gas", chainID: tempotx.ChainIdMainnet, currency: ousd, balances: map[common.Address]*big.Int{ousd: amount}, want: ousd},
@@ -130,7 +148,7 @@ func TestPayer(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			rpc := &balancesRPC{balances: tt.balances}
+			rpc := &balancesRPC{balances: tt.balances, preference: tt.preference, preferenceFails: tt.preferenceFails}
 			assert.Equal(t, tt.want, Payer(context.Background(), rpc, payer, tt.chainID, tt.currency, amount))
 		})
 	}

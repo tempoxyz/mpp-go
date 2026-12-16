@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -250,6 +251,9 @@ func setPaymentReceiptForStatus(header http.Header, status int, receipt string) 
 // Every challenge is serialized before any header is written, so a failure
 // cannot leave a partial set of offers; it is classified by
 // ChallengeSerializationError (414 or 500). Nil challenges are skipped.
+//
+// Every 500 internal payment error is logged with its cause at error level
+// through slog's default logger, since the response leaves the cause out.
 func WritePaymentResponse(w http.ResponseWriter, err error, challenges ...*mpp.Challenge) {
 	// Only an IdentityError itself is an identity rejection: one wrapped in
 	// another error, such as an intent's PaymentError cause, is that error's
@@ -387,6 +391,13 @@ func writeProblem(w http.ResponseWriter, err error) {
 
 	var pe *mpp.PaymentError
 	if errors.As(err, &pe) {
+		if pe.Type == mpp.ErrorTypeInternalPayment {
+			cause := pe.Unwrap()
+			if cause == nil {
+				cause = err
+			}
+			logInternalError(cause)
+		}
 		// Tells the client when it may retry a temporary failure (core
 		// specification, Retry Behavior).
 		if seconds, ok := pe.RetryAfter(); ok {
@@ -400,9 +411,19 @@ func writeProblem(w http.ResponseWriter, err error) {
 	// Anything that is not a PaymentError is an unexpected server-side
 	// failure: report a fixed internal-payment-error so its text (RPC URLs,
 	// infrastructure details) never reaches the client.
+	logInternalError(err)
 	problem := mpp.ErrInternalPayment().WithCause(err)
 	w.WriteHeader(problem.Status)
 	json.NewEncoder(w).Encode(problem.ProblemDetails(""))
+}
+
+// logInternalError reports the cause of an internal-payment-error response,
+// which the response itself never shows, with slog's default logger, as mppx
+// logs internal verification errors. Without it a misconfigured server, such
+// as a Tempo method with no recipient, answers every paid request with a bare
+// 500 and leaves no trace. Route or silence it with slog.SetDefault.
+func logInternalError(err error) {
+	slog.Error("mpp: internal payment error", "error", err)
 }
 
 // ChargeFunc wraps a fixed-price handler with [ChargeMiddleware]. The amount

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -86,10 +87,17 @@ type PaymentLimitExceededError struct {
 	// payment's network and asset) or "intent" (not a charge, which a limit
 	// cannot bound).
 	Reason string
+
+	// detail says which currency, network or amount was refused.
+	detail string
 }
 
 func (e *PaymentLimitExceededError) Error() string {
-	return fmt.Sprintf("mpp: payment refused by %s (%s)", e.Limit, e.Reason)
+	message := fmt.Sprintf("mpp: payment refused by %s (%s)", e.Limit, e.Reason)
+	if e.detail != "" {
+		message += ": " + e.detail
+	}
+	return message
 }
 
 // Is reports whether target is ErrPaymentLimitExceeded.
@@ -108,6 +116,7 @@ func WithMaxPayment(limits ...AssetLimit) Option {
 	return func(c *Client) {
 		c.spending.maxPayment = append([]AssetLimit(nil), limits...)
 		c.spending.maxPaymentSet = true
+		c.spending.accepted = acceptedLabel(limits)
 	}
 }
 
@@ -127,7 +136,10 @@ func WithAuthorize(fn AuthorizeFunc) Option {
 type spending struct {
 	maxPayment    []AssetLimit
 	maxPaymentSet bool
-	authorize     AuthorizeFunc
+	// accepted names the assets maxPayment allows, for an asset refusal:
+	// built once, when WithMaxPayment is set.
+	accepted  string
+	authorize AuthorizeFunc
 }
 
 func (s spending) enabled() bool { return s.maxPaymentSet || s.authorize != nil }
@@ -152,8 +164,9 @@ func (s spending) validate() error {
 // approve refuses challenge unless the spending options allow paying it
 // with method. When method reports that challenge resumes a payment it
 // already made (paymentctx.Authorizer), the WithAuthorize hook is returned,
-// to run at most once, for the method to call only if it pays anew, rather
-// than called here. So is the approval of a new payment that may add a fee
+// to run once per payment, for the method to call only if it pays anew,
+// rather than called here. A later call with a higher fee than the one
+// approved runs the approval again. So is the approval of a new payment that may add a fee
 // to the amount (paymentctx.FeeAdder, such as a Zone withdrawal fee): only
 // the amount is checked here, and the method runs the approval with the fee
 // it reads just before paying, so the limits and the hook see the full debit.
@@ -162,13 +175,16 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 		return nil, nil
 	}
 	if challenge.Intent != mpp.IntentCharge {
-		return nil, &PaymentLimitExceededError{Limit: s.limit(), Reason: "intent"}
+		return nil, &PaymentLimitExceededError{
+			Limit: s.limit(), Reason: "intent",
+			detail: "intent " + sanitizeServerText(challenge.Intent) + " is not a charge",
+		}
 	}
 	requirement, err := RequirementFor(challenge)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkMaxPayment(requirement); err != nil {
+	if err := s.checkMaxPayment(requirement, nil); err != nil {
 		return nil, err
 	}
 	resumer, ok := method.(paymentctx.Authorizer)
@@ -184,7 +200,7 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 			// A new payment debits the amount plus the fee the method adds,
 			// so the limits cover the full debit.
 			charged.Amount = new(big.Int).Add(requirement.Amount, fee)
-			if err := s.checkMaxPayment(charged); err != nil {
+			if err := s.checkMaxPayment(requirement, fee); err != nil {
 				return err
 			}
 		}
@@ -205,22 +221,54 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 	}
 	if resumes || addsFee {
 		var (
-			once sync.Once
-			err  error
+			mu       sync.Mutex
+			ran      bool
+			approved *big.Int
+			err      error
 		)
 		return func(ctx context.Context, fee *big.Int) error {
-			once.Do(func() { err = run(ctx, fee) })
+			mu.Lock()
+			defer mu.Unlock()
+			// An approval covers a payment that debits no more than the one
+			// it approved. A new payment with a higher fee, such as a fresh
+			// Zone withdrawal on a retry, is checked again.
+			if ran && (err != nil || !feeAbove(fee, approved)) {
+				return err
+			}
+			ran, err = true, run(ctx, fee)
+			if err == nil && fee != nil {
+				approved = new(big.Int).Set(fee)
+			}
 			return err
 		}, nil
 	}
 	return nil, run(ctx, nil)
 }
 
+// feeAbove reports whether fee is higher than approved, a fee an earlier
+// approval checked (nil for none).
+func feeAbove(fee, approved *big.Int) bool {
+	if fee == nil {
+		return false
+	}
+	if approved == nil {
+		return fee.Sign() > 0
+	}
+	return fee.Cmp(approved) > 0
+}
+
 // checkMaxPayment refuses requirement unless a WithMaxPayment limit names
-// its network and asset and every such limit allows its amount.
-func (s spending) checkMaxPayment(requirement Requirement) error {
+// its network and asset and every such limit allows its amount plus fee, a
+// fee the payment adds on top of it (nil for none).
+func (s spending) checkMaxPayment(requirement Requirement, fee *big.Int) error {
 	if !s.maxPaymentSet {
 		return nil
+	}
+	total := requirement.Amount
+	amount := fmt.Sprintf("amount %s base units", requirement.Amount)
+	if fee != nil {
+		total = new(big.Int).Add(requirement.Amount, fee)
+		amount = fmt.Sprintf("amount %s plus fee %s base units", requirement.Amount, fee)
 	}
 	key := assetKey(requirement.Network, requirement.Asset)
 	// Every limit naming the asset applies, so the tightest one wins.
@@ -230,14 +278,89 @@ func (s spending) checkMaxPayment(requirement Requirement) error {
 			continue
 		}
 		found = true
-		if requirement.Amount.Cmp(s.maxPayment[i].Amount) > 0 {
-			return &PaymentLimitExceededError{Limit: "maxPayment", Reason: "amount"}
+		if total.Cmp(s.maxPayment[i].Amount) > 0 {
+			return &PaymentLimitExceededError{
+				Limit: "maxPayment", Reason: "amount",
+				detail: fmt.Sprintf("%s of %s exceeds the client's limit of %s base units",
+					amount, assetLabel(requirement.Network, requirement.Asset), s.maxPayment[i].Amount),
+			}
 		}
 	}
 	if !found {
-		return &PaymentLimitExceededError{Limit: "maxPayment", Reason: "asset"}
+		accepted := s.accepted
+		if accepted == "" {
+			accepted = acceptedLabel(s.maxPayment)
+		}
+		return &PaymentLimitExceededError{
+			Limit: "maxPayment", Reason: "asset",
+			detail: "currency " + assetLabel(requirement.Network, requirement.Asset) +
+				" is not one of the client's currencies: " + accepted,
+		}
 	}
 	return nil
+}
+
+// maxAcceptedLabels caps how many assets an asset refusal lists.
+const maxAcceptedLabels = 3
+
+// acceptedLabel lists the distinct assets limits allow, the first
+// maxAcceptedLabels of them and a count of the rest, or "none".
+func acceptedLabel(limits []AssetLimit) string {
+	seen := make(map[string]struct{}, len(limits))
+	labels := make([]string, 0, min(len(limits), maxAcceptedLabels))
+	more := 0
+	for _, limit := range limits {
+		key := assetKey(limit.Network, limit.Asset)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if len(labels) == maxAcceptedLabels {
+			more++
+			continue
+		}
+		labels = append(labels, assetLabel(limit.Network, limit.Asset))
+	}
+	if len(labels) == 0 {
+		return "none"
+	}
+	label := strings.Join(labels, ", ")
+	if more > 0 {
+		label += fmt.Sprintf(" and %d more", more)
+	}
+	return label
+}
+
+// assetLabel names an asset on a network in an error message.
+func assetLabel(network, asset string) string {
+	return sanitizeServerText(asset) + " on " + sanitizeServerText(network)
+}
+
+// maxServerText caps a server-provided value quoted in an error message.
+const maxServerText = 80
+
+// sanitizeServerText makes a value a server chose safe to put in an error
+// message: control and other non-graphic characters become "?", and a long
+// value is cut to maxServerText characters.
+func sanitizeServerText(value string) string {
+	return sanitizeText(value, maxServerText)
+}
+
+func sanitizeText(value string, limit int) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range value {
+		if n == limit {
+			b.WriteString("…")
+			break
+		}
+		if !unicode.IsGraphic(r) || (unicode.IsSpace(r) && r != ' ') {
+			r = '?'
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
 }
 
 // RequirementFor reads what a charge Challenge asks to pay from its request,

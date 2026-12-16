@@ -931,6 +931,21 @@ func TestParseCredential(t *testing.T) {
 			wantErr: `credential challenge missing required field: id`,
 		},
 		{
+			name:    "missing echoed challenge realm",
+			header:  "Payment " + b64EncodeAny(map[string]any{"challenge": map[string]any{"id": "abc", "method": "tempo", "intent": "charge", "request": "e30"}, "payload": map[string]any{}}),
+			wantErr: `credential challenge missing required field: realm`,
+		},
+		{
+			name:    "null echoed challenge realm",
+			header:  "Payment " + b64EncodeAny(map[string]any{"challenge": map[string]any{"id": "abc", "realm": nil, "method": "tempo", "intent": "charge", "request": "e30"}, "payload": map[string]any{}}),
+			wantErr: `credential challenge missing required field: realm`,
+		},
+		{
+			name:   "empty echoed challenge realm",
+			header: "Payment " + b64EncodeAny(map[string]any{"challenge": map[string]any{"id": "abc", "realm": "", "method": "tempo", "intent": "charge", "request": "e30"}, "payload": map[string]any{}}),
+			want:   &Credential{Challenge: ChallengeEcho{ID: "abc", Method: "tempo", Intent: "charge", Request: "e30"}, Payload: map[string]any{}},
+		},
+		{
 			name:    "invalid uppercase method",
 			header:  "Payment " + b64EncodeAny(map[string]any{"challenge": map[string]any{"id": "abc", "method": "Tempo", "intent": "charge", "request": "e30"}, "payload": map[string]any{}}),
 			wantErr: `invalid credential challenge method`,
@@ -947,7 +962,7 @@ func TestParseCredential(t *testing.T) {
 		},
 		{
 			name:    "invalid opaque encoding",
-			header:  "Payment " + b64EncodeAny(map[string]any{"challenge": map[string]any{"id": "abc", "method": "tempo", "intent": "charge", "request": "e30", "opaque": "not-base64"}, "payload": map[string]any{}}),
+			header:  "Payment " + b64EncodeAny(map[string]any{"challenge": map[string]any{"id": "abc", "method": "tempo", "intent": "charge", "request": "e30", "realm": "api.example.com", "opaque": "not-base64"}, "payload": map[string]any{}}),
 			wantErr: `invalid credential opaque field`,
 		},
 		{

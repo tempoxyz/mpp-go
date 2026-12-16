@@ -22,8 +22,10 @@ import (
 type PaymentPolicy func(ctx context.Context, request tempo.ChargeRequest) error
 
 // ErrPaymentPolicy is wrapped by the errors the PaymentPolicy helpers in this
-// package return when they reject a payment.
-var ErrPaymentPolicy = errors.New("tempo client: payment not allowed")
+// package return when they reject a payment. The client returns a policy
+// error that wraps it as is, and prefixes any other policy error with its
+// text.
+var ErrPaymentPolicy = errors.New("tempo client: payment rejected by policy")
 
 // AllPolicies returns a PaymentPolicy that allows a payment only when every
 // policy allows it, checking them in order and returning the first rejection.
@@ -60,7 +62,7 @@ func MaxAmount(currency, maxAmount string, decimals int) PaymentPolicy {
 		err = fmt.Errorf("%w: invalid MaxAmount %q: %w", ErrPaymentPolicy, maxAmount, err)
 		return func(context.Context, tempo.ChargeRequest) error { return err }
 	}
-	return maxAtomicAmount(currency, limit, "MaxAmount "+maxAmount)
+	return maxAtomicAmount(currency, limit, decimals, "MaxAmount "+maxAmount)
 }
 
 // MaxAtomicAmount returns a PaymentPolicy that rejects a single payment above
@@ -72,10 +74,12 @@ func MaxAtomicAmount(currency string, maxAmount *big.Int) PaymentPolicy {
 		return func(context.Context, tempo.ChargeRequest) error { return err }
 	}
 	limit := new(big.Int).Set(maxAmount)
-	return maxAtomicAmount(currency, limit, "MaxAtomicAmount "+limit.String())
+	return maxAtomicAmount(currency, limit, -1, "MaxAtomicAmount "+limit.String())
 }
 
-func maxAtomicAmount(currency string, limit *big.Int, label string) PaymentPolicy {
+// maxAtomicAmount rejects a payment above limit base units. With decimals of
+// zero or more, its error gives the amount in display units too.
+func maxAtomicAmount(currency string, limit *big.Int, decimals int, label string) PaymentPolicy {
 	return func(_ context.Context, request tempo.ChargeRequest) error {
 		if currency != "" && !strings.EqualFold(currency, request.Currency) {
 			return fmt.Errorf("%w: currency %s is not %s", ErrPaymentPolicy, request.Currency, currency)
@@ -85,7 +89,10 @@ func maxAtomicAmount(currency string, limit *big.Int, label string) PaymentPolic
 			return fmt.Errorf("%w: invalid amount %q", ErrPaymentPolicy, request.Amount)
 		}
 		if amount.Cmp(limit) > 0 {
-			return fmt.Errorf("%w: amount %s exceeds %s (%s base units)", ErrPaymentPolicy, amount, label, limit)
+			if decimals < 0 {
+				return fmt.Errorf("%w: amount %s base units exceeds %s", ErrPaymentPolicy, amount, label)
+			}
+			return fmt.Errorf("%w: amount %s (%s base units) exceeds %s (%s base units)", ErrPaymentPolicy, formatUnits(amount, decimals), amount, label, limit)
 		}
 		return nil
 	}
@@ -107,6 +114,23 @@ func AllowChainIDs(ids ...int64) PaymentPolicy {
 		}
 		return nil
 	}
+}
+
+// formatUnits converts a non-negative base-unit amount to a decimal amount
+// with the given decimals, without trailing fractional zeros.
+func formatUnits(amount *big.Int, decimals int) string {
+	digits := amount.String()
+	if decimals == 0 {
+		return digits
+	}
+	if len(digits) <= decimals {
+		digits = strings.Repeat("0", decimals-len(digits)+1) + digits
+	}
+	whole, frac := digits[:len(digits)-decimals], strings.TrimRight(digits[len(digits)-decimals:], "0")
+	if frac == "" {
+		return whole
+	}
+	return whole + "." + frac
 }
 
 // parseUnits converts a non-negative decimal amount to base units.
