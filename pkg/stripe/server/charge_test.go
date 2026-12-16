@@ -199,6 +199,7 @@ func TestChargeRejectsUnsettledPaymentIntents(t *testing.T) {
 			require.True(t, errors.As(err, &chargeErr), "err = %v", err)
 			assert.Equal(t, "pi_123", chargeErr.Stripe.PaymentIntent)
 			assert.Equal(t, test.status, chargeErr.Stripe.Status)
+			assert.Equal(t, http.StatusOK, chargeErr.Stripe.StatusCode, "the response's HTTP status is kept")
 			if test.want == mpp.ErrorTypeVerificationFailed {
 				assert.Equal(t, stripecharge.CodePaymentFailed, chargeErr.Code)
 				assert.Equal(t, stripecharge.OutcomeNotCharged, chargeErr.Outcome)
@@ -306,6 +307,20 @@ func TestChargeClassifiesStripeErrors(t *testing.T) {
 			code:   stripecharge.CodeOutcomeUnknown,
 		},
 		{
+			name:    "idempotency conflict",
+			status:  http.StatusConflict,
+			body:    `{"error":{"type":"idempotency_error","message":"There is currently another in-progress request using this Stripe-Idempotency-Key"}}`,
+			code:    stripecharge.CodeOutcomeUnknown,
+			details: stripecharge.ChargeErrorDetails{Type: "idempotency_error"},
+		},
+		{
+			name:    "idempotency key in use",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"type":"invalid_request_error","code":"idempotency_key_in_use","message":"Key in use"}}`,
+			code:    stripecharge.CodeOutcomeUnknown,
+			details: stripecharge.ChargeErrorDetails{Type: "invalid_request_error", Code: "idempotency_key_in_use"},
+		},
+		{
 			name:    "server error",
 			status:  http.StatusInternalServerError,
 			body:    `{"error":{"type":"api_error","message":"An unknown error occurred"}}`,
@@ -338,10 +353,12 @@ func TestChargeClassifiesStripeErrors(t *testing.T) {
 			if test.code == stripecharge.CodeOutcomeUnknown {
 				assert.Equal(t, stripecharge.OutcomeUnknown, chargeErr.Outcome)
 				assert.True(t, errors.Is(err, mpp.ErrorTypePaymentOutcomeUnknown), "err = %v", err)
+				assert.False(t, errors.Is(err, mpp.ErrVerification), "err = %v", err)
 				return
 			}
 			assert.Equal(t, stripecharge.OutcomeNotCharged, chargeErr.Outcome)
 			assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
+			assert.True(t, errors.Is(err, mpp.ErrVerification), "a refusal still matches the sentinel: %v", err)
 			assert.Equal(t, http.StatusPaymentRequired, pe.Status)
 			assert.Equal(t, string(test.code), mpp.ErrorCode(err))
 			assert.Equal(t, string(test.code), pe.ProblemDetails("")["code"])

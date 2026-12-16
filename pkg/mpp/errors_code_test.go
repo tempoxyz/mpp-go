@@ -131,3 +131,24 @@ func TestPaymentErrorDecodesCode(t *testing.T) {
 		t.Fatalf("ErrorCode = %q", got)
 	}
 }
+
+func TestPaymentErrorDecodeIgnoresNonStringCode(t *testing.T) {
+	var pe PaymentError
+	body := `{"type":"https://paymentauth.org/problems/payment-outcome-unknown","title":"t","status":402,"detail":"d","code":1007,"details":{"k":"v"}}`
+	if err := json.Unmarshal([]byte(body), &pe); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if pe.Type != ErrorTypePaymentOutcomeUnknown || pe.Status != 402 || pe.Detail != "d" || pe.Details["k"] != "v" {
+		t.Errorf("decoded %+v, want every member but code", pe)
+	}
+	if pe.Code != "" {
+		t.Errorf("Code = %q, want a code that is not a string ignored", pe.Code)
+	}
+	body = `{"type":"https://paymentauth.org/problems/invalid-challenge","code":"credential_replayed"}`
+	if err := json.Unmarshal([]byte(body), &pe); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if pe.Code != "credential_replayed" || pe.Type != ErrorTypeInvalidChallenge {
+		t.Errorf("decoded %+v, want the string code kept", pe)
+	}
+}
