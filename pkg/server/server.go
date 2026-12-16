@@ -199,6 +199,18 @@ type ChargeRequestBuilder interface {
 	BuildChargeRequest(params ChargeParams) (map[string]any, error)
 }
 
+// ChallengeRebuilder lets a method build the retry Challenge after it rejects
+// a Credential from a fresh request, as mppx's rebuildChallengeOnFailure:
+// Charge builds the method's requests again without the Credential (keeping
+// the request body), as a fresh 402 would, so the retry reflects state that
+// verification changed, such as a retired single-use recipient. A rebuild
+// that fails, panics or takes longer than 2 seconds falls back to the
+// original Challenge, which methods that don't implement it, or return false,
+// always reuse.
+type ChallengeRebuilder interface {
+	RebuildChallengeOnFailure() bool
+}
+
 // ErrOfferUnavailable is wrapped by the error a ChargeRequestBuilder or
 // ChargeOffersBuilder returns when its method can't offer the charge, as
 // mppx's canOffer returning false: for example an amount below the payment
@@ -785,6 +797,18 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		return nil, err
 	}
 
+	// A payment-outcome-unknown 402 carries no Challenge, so a rebuild would
+	// be discarded.
+	if result.verifyFailed && !IsPaymentOutcomeUnknown(err) {
+		challenges, rebuiltRequests := m.rebuildRetryChallenges(ctx, params, verifyParams)
+		// The retry Challenge must be the offer the Credential paid: a rebuild
+		// may drop or reorder offers, so match it by currency, and keep the
+		// original Challenges when the offer is gone.
+		if index := sameOfferIndex(requests, selected, rebuiltRequests); challenges != nil && index >= 0 {
+			return &ChargeResult{Challenge: challenges[index], Challenges: challenges}, err
+		}
+	}
+
 	chargeResult := &ChargeResult{
 		Challenge:  result.Challenge,
 		Credential: result.Credential,
@@ -799,6 +823,88 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		chargeResult.Challenges = challenges
 	}
 	return chargeResult, err
+}
+
+// retryChallengeTimeout is the longest wait for a ChallengeRebuilder rebuild
+// of the retry Challenges, as mppx's retryChallengeTimeoutMs. The failed
+// verification's 402 and PaymentFailed wait on it.
+var retryChallengeTimeout = 2 * time.Second
+
+// rebuildRetryChallenges issues the Challenges a fresh 402 would after the
+// method rejected a Credential, when the method is a ChallengeRebuilder that
+// opts in, with the requests they were issued for. It returns nil, keeping
+// the original Challenge, when the method doesn't opt in or the rebuild fails
+// or outlasts retryChallengeTimeout. As on a fresh 402, the request builder
+// sees the request's headers without the Payment credential, so an
+// application credential such as a Bearer key stays.
+func (m *Mpp) rebuildRetryChallenges(ctx context.Context, params ChargeParams, verifyParams VerifyParams) ([]*mpp.Challenge, []map[string]any) {
+	rebuilder, ok := m.method.(ChallengeRebuilder)
+	if !ok || !rebuilder.RebuildChallengeOnFailure() {
+		return nil, nil
+	}
+	params.Authorization = withoutPaymentCredential(params.Authorization)
+	params.PaymentAuthorization = withoutPaymentCredential(params.PaymentAuthorization)
+	verifyParams.Authorization = ""
+	ctx, cancel := context.WithTimeout(ctx, retryChallengeTimeout)
+	defer cancel()
+	type rebuild struct {
+		challenges []*mpp.Challenge
+		requests   []map[string]any
+	}
+	rebuilt := make(chan rebuild, 1)
+	go func() {
+		var challenges []*mpp.Challenge
+		var requests []map[string]any
+		defer func() {
+			_ = recover()
+			if challenges == nil {
+				requests = nil
+			}
+			rebuilt <- rebuild{challenges: challenges, requests: requests}
+		}()
+		built, err := m.buildChargeRequests(params)
+		if err != nil {
+			return
+		}
+		requests = built
+		issued := make([]*mpp.Challenge, len(requests))
+		for i, request := range requests {
+			verifyParams.Request = request
+			result, err := VerifyOrChallenge(ctx, verifyParams)
+			if err != nil || result == nil || result.Challenge == nil {
+				return
+			}
+			issued[i] = result.Challenge
+		}
+		challenges = issued
+	}()
+	select {
+	case result := <-rebuilt:
+		return result.challenges, result.requests
+	case <-ctx.Done():
+		return nil, nil
+	}
+}
+
+// sameOfferIndex returns the index of the request in rebuilt that is the
+// same offer as requests[selected] (the only offer of a method that makes
+// one, otherwise the one with the same currency), or -1 when there is none
+// or more than one.
+func sameOfferIndex(requests []map[string]any, selected int, rebuilt []map[string]any) int {
+	if len(requests) == 1 && len(rebuilt) == 1 {
+		return 0
+	}
+	currency, _ := requests[selected]["currency"].(string)
+	index := -1
+	for i, request := range rebuilt {
+		if other, _ := request["currency"].(string); other == currency {
+			if index >= 0 {
+				return -1
+			}
+			index = i
+		}
+	}
+	return index
 }
 
 // chargeOfferChallenges issues a fresh Challenge for every offer, reusing the
