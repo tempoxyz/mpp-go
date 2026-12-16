@@ -11,6 +11,7 @@
 package expiring
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -33,7 +34,33 @@ func Record(value string, expires int64) (record string, ok bool) {
 	if !json.Valid([]byte(value)) {
 		return value, false
 	}
+	// A record embeds its value without the whitespace around it, so a value
+	// with surrounding whitespace is stored as is to read back as written,
+	// unless it has a record's own shape and must be escaped.
+	if strings.TrimSpace(value) != value {
+		if _, isRecord := parse(value); !isRecord {
+			return value, false
+		}
+	}
 	return format(value, expires), true
+}
+
+// ownExpiryKey is the context key of WithOwnExpiry.
+type ownExpiryKey struct{}
+
+// WithOwnExpiry returns ctx marking a Store.Put with a TTL as coming from a
+// writer whose value records its own expiry, which every reader checks,
+// mppx's ownExpiry: redisstore and sqlstore then set only their backend's
+// expiry and store the value as written (escaped when it has a record's
+// shape), so readers that predate expiring records read it unchanged.
+func WithOwnExpiry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownExpiryKey{}, true)
+}
+
+// OwnExpiry reports whether ctx carries WithOwnExpiry.
+func OwnExpiry(ctx context.Context) bool {
+	own, _ := ctx.Value(ownExpiryKey{}).(bool)
+	return own
 }
 
 // format writes the record for value, which must be JSON, expiring at expires.

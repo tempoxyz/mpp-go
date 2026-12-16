@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/storetest"
 	"github.com/tempoxyz/mpp-go/pkg/store"
 )
@@ -185,4 +186,51 @@ func TestStoreMaxAttempts(t *testing.T) {
 			assert.Equal(t, 3, calls)
 		})
 	}
+}
+
+func TestStorePutWithOwnExpiryStoresValueAsIs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	forEachBackend(t, func(t *testing.T, st *Store, db *sql.DB, table string) {
+		value := "{\"expires\":1,\"type\":\"mppx:settled\"}"
+		require.NoError(t, st.Put(expiring.WithOwnExpiry(ctx), "k", value, store.PutOptions{TTL: time.Hour}))
+		var stored string
+		var expires sql.NullFloat64
+		require.NoError(t, db.QueryRowContext(ctx, st.prepare("SELECT value, expires FROM "+table+" WHERE key = ?"), "k").Scan(&stored, &expires))
+		assert.Equal(t, value, stored, "a value that records its own expiry is stored unwrapped")
+		assert.True(t, expires.Valid, "the expires column still holds its TTL")
+	})
+}
+
+func TestStorePutIfAbsentReplacesExpiredRecordWithoutExpires(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	forEachBackend(t, func(t *testing.T, st *Store, db *sql.DB, table string) {
+		expired := "{\"expires\":1,\"type\":\"mppx:expiring\",\"value\":\"old\"}"
+		live, _ := expiring.Record("\"live\"", time.Now().Add(time.Hour).UnixMilli())
+		require.NoError(t, st.ensureTable(ctx))
+		for key, value := range map[string]string{"absent": expired, "until": expired, "live": live} {
+			_, err := db.ExecContext(ctx, st.prepare("INSERT INTO "+table+" (key, value, expires) VALUES (?, ?, NULL)"), key, value)
+			require.NoError(t, err)
+		}
+
+		ok, err := st.PutIfAbsent(ctx, "absent", "claim")
+		require.NoError(t, err)
+		assert.True(t, ok, "an expired record reads as missing, so the key is unused")
+		value, found, err := st.Get(ctx, "absent")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, "claim", value)
+
+		ok, err = st.PutIfAbsentUntil(ctx, "until", "claim", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		assert.True(t, ok)
+		var expires sql.NullFloat64
+		require.NoError(t, db.QueryRowContext(ctx, st.prepare("SELECT expires FROM "+table+" WHERE key = ?"), "until").Scan(&expires))
+		assert.True(t, expires.Valid, "the replacement keeps the claim's expiry")
+
+		ok, err = st.PutIfAbsent(ctx, "live", "claim")
+		require.NoError(t, err)
+		assert.False(t, ok, "a live record keeps the key")
+	})
 }

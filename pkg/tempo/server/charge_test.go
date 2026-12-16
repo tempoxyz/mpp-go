@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -105,6 +106,7 @@ type recordingStore struct {
 	deleteCalls      int
 	putCalls         int
 	putOptions       [][]store.PutOptions
+	putOwnExpiry     []bool
 	putIfAbsentCalls int
 }
 
@@ -119,6 +121,7 @@ func (s *recordingStore) Get(ctx context.Context, key string) (string, bool, err
 func (s *recordingStore) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
 	s.putCalls++
 	s.putOptions = append(s.putOptions, options)
+	s.putOwnExpiry = append(s.putOwnExpiry, expiring.OwnExpiry(ctx))
 	return s.inner.Put(ctx, key, value, options...)
 }
 

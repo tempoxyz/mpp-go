@@ -179,8 +179,10 @@ func (s *Store) Get(ctx context.Context, key string) (string, bool, error) {
 // it. Without a TTL the expires column mirrors a store.ReplayMarker's expiry
 // (NULL, never, for any other value), as in mppx, and a value of that
 // record's own shape is stored inside a record that never expires, so it
-// reads back as written. It stores nothing for a negative TTL. Expiry is
-// measured with this process's clock.
+// reads back as written. A Put whose context carries the Tempo charge's
+// own-expiry marker (mppx's ownExpiry, for a value that records its own
+// expiry) writes only the expires column. It stores nothing for a negative
+// TTL. Expiry is measured with this process's clock.
 func (s *Store) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
 	expiresAt, expires, err := store.PutExpiry(time.Now(), options)
 	if err != nil {
@@ -190,7 +192,9 @@ func (s *Store) Put(ctx context.Context, key, value string, options ...store.Put
 	expiresArg := expiresOf(stored)
 	if expires {
 		at := ceilMillis(expiresAt)
-		stored, _ = expiring.Record(value, at)
+		if !expiring.OwnExpiry(ctx) {
+			stored, _ = expiring.Record(value, at)
+		}
 		expiresArg = float64(at)
 	}
 	if err := s.ensureTable(ctx); err != nil {
@@ -411,11 +415,29 @@ func (s *Store) PurgeExpired(ctx context.Context) (int64, error) {
 // float64 of Unix milliseconds, or nil for an entry that never expires.
 func (s *Store) claim(ctx context.Context, key, value string, expires any) (bool, error) {
 	var returned string
-	return s.queryRow(ctx, &returned,
+	claimed, err := s.queryRow(ctx, &returned,
 		"INSERT INTO "+s.table+" AS existing (key, value, expires) VALUES (?, ?, ?) "+
 			"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires "+
 			"WHERE existing.expires IS NOT NULL AND existing.expires <= ? RETURNING key",
 		key, value, expires, millis(time.Now()))
+	if err != nil || claimed {
+		return claimed, err
+	}
+	// An "mppx:expiring" record past its expires reads as missing even with
+	// a NULL expires column (written by something other than Put), so it is
+	// replaced too, while the row still holds it.
+	var stored string
+	found, err := s.queryRow(ctx, &stored,
+		"SELECT value FROM "+s.table+" WHERE key = ? AND expires IS NULL", key)
+	if err != nil || !found {
+		return false, err
+	}
+	if _, ok := expiring.Unwrap(stored, time.Now()); ok {
+		return false, nil
+	}
+	return s.queryRow(ctx, &returned,
+		"UPDATE "+s.table+" SET value = ?, expires = ? WHERE key = ? AND value = ? AND expires IS NULL RETURNING key",
+		value, expires, key, stored)
 }
 
 // queryRow runs a statement returning at most one single-column row into dest

@@ -1,6 +1,7 @@
 package expiring
 
 import (
+	"context"
 	"strconv"
 	"testing"
 	"time"
@@ -22,6 +23,17 @@ func TestRecord(t *testing.T) {
 	record, ok = Record("not json", 1)
 	assert.False(t, ok, "a value that is not JSON cannot be embedded")
 	assert.Equal(t, "not json", record)
+
+	record, ok = Record("{\"amount\":\"1\"}\n", 1)
+	assert.False(t, ok, "a record would drop the whitespace around a value")
+	assert.Equal(t, "{\"amount\":\"1\"}\n", record)
+}
+
+func TestOwnExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert.False(t, OwnExpiry(ctx))
+	assert.True(t, OwnExpiry(WithOwnExpiry(ctx)))
 }
 
 func TestEscape(t *testing.T) {

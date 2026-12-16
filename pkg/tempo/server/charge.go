@@ -28,6 +28,7 @@ import (
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/challengemeta"
+	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	mppserver "github.com/tempoxyz/mpp-go/pkg/server"
@@ -3437,7 +3438,10 @@ func (i *Intent) saveSettled(ctx context.Context, credential *mpp.Credential, re
 	if ttl <= 0 {
 		return
 	}
-	_ = i.store.Put(ctx, key, string(value), store.PutOptions{TTL: ttl})
+	// The record keeps its own expiry, which every reader checks: the SDK's
+	// stores set only their backend's expiry and store it as is, as mppx's
+	// ownExpiry, so servers that predate expiring records still read it.
+	_ = i.store.Put(expiring.WithOwnExpiry(ctx), key, string(value), store.PutOptions{TTL: ttl})
 }
 
 // TakeSettledPayment returns the Receipt of the payment credential settled

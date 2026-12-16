@@ -274,6 +274,7 @@ func TestSaveSettledExpiresWithTheRedemptionWindow(t *testing.T) {
 	require.Len(t, recording.putOptions[0], 1)
 	assert.InDelta(t, (time.Minute + zone.RedemptionGrace).Seconds(), recording.putOptions[0][0].TTL.Seconds(), 5,
 		"the record is put with a TTL ending at the redemption window, as mppx's put with ttlMs")
+	assert.Equal(t, []bool{true}, recording.putOwnExpiry, "the record keeps its own expiry, as mppx's ownExpiry")
 
 	lapsed := *credential
 	lapsed.Challenge.ID = "lapsed"

@@ -26,6 +26,7 @@ const updateLabel = "Redis store"
 // commands. It replaces tempo.RedisStore, which moved here.
 type Store struct {
 	client redis.Cmdable
+	ttl    time.Duration
 }
 
 var (
@@ -38,20 +39,19 @@ var (
 // New constructs a Redis-backed store, mppx's Store.redis. It replaces
 // tempo.NewRedisStore.
 //
-// As in mppx, a value never expires unless it is Put with
-// store.PutOptions.TTL. PutIfAbsent always keeps replay-protection keys
+// A value Put with store.PutOptions.TTL expires after it. PutIfAbsent always
+// keeps replay-protection keys
 // persistent so used payment proofs and hashes cannot become valid again
 // after a TTL window; PutIfAbsentUntil, which the Tempo charge verifier calls
 // when configured with ExpireReplayKeys, and TryClaim store keys that expire
 // at their deadline.
 //
-// The ttl parameter is deprecated and ignored, since mppx's Store.redis has
-// no default expiry: Put without a TTL and Update store values that never
-// expire. Pass a TTL to Put with store.PutOptions instead. (New itself is not
-// deprecated, so this note has no "Deprecated:" marker.)
+// ttl is the expiry of values Put without a TTL and of values Update writes;
+// zero, as in mppx's Store.redis, which has no default expiry, keeps them
+// until they are deleted. A Put with store.PutOptions.TTL uses that TTL
+// instead.
 func New(client redis.Cmdable, ttl time.Duration) *Store {
-	_ = ttl
-	return &Store{client: client}
+	return &Store{client: client, ttl: ttl}
 }
 
 // Get loads a value, mppx's get on Store.redis: an "mppx:expiring" record
@@ -76,9 +76,12 @@ func (s *Store) Get(ctx context.Context, key string) (string, bool, error) {
 // (value embedded as JSON; a value that is not JSON is stored as is), with
 // one SET PX (the TTL rounded up to whole milliseconds), as mppx's PSETEX, so
 // Redis drops it when it expires and mppx servers sharing the database read
-// it. Without a TTL the value never expires; a value of that record's own
-// shape is stored inside a record that never expires, so it reads back as
-// written. It stores nothing for a negative TTL.
+// it. A Put whose context carries the Tempo charge's own-expiry marker (mppx's
+// ownExpiry, for a value that records its own expiry) sets only the PX expiry.
+// Without a TTL the value takes the store's ttl, or never expires when it is
+// zero; a value of that record's own shape is stored inside a record that
+// never expires, so it reads back as written. It stores nothing for a
+// negative TTL.
 func (s *Store) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
 	now := time.Now()
 	expiresAt, expires, err := store.PutExpiry(now, options)
@@ -86,9 +89,12 @@ func (s *Store) Put(ctx context.Context, key, value string, options ...store.Put
 		return err
 	}
 	if !expires {
-		return s.client.Set(ctx, key, expiring.Escape(value), 0).Err()
+		return s.client.Set(ctx, key, expiring.Escape(value), s.ttl).Err()
 	}
-	stored, _ := expiring.Record(value, pxat(expiresAt))
+	stored := expiring.Escape(value)
+	if !expiring.OwnExpiry(ctx) {
+		stored, _ = expiring.Record(value, pxat(expiresAt))
+	}
 	return s.client.Set(ctx, key, stored, ceilMillis(expiresAt.Sub(now))).Err()
 }
 
@@ -111,23 +117,49 @@ func roundUpToSecond(t time.Time) time.Time {
 	return deadline
 }
 
-// PutIfAbsent stores a replay-protection value only when the key is unused.
+// PutIfAbsent stores a replay-protection value only when the key is unused,
+// or holds an "mppx:expiring" record whose expires has passed (one an mppx
+// server left without a Redis expiry), which Get reports missing.
 func (s *Store) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
-	return s.client.SetNX(ctx, key, value, 0).Result()
+	stored, err := s.client.SetNX(ctx, key, value, 0).Result()
+	if err != nil || stored {
+		return stored, err
+	}
+	return s.replaceExpired(ctx, key, value, "0")
+}
+
+// replaceExpired sets key to value, with a PXAT expiry of at (Unix
+// milliseconds) when at is not "0", only while it still holds an
+// "mppx:expiring" record whose expires has passed, in one compare-and-swap.
+func (s *Store) replaceExpired(ctx context.Context, key, value, at string) (bool, error) {
+	raw, found, err := s.readPrimary(ctx, key)
+	if err != nil || !found {
+		return false, err
+	}
+	if _, ok := expiring.Unwrap(raw, time.Now()); ok {
+		return false, nil
+	}
+	applied, err := compareAndSwap.Run(ctx, s.client, []string{key}, "1", raw, "set", value, "0", at).Int()
+	if err != nil {
+		return false, err
+	}
+	return applied == 1, nil
 }
 
 // PutIfAbsentUntil stores a replay-protection value only when the key is
 // unused, with SET NX EXAT, so Redis expires it at the absolute deadline
-// expiresAt rather than after a TTL measured with this process's clock. It
+// expiresAt rather than after a TTL measured with this process's clock, or
+// replaces an expired "mppx:expiring" record as PutIfAbsent does. It
 // stores nothing and returns false when expiresAt is not in the future.
 // EXAT requires Redis 6.2 or later.
 func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error) {
 	if !expiresAt.After(time.Now()) {
 		return false, nil
 	}
-	err := s.client.SetArgs(ctx, key, value, redis.SetArgs{Mode: "NX", ExpireAt: roundUpToSecond(expiresAt)}).Err()
+	deadline := roundUpToSecond(expiresAt)
+	err := s.client.SetArgs(ctx, key, value, redis.SetArgs{Mode: "NX", ExpireAt: deadline}).Err()
 	if errors.Is(err, redis.Nil) {
-		return false, nil
+		return s.replaceExpired(ctx, key, value, strconv.FormatInt(deadline.UnixMilli(), 10))
 	}
 	if err != nil {
 		return false, err
@@ -232,15 +264,19 @@ var readPrimary = redis.NewScript(`return redis.call('GET', KEYS[1])`)
 // When another writer changed key in between, it calls fn again on the new
 // value after a jittered backoff, up to store.DefaultUpdateMaxAttempts times,
 // and then fails with a *store.UpdateConflictError. ChangeSet writes the value
-// as Put without a TTL does: it never expires, replacing any expiry. The
-// client must allow EVAL and EVALSHA.
+// as Put without a TTL does, with the store's ttl and replacing any expiry.
+// The client must allow EVAL and EVALSHA.
 func (s *Store) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
 	return s.update(ctx, key, "0", fn)
 }
 
 // update runs Update, writing ChangeSet values with a PXAT expiry of at
-// (Unix milliseconds) when at is not "0".
+// (Unix milliseconds) instead of the store's ttl when at is not "0".
 func (s *Store) update(ctx context.Context, key, at string, fn store.UpdateFunc) (any, error) {
+	ttl := "0"
+	if s.ttl > 0 && at == "0" {
+		ttl = strconv.FormatInt(ceilMillis(s.ttl).Milliseconds(), 10)
+	}
 	// The stored value the last read returned, which the compare-and-swap
 	// matches; fn sees it unwrapped. storecas calls read and swap in turn.
 	var (
@@ -265,7 +301,7 @@ func (s *Store) update(ctx context.Context, key, at string, fn store.UpdateFunc)
 			if change.Op == store.ChangeSet {
 				op = "set"
 			}
-			applied, err := compareAndSwap.Run(ctx, s.client, []string{key}, held, raw, op, expiring.Escape(change.Value), "0", at).Int()
+			applied, err := compareAndSwap.Run(ctx, s.client, []string{key}, held, raw, op, expiring.Escape(change.Value), ttl, at).Int()
 			if err != nil {
 				return false, err
 			}
