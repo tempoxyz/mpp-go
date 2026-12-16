@@ -17,8 +17,7 @@ const memoryStoreSweepInterval = time.Minute
 //
 // As in mppx, a value written by Put or Update expires at its TTL, and a
 // ReplayMarker expires at its own expires (the earlier of the two when both
-// apply), so memory stays bounded by unexpired claims. PutIfAbsent keeps keys
-// until they are deleted; PutIfAbsentUntil keeps them until its deadline.
+// apply), so memory stays bounded by unexpired claims.
 type MemoryStore struct {
 	mu        sync.Mutex
 	values    map[string]string
@@ -27,7 +26,6 @@ type MemoryStore struct {
 }
 
 var (
-	_ ExpiringStore = (*MemoryStore)(nil)
 	_ AtomicStore   = (*MemoryStore)(nil)
 	_ Claimer       = (*MemoryStore)(nil)
 	_ ClaimReleaser = (*MemoryStore)(nil)
@@ -61,38 +59,6 @@ func (s *MemoryStore) Put(_ context.Context, key, value string, options ...PutOp
 	s.sweepExpiredLocked(now)
 	s.writeLocked(key, value, expiresAt, expires)
 	return nil
-}
-
-// PutIfAbsent stores a value only when the key is unused or its entry has
-// expired. The entry never expires.
-func (s *MemoryStore) PutIfAbsent(_ context.Context, key, value string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.evictExpiredLocked(key, time.Now())
-	if _, exists := s.values[key]; exists {
-		return false, nil
-	}
-	s.values[key] = value
-	return true, nil
-}
-
-// PutIfAbsentUntil stores a value only when the key is unused or expired, and
-// keeps it until expiresAt. It stores nothing and returns false when
-// expiresAt is not in the future.
-func (s *MemoryStore) PutIfAbsentUntil(_ context.Context, key, value string, expiresAt time.Time) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	s.sweepExpiredLocked(now)
-	s.evictExpiredLocked(key, now)
-	if !expiresAt.After(now) {
-		return false, nil
-	}
-	if _, exists := s.values[key]; exists {
-		return false, nil
-	}
-	s.setLocked(key, value, expiresAt)
-	return true, nil
 }
 
 // Update atomically applies the Change fn computes from key's current value

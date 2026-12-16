@@ -146,7 +146,7 @@ handler := server.ChargeMiddleware(payment, server.ChargeParams{
 
 Local verifier construction requires an explicit `Store`, so an unconfigured
 server cannot issue payable challenges. All
-replicas must share persistent replay keys, with atomic `PutIfAbsent`, no eviction,
+replicas must share persistent replay keys, with atomic claims (a `tempo.AtomicStore`), no eviction,
 and fail-closed behavior on storage errors. `tempo.NewMemoryStore()` is an explicit
 single-process development choice; it loses replay protection on restart. Existing
 applications relying on the implicit memory store must configure storage. Relay

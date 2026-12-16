@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -30,9 +31,6 @@ func (a atomicOnly) Get(ctx context.Context, key string) (string, bool, error) {
 }
 func (a atomicOnly) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
 	return a.s.Put(ctx, key, value, options...)
-}
-func (a atomicOnly) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
-	return a.s.PutIfAbsent(ctx, key, value)
 }
 func (a atomicOnly) Delete(ctx context.Context, key string) error { return a.s.Delete(ctx, key) }
 func (a atomicOnly) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
@@ -140,6 +138,37 @@ func TestPutExpiry(t *testing.T) {
 	require.Error(t, err)
 	_, _, err = store.PutExpiry(now, []store.PutOptions{{}, {}})
 	require.Error(t, err)
+}
+
+func TestStoreHasOnlyMppxMethods(t *testing.T) {
+	t.Parallel()
+	// mppx's base Store is get, put and delete; claims and atomic updates
+	// are AtomicStore's, through TryClaim, ReleaseClaim and Update.
+	var names []string
+	for typ, i := reflect.TypeFor[store.Store](), 0; i < typ.NumMethod(); i++ {
+		names = append(names, typ.Method(i).Name)
+	}
+	assert.Equal(t, []string{"Delete", "Get", "Put"}, names)
+	names = nil
+	for typ, i := reflect.TypeFor[store.AtomicStore](), 0; i < typ.NumMethod(); i++ {
+		names = append(names, typ.Method(i).Name)
+	}
+	assert.Equal(t, []string{"Delete", "Get", "Put", "Update"}, names)
+}
+
+func TestMemoryStoreLegacyClaims(t *testing.T) {
+	t.Parallel()
+	storetest.RunLegacyClaims(t, func(*testing.T) (store.AtomicStore, storetest.Seed, storetest.Elapse) {
+		s := store.NewMemoryStore()
+		seed := func(t *testing.T, key, value string, expiresAt time.Time) {
+			var options []store.PutOptions
+			if !expiresAt.IsZero() {
+				options = append(options, store.PutOptions{TTL: time.Until(expiresAt)})
+			}
+			require.NoError(t, s.Put(context.Background(), key, value, options...))
+		}
+		return s, seed, storetest.Sleep
+	})
 }
 
 func TestChangeOpString(t *testing.T) {

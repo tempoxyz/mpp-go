@@ -139,7 +139,7 @@ func TestChargeFlow_PrimaryAttributionMemoIsRequiredForUnsponsoredPull(t *testin
 		hash, err := tempotx.ComputeHash(serialized)
 		require.NoError(t, err)
 		store := tempo.NewMemoryStore()
-		_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash.Hex()), credential.Challenge.ID)
+		err = store.Put(ctx, broadcastStoreKey(hash.Hex()), credential.Challenge.ID)
 		require.NoError(t, err)
 		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc})
 		require.NoError(t, err)
@@ -157,7 +157,7 @@ func TestChargeFlow_PrimaryAttributionMemoIsRequiredForUnsponsoredPull(t *testin
 		hash, err = tempotx.ComputeHash(serialized)
 		require.NoError(t, err)
 		store = tempo.NewMemoryStore()
-		_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash.Hex()), "another-challenge")
+		err = store.Put(ctx, broadcastStoreKey(hash.Hex()), "another-challenge")
 		require.NoError(t, err)
 		intent, err = NewIntent(IntentConfig{Store: store, RPC: rpc})
 		require.NoError(t, err)
@@ -404,6 +404,7 @@ func TestReplayClaimsPersistWithoutChallengeBoundMemo(t *testing.T) {
 		// The payment names no challenge, so it could pay a later one once
 		// its key expired: the key is kept without an expiry.
 		assert.Empty(t, store.expiries)
+		assert.Contains(t, store.forever, tempo.ChargeStoreKey(receipt.Reference))
 		_, exists, err := store.Get(ctx, tempo.ChargeStoreKey(receipt.Reference))
 		require.NoError(t, err)
 		assert.True(t, exists)

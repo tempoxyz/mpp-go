@@ -23,7 +23,6 @@ import (
 // ships implements.
 type Store interface {
 	store.AtomicStore
-	store.ExpiringStore
 	store.Claimer
 	store.ClaimReleaser
 }
@@ -92,19 +91,6 @@ func RunStore(t *testing.T, open Open[Store]) {
 		assert.False(t, ok, "a delete removes the key")
 		require.NoError(t, s.Delete(ctx, "k"), "deleting a missing key is not an error")
 	})
-
-	t.Run("put if absent inserts once", func(t *testing.T) {
-		s, _ := open(t)
-		inserted, err := s.PutIfAbsent(ctx, "k", "first")
-		require.NoError(t, err)
-		assert.True(t, inserted)
-		inserted, err = s.PutIfAbsent(ctx, "k", "second")
-		require.NoError(t, err)
-		assert.False(t, inserted)
-		value, _, err := s.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.Equal(t, "first", value)
-	})
 }
 
 // RunExpiring tests values that expire: Put with store.PutOptions.TTL.
@@ -131,9 +117,9 @@ func RunExpiring(t *testing.T, open Open[Store]) {
 			return store.Change{}, nil
 		}))
 		assert.False(t, present, "an expired value is missing to Update")
-		inserted, err := s.PutIfAbsent(ctx, "k", "claimed")
+		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour))
 		require.NoError(t, err)
-		assert.True(t, inserted, "an expired value's key is unused")
+		assert.True(t, claimed, "an expired value's key is unclaimed")
 	})
 
 	t.Run("a JSON value expires and reads back as written", func(t *testing.T) {
@@ -583,5 +569,66 @@ func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
 		_, ok, err := s.Get(ctx, "k")
 		require.NoError(t, err)
 		assert.False(t, ok)
+	})
+}
+
+// Seed writes value at key as a release before store.TryClaim wrote replay
+// keys: as is, without mppx's records or escaping, with the store's own
+// expiry at expiresAt (PutIfAbsentUntil), or never expiring when expiresAt is
+// zero (PutIfAbsent).
+type Seed func(t *testing.T, key, value string, expiresAt time.Time)
+
+// RunLegacyClaims tests that replay keys written by releases before
+// store.TryClaim, with PutIfAbsent (the replayed hash or challenge ID, kept
+// forever) or PutIfAbsentUntil (kept until a deadline), still count as
+// claimed: TryClaim refuses them until their expiry, or forever when they
+// have none, and ReleaseClaim leaves them.
+func RunLegacyClaims(t *testing.T, open func(t *testing.T) (store.AtomicStore, Seed, Elapse)) {
+	t.Helper()
+	ctx := context.Background()
+	const (
+		hash      = "0x5f3c9a1b2d4e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8"
+		challenge = "kM9xPqWvT2nJrHcY5zLsA8bD0fGiE7uX"
+	)
+
+	t.Run("a key put if absent blocks claims forever", func(t *testing.T) {
+		s, seed, elapse := open(t)
+		seed(t, "hash", hash, time.Time{})
+		seed(t, "proof", challenge, time.Time{})
+		seed(t, "json", `{"challengeId":"x"}`, time.Time{})
+		elapse(elapsed)
+		for _, key := range []string{"hash", "proof", "json"} {
+			claimed, err := store.TryClaim(ctx, s, key, time.Now().Add(time.Hour))
+			require.NoError(t, err)
+			assert.False(t, claimed, key)
+			claimed, err = store.TryClaim(ctx, s, key, time.UnixMilli(9e15), "owner")
+			require.NoError(t, err)
+			assert.False(t, claimed, "%s: an owned claim is refused too", key)
+			require.NoError(t, store.ReleaseClaim(ctx, s, key, "owner"))
+			_, ok, err := s.Get(ctx, key)
+			require.NoError(t, err)
+			assert.True(t, ok, "%s: a release leaves a legacy key", key)
+		}
+		value, _, err := s.Get(ctx, "hash")
+		require.NoError(t, err)
+		assert.Equal(t, hash, value, "a legacy key reads as written")
+	})
+
+	t.Run("a key put if absent until a deadline blocks claims until it", func(t *testing.T) {
+		s, seed, elapse := open(t)
+		seed(t, "live", hash, time.Now().Add(time.Hour))
+		seed(t, "short", challenge, time.Now().Add(ttl))
+		for _, key := range []string{"live", "short"} {
+			claimed, err := store.TryClaim(ctx, s, key, time.Now().Add(time.Hour))
+			require.NoError(t, err)
+			assert.False(t, claimed, key)
+		}
+		elapse(elapsed)
+		claimed, err := store.TryClaim(ctx, s, "live", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		assert.False(t, claimed, "a legacy key blocks claims until its deadline")
+		claimed, err = store.TryClaim(ctx, s, "short", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		assert.True(t, claimed, "an expired legacy key can be claimed")
 	})
 }

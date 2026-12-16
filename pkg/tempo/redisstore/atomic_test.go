@@ -19,24 +19,57 @@ import (
 var _ storetest.Store = (*Store)(nil)
 
 // newTestStore returns a st on a fresh miniredis server.
-func newTestStore(t *testing.T, ttl time.Duration) (*Store, *miniredis.Miniredis) {
+func newTestStore(t *testing.T) (*Store, *miniredis.Miniredis) {
 	t.Helper()
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { client.Close() })
-	return New(client, ttl), server
+	return New(client), server
 }
 
 func TestStoreContract(t *testing.T) {
 	t.Parallel()
 	storetest.Run(t, func(t *testing.T) (storetest.Store, storetest.Elapse) {
-		st, server := newTestStore(t, 0)
+		st, server := newTestStore(t)
 		return st, func(d time.Duration) {
 			time.Sleep(d)
-			// PutIfAbsentUntil's EXAT rounds expiries up to whole seconds.
+			server.FastForward(d)
+		}
+	})
+}
+
+func TestStoreLegacyClaims(t *testing.T) {
+	t.Parallel()
+	storetest.RunLegacyClaims(t, func(t *testing.T) (store.AtomicStore, storetest.Seed, storetest.Elapse) {
+		st, server := newTestStore(t)
+		return st, legacySeed(st.client), func(d time.Duration) {
+			time.Sleep(d)
+			// Released PutIfAbsentUntil's EXAT rounds expiries up to whole
+			// seconds.
 			server.FastForward(d + time.Second)
 		}
 	})
+}
+
+// legacySeed writes replay keys with the commands earlier releases'
+// PutIfAbsent (SET NX) and PutIfAbsentUntil (SET NX EXAT, rounded up to whole
+// seconds) used.
+func legacySeed(client redis.Cmdable) storetest.Seed {
+	return func(t *testing.T, key, value string, expiresAt time.Time) {
+		t.Helper()
+		ctx := context.Background()
+		if expiresAt.IsZero() {
+			set, err := client.SetNX(ctx, key, value, 0).Result()
+			require.NoError(t, err)
+			require.True(t, set)
+			return
+		}
+		deadline := expiresAt.Truncate(time.Second)
+		if deadline.Before(expiresAt) {
+			deadline = deadline.Add(time.Second)
+		}
+		require.NoError(t, client.SetArgs(ctx, key, value, redis.SetArgs{Mode: "NX", ExpireAt: deadline}).Err())
+	}
 }
 
 // update runs s.Update, dropping its result.
@@ -48,23 +81,23 @@ func update(ctx context.Context, s store.AtomicStore, key string, fn store.Updat
 func TestStorePutWithTTLUsesPX(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, time.Minute)
+	st, server := newTestStore(t)
 	require.NoError(t, st.Put(ctx, "k", "v", store.PutOptions{TTL: time.Hour}))
-	assert.Equal(t, time.Hour, server.TTL("k"), "a Put TTL replaces the store's ttl")
+	assert.Equal(t, time.Hour, server.TTL("k"))
 	require.NoError(t, st.Put(ctx, "ms", "v", store.PutOptions{TTL: 1500 * time.Microsecond}))
 	assert.Equal(t, 2*time.Millisecond, server.TTL("ms"), "the TTL is rounded up to whole milliseconds")
 	require.NoError(t, st.Put(ctx, "k", "v"))
-	assert.Equal(t, time.Minute, server.TTL("k"), "a Put without a TTL takes the store's ttl")
+	assert.Zero(t, server.TTL("k"), "a Put without a TTL never expires")
 }
 
 func TestStoreTryClaimSetsPXAT(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, time.Minute)
+	st, server := newTestStore(t)
 	claimed, err := store.TryClaim(ctx, st, "k", time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	require.True(t, claimed)
-	assert.InDelta(t, time.Hour.Seconds(), server.TTL("k").Seconds(), 2, "a claim expires at its deadline, not the store's ttl")
+	assert.InDelta(t, time.Hour.Seconds(), server.TTL("k").Seconds(), 2, "a claim expires at its deadline")
 
 	// A lapsed marker without a Redis expiry is replaced through the
 	// compare-and-swap fallback, which also keeps the claim until expires.
@@ -78,11 +111,9 @@ func TestStoreTryClaimSetsPXAT(t *testing.T) {
 func TestStoreUpdateExpiry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, 0)
+	st, server := newTestStore(t)
 
-	ok, err := st.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(10*time.Second))
-	require.NoError(t, err)
-	require.True(t, ok)
+	require.NoError(t, st.Put(ctx, "k", "claim", store.PutOptions{TTL: 10 * time.Second}))
 	server.FastForward(11 * time.Second)
 	var present bool
 	require.NoError(t, update(ctx, st, "k", func(_ string, ok bool) (store.Change, error) {
@@ -92,30 +123,36 @@ func TestStoreUpdateExpiry(t *testing.T) {
 	assert.False(t, present, "an expired entry is missing to the callback")
 
 	// ChangeSet replaces a live claim's expiry, as Put does.
-	ok, err = st.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(10*time.Second))
-	require.NoError(t, err)
-	require.True(t, ok)
+	require.NoError(t, st.Put(ctx, "k", "claim", store.PutOptions{TTL: 10 * time.Second}))
 	require.NoError(t, update(ctx, st, "k", func(string, bool) (store.Change, error) {
 		return store.Change{Op: store.ChangeSet, Value: "kept"}, nil
 	}))
 	assert.Zero(t, server.TTL("k"))
 }
 
-func TestStoreUpdateUsesTTL(t *testing.T) {
+func TestStoreValuesWithoutTTLNeverExpire(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, time.Minute)
+	st, server := newTestStore(t)
 
-	require.NoError(t, update(ctx, st, "k", func(string, bool) (store.Change, error) {
+	require.NoError(t, st.Put(ctx, "put", "v"))
+	require.NoError(t, update(ctx, st, "update", func(string, bool) (store.Change, error) {
 		return store.Change{Op: store.ChangeSet, Value: "v"}, nil
 	}))
-	assert.Equal(t, time.Minute, server.TTL("k"), "ChangeSet writes with the st's ttl, as Put does")
+	server.FastForward(time.Hour)
+	for _, key := range []string{"put", "update"} {
+		assert.Zero(t, server.TTL(key), key)
+		value, ok, err := st.Get(ctx, key)
+		require.NoError(t, err)
+		assert.True(t, ok, "%s never expires, as in mppx", key)
+		assert.Equal(t, "v", value)
+	}
 }
 
 func TestStoreUpdateConflict(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, 0)
+	st, server := newTestStore(t)
 
 	calls := 0
 	_, err := st.Update(ctx, "k", func(string, bool) (store.Change, error) {
@@ -136,7 +173,7 @@ func TestStoreUpdateConflict(t *testing.T) {
 func TestStoreUpdateHonorsContext(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
-	st, server := newTestStore(t, 0)
+	st, server := newTestStore(t)
 
 	_, err := st.Update(ctx, "k", func(string, bool) (store.Change, error) {
 		require.NoError(t, server.Set("k", "other"))
@@ -149,7 +186,7 @@ func TestStoreUpdateHonorsContext(t *testing.T) {
 func TestStorePutWithOwnExpiryStoresValueAsIs(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, 0)
+	st, server := newTestStore(t)
 	value := "{\"expires\":1,\"type\":\"mppx:settled\"}"
 	require.NoError(t, st.Put(expiring.WithOwnExpiry(ctx), "k", value, store.PutOptions{TTL: time.Hour}))
 	stored, err := server.Get("k")
@@ -158,35 +195,29 @@ func TestStorePutWithOwnExpiryStoresValueAsIs(t *testing.T) {
 	assert.Equal(t, time.Hour, server.TTL("k"), "Redis still reclaims it")
 }
 
-func TestStorePutIfAbsentReplacesExpiredRecord(t *testing.T) {
+func TestStoreTryClaimReplacesExpiredRecord(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, 0)
+	st, server := newTestStore(t)
 	// An mppx server whose client has no PSETEX leaves records without a
 	// Redis expiry.
 	expired := "{\"expires\":1,\"type\":\"mppx:expiring\",\"value\":\"old\"}"
 	live, _ := expiring.Record("\"live\"", time.Now().Add(time.Hour).UnixMilli())
-	require.NoError(t, server.Set("absent", expired))
-	require.NoError(t, server.Set("until", expired))
+	require.NoError(t, server.Set("expired", expired))
 	require.NoError(t, server.Set("live", live))
 
-	ok, err := st.PutIfAbsent(ctx, "absent", "claim")
+	expires := time.Now().Add(time.Hour)
+	claimed, err := store.TryClaim(ctx, st, "expired", expires)
 	require.NoError(t, err)
-	assert.True(t, ok, "an expired record reads as missing, so the key is unused")
-	got, _ := server.Get("absent")
-	assert.Equal(t, "claim", got)
-	assert.Zero(t, server.TTL("absent"))
+	assert.True(t, claimed, "an expired record reads as missing, so the key is unused")
+	got, _ := server.Get("expired")
+	_, isMarker := store.MarkerExpiry(got)
+	assert.True(t, isMarker, "the claim replaced the record")
+	assert.Positive(t, server.TTL("expired"), "the replacement keeps the claim's expiry")
 
-	ok, err = st.PutIfAbsentUntil(ctx, "until", "claim", time.Now().Add(time.Hour))
+	claimed, err = store.TryClaim(ctx, st, "live", expires)
 	require.NoError(t, err)
-	assert.True(t, ok)
-	got, _ = server.Get("until")
-	assert.Equal(t, "claim", got)
-	assert.Positive(t, server.TTL("until"), "the replacement keeps the claim's expiry")
-
-	ok, err = st.PutIfAbsent(ctx, "live", "claim")
-	require.NoError(t, err)
-	assert.False(t, ok, "a live record keeps the key")
+	assert.False(t, claimed, "a live record keeps the key")
 	got, _ = server.Get("live")
 	assert.Equal(t, live, got)
 }

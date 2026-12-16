@@ -11,12 +11,10 @@ import (
 // The Tempo names stay aliases of package store's, so existing code keeps
 // working.
 var (
-	_ store.Store         = Store(nil)
-	_ store.ExpiringStore = ExpiringStore(nil)
-	_ store.AtomicStore   = AtomicStore(nil)
-	_ *store.MemoryStore  = (*MemoryStore)(nil)
-	_ ExpiringStore       = NewMemoryStore()
-	_ AtomicStore         = NewMemoryStore()
+	_ store.Store        = Store(nil)
+	_ store.AtomicStore  = AtomicStore(nil)
+	_ *store.MemoryStore = (*MemoryStore)(nil)
+	_ AtomicStore        = NewMemoryStore()
 )
 
 func TestStoreKeys(t *testing.T) {

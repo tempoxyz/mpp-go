@@ -34,8 +34,13 @@ func TestStoreContractRedis(t *testing.T) {
 	// from an empty database.
 	storetest.Run(t, func(t *testing.T) (storetest.Store, storetest.Elapse) {
 		require.NoError(t, client.FlushDB(context.Background()).Err())
-		return New(client, 0), func(d time.Duration) {
-			// PutIfAbsentUntil's EXAT rounds expiries up to whole seconds.
+		return New(client), func(d time.Duration) { time.Sleep(d) }
+	})
+	storetest.RunLegacyClaims(t, func(t *testing.T) (store.AtomicStore, storetest.Seed, storetest.Elapse) {
+		require.NoError(t, client.FlushDB(context.Background()).Err())
+		return New(client), legacySeed(client), func(d time.Duration) {
+			// Released PutIfAbsentUntil's EXAT rounds expiries up to whole
+			// seconds.
 			time.Sleep(d + time.Second)
 		}
 	})
@@ -50,7 +55,7 @@ func mppxRecord(expires time.Time, value string) string {
 func TestStoreWritesMppxExpiringRecords(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, 0)
+	st, server := newTestStore(t)
 
 	before := time.Now()
 	require.NoError(t, st.Put(ctx, "k", `{"amount":"1"}`, store.PutOptions{TTL: time.Minute}))
@@ -94,7 +99,7 @@ func TestStoreWritesMppxExpiringRecords(t *testing.T) {
 func TestStoreReadsMppxExpiringRecords(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, server := newTestStore(t, 0)
+	st, server := newTestStore(t)
 
 	// Written by mppx with PSETEX.
 	require.NoError(t, server.Set("live", mppxRecord(time.Now().Add(time.Minute), `{"amount":"1"}`)))

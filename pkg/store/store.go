@@ -8,8 +8,12 @@
 // follow) can take one Store. MemoryStore is the in-process implementation;
 // github.com/tempoxyz/mpp-go/pkg/tempo/redisstore and
 // github.com/tempoxyz/mpp-go/pkg/tempo/sqlstore implement every interface here
-// on Redis and SQL. pkg/tempo's Store, ExpiringStore, AtomicStore and
-// MemoryStore are aliases of these types.
+// on Redis and SQL. pkg/tempo's Store, AtomicStore and MemoryStore are
+// aliases of these types.
+//
+// The base Store has only mppx's methods: Get, Put and Delete. Replay keys
+// are claimed with TryClaim and released with ReleaseClaim, and other
+// read-modify-write code uses AtomicStore.Update.
 //
 // Capabilities beyond Store are optional interfaces, as mppx's are optional
 // members: callers that need one type-assert it, or require it in their
@@ -26,10 +30,7 @@ import (
 // Store is the base key-value store: mppx's Store with get, put and delete.
 //
 // Values are strings; callers choose the encoding (mppx's stores encode JSON).
-// PutIfAbsent, which mppx's base Store lacks, is kept because the Tempo charge
-// verifier calls it on every store; prefer TryClaim for new replay keys.
-// Implementations must not let a PutIfAbsent key become reusable after a later
-// expiry.
+// Claim replay keys with TryClaim, which needs an AtomicStore.
 type Store interface {
 	// Get loads a value, with ok false when key is missing or its entry has
 	// expired (mppx's get returning null).
@@ -37,15 +38,13 @@ type Store interface {
 	// Put stores a value, replacing any existing entry and its expiry, mppx's
 	// put(key, value, options). Without options, or with a zero
 	// PutOptions.TTL, the value never expires. With a TTL, Get must report it
-	// missing, Update must see it as missing, and PutIfAbsent and
-	// PutIfAbsentUntil must treat the key as unused once it has expired; a
-	// later Put or Update of the key replaces the value and its expiry.
+	// missing, and Update and TryClaim must see it as missing, once it has
+	// expired; a later Put or Update of the key replaces the value and its
+	// expiry.
 	// Implementations resolve options with PutExpiry, which rejects a
 	// negative TTL (storing nothing), as mppx rejects a ttlMs that is not
 	// positive.
 	Put(ctx context.Context, key, value string, options ...PutOptions) error
-	// PutIfAbsent stores a value only when key is unused.
-	PutIfAbsent(ctx context.Context, key, value string) (bool, error)
 	// Delete removes a value.
 	Delete(ctx context.Context, key string) error
 }
@@ -78,25 +77,6 @@ func PutExpiry(now time.Time, options []PutOptions) (expiresAt time.Time, ok boo
 		return time.Time{}, false, fmt.Errorf("store: Put TTL must be a positive duration, got %s", ttl)
 	}
 	return now.Add(ttl), true, nil
-}
-
-// ExpiringStore is an optional extension of Store for replay keys that only
-// need to outlive the credential they protect.
-//
-// The Tempo charge verifier calls PutIfAbsentUntil instead of PutIfAbsent only
-// when configured with ExpireReplayKeys, passing a moment after which the
-// credential behind key can no longer be accepted. Otherwise, and for stores
-// that do not implement it, replay keys are kept forever with PutIfAbsent. A
-// store that embeds MemoryStore, redisstore.Store or sqlstore.Store and
-// overrides PutIfAbsent must also override PutIfAbsentUntil.
-type ExpiringStore interface {
-	Store
-	// PutIfAbsentUntil atomically stores value only when key is unused or its
-	// previous entry has expired, and keeps the entry until expiresAt. It must
-	// return false, storing nothing, when expiresAt is not in the future. An
-	// entry must never be dropped before expiresAt, and Get must report it as
-	// missing once it has expired.
-	PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error)
 }
 
 // ChangeOp names the write an AtomicStore.Update callback asks for, the op of

@@ -32,6 +32,33 @@ func TestStoreContract(t *testing.T) {
 	}
 }
 
+func TestStoreLegacyClaims(t *testing.T) {
+	t.Parallel()
+	for _, b := range backends(t) {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			storetest.RunLegacyClaims(t, func(t *testing.T) (store.AtomicStore, storetest.Seed, storetest.Elapse) {
+				db, table := b.open(t)
+				st, err := New(db, b.dialect, Options{Table: table})
+				require.NoError(t, err)
+				// Earlier releases' PutIfAbsent inserted the value with a NULL
+				// expires, and PutIfAbsentUntil with its deadline.
+				seed := func(t *testing.T, key, value string, expiresAt time.Time) {
+					var expires any
+					if !expiresAt.IsZero() {
+						expires = millis(expiresAt)
+					}
+					require.NoError(t, st.ensureTable(context.Background()))
+					_, err := st.db.ExecContext(context.Background(),
+						st.prepare("INSERT INTO "+st.table+" (key, value, expires) VALUES (?, ?, ?)"), key, value, expires)
+					require.NoError(t, err)
+				}
+				return st, seed, storetest.Sleep
+			})
+		})
+	}
+}
+
 func TestStoreUpdateExpiry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -49,9 +76,7 @@ func TestStoreUpdateExpiry(t *testing.T) {
 		assert.Equal(t, "fresh", value, "ChangeSet replaces an expired entry")
 
 		// ChangeSet replaces a live claim's expiry, as Put does.
-		ok, err = st.PutIfAbsentUntil(ctx, "live", "claim", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		require.True(t, ok)
+		insertExpiredAt(t, st, "live", "claim", time.Now().Add(time.Hour))
 		require.NoError(t, update(ctx, st, "live", func(current string, ok bool) (store.Change, error) {
 			assert.True(t, ok)
 			assert.Equal(t, "claim", current)
@@ -101,9 +126,7 @@ func TestStoreUpdateMatchesTheExpiryItRead(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	forEachBackend(t, func(t *testing.T, st *Store, _ *sql.DB, _ string) {
-		ok, err := st.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		require.True(t, ok)
+		insertExpiredAt(t, st, "k", "claim", time.Now().Add(time.Hour))
 		calls := 0
 		require.NoError(t, update(ctx, st, "k", func(current string, ok bool) (store.Change, error) {
 			calls++
@@ -202,35 +225,36 @@ func TestStorePutWithOwnExpiryStoresValueAsIs(t *testing.T) {
 	})
 }
 
-func TestStorePutIfAbsentReplacesExpiredRecordWithoutExpires(t *testing.T) {
+func TestStoreTryClaimReplacesExpiredRecordWithoutExpires(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	forEachBackend(t, func(t *testing.T, st *Store, db *sql.DB, table string) {
 		expired := "{\"expires\":1,\"type\":\"mppx:expiring\",\"value\":\"old\"}"
 		live, _ := expiring.Record("\"live\"", time.Now().Add(time.Hour).UnixMilli())
 		require.NoError(t, st.ensureTable(ctx))
-		for key, value := range map[string]string{"absent": expired, "until": expired, "live": live} {
+		for key, value := range map[string]string{"expired": expired, "live": live} {
 			_, err := db.ExecContext(ctx, st.prepare("INSERT INTO "+table+" (key, value, expires) VALUES (?, ?, NULL)"), key, value)
 			require.NoError(t, err)
 		}
 
-		ok, err := st.PutIfAbsent(ctx, "absent", "claim")
+		claimed, err := store.TryClaim(ctx, st, "expired", time.Now().Add(time.Hour))
 		require.NoError(t, err)
-		assert.True(t, ok, "an expired record reads as missing, so the key is unused")
-		value, found, err := st.Get(ctx, "absent")
+		assert.True(t, claimed, "an expired record reads as missing, so the key is unused")
+		value, found, err := st.Get(ctx, "expired")
 		require.NoError(t, err)
 		assert.True(t, found)
-		assert.Equal(t, "claim", value)
-
-		ok, err = st.PutIfAbsentUntil(ctx, "until", "claim", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		assert.True(t, ok)
+		_, isMarker := store.MarkerExpiry(value)
+		assert.True(t, isMarker, "the claim replaced the record")
 		var expires sql.NullFloat64
-		require.NoError(t, db.QueryRowContext(ctx, st.prepare("SELECT expires FROM "+table+" WHERE key = ?"), "until").Scan(&expires))
+		require.NoError(t, db.QueryRowContext(ctx, st.prepare("SELECT expires FROM "+table+" WHERE key = ?"), "expired").Scan(&expires))
 		assert.True(t, expires.Valid, "the replacement keeps the claim's expiry")
 
-		ok, err = st.PutIfAbsent(ctx, "live", "claim")
+		claimed, err = store.TryClaim(ctx, st, "live", time.Now().Add(time.Hour))
 		require.NoError(t, err)
-		assert.False(t, ok, "a live record keeps the key")
+		assert.False(t, claimed, "a live record keeps the key")
+		value, found, err = st.Get(ctx, "live")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, "\"live\"", value)
 	})
 }
