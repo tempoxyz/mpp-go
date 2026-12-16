@@ -1476,14 +1476,32 @@ func (i *Intent) broadcastTransaction(
 			}
 		}
 		tolerateOutOfGas := simulated.Gas-tx.Gas < sponsoredSimulationGasBuffer
-		if err := simulateSponsoredTransactionExecution(ctx, rpc, simulated, tx, sponsorAddress, tolerateOutOfGas); err != nil {
-			return nil, mpp.WithPaymentStage(err, stagePreflightSponsorship)
+		// The fee payer co-signed above, so the exact bytes to broadcast are
+		// prepared beside the final sponsored simulation.
+		if err := i.simulateBesidePreparation(ctx, serialized, func() error {
+			if err := simulateSponsoredTransactionExecution(ctx, rpc, simulated, tx, sponsorAddress, tolerateOutOfGas); err != nil {
+				return mpp.WithPaymentStage(err, stagePreflightSponsorship)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 	} else {
 		// Match mppx's final pre-broadcast simulation to narrow the window
-		// in which account or contract state can change after validation.
-		if err := simulateTransactionExecution(ctx, rpc, tx); err != nil {
-			return nil, mpp.WithPaymentStage(err, stageSimulateTempoTransaction)
+		// in which account or contract state can change after validation,
+		// unless SimulateBeforeBroadcast is false: the confirmed receipt
+		// still gates settlement.
+		var simulate func() error
+		if !i.skipBroadcastSimulation {
+			simulate = func() error {
+				if err := simulateTransactionExecution(ctx, rpc, tx); err != nil {
+					return mpp.WithPaymentStage(err, stageSimulateTempoTransaction)
+				}
+				return nil
+			}
+		}
+		if err := i.simulateBesidePreparation(ctx, serialized, simulate); err != nil {
+			return nil, err
 		}
 	}
 	if err := validateChallengeExpiry(credential, 0); err != nil {
