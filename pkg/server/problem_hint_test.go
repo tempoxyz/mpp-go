@@ -104,6 +104,13 @@ func TestPaymentHintListsEveryOfferAndCredentialHeader(t *testing.T) {
 
 	hint, _ = writtenHint(t, nil, alpha)
 	assert.Contains(t, hint, "Payment-Authorization: Payment <credential>")
+
+	// A Header spelling out the default selects Authorization, as
+	// WWW-Authenticate does.
+	alpha.Header = "authorization"
+	hint, _ = writtenHint(t, nil, beta, alpha)
+	assert.Contains(t, hint, "Authorization: Payment <credential>")
+	assert.NotContains(t, hint, "Payment-Authorization")
 }
 
 func TestPaymentHintExplainsRecovery(t *testing.T) {

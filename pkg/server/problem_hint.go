@@ -97,11 +97,7 @@ func problemDetails(pe *mpp.PaymentError, challenges []*mpp.Challenge) map[strin
 func paymentHint(kind mpp.ErrorType, challenges []*mpp.Challenge) string {
 	headers := map[string]bool{}
 	for _, challenge := range challenges {
-		if challenge.Header != "" {
-			headers[mpp.HeaderPaymentAuthorization] = true
-		} else {
-			headers[mpp.HeaderAuthorization] = true
-		}
+		headers[challenge.CredentialHeader()] = true
 	}
 	retry := "Payment <credential> in the header selected by that Challenge (default: Authorization)"
 	if len(headers) == 1 {
