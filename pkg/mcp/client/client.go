@@ -58,7 +58,40 @@ func (e *ReconciliationError) Unwrap() error {
 
 // OnPaymentRequired approves a payment before a Credential is created for
 // challenge. Returning false declines it.
+//
+// Deprecated: Use OnChallenge, as mppx deprecated onPaymentRequired: return
+// an error wrapping ErrPaymentDeclined to decline, or (nil, nil) to pay. It
+// still runs, as an OnChallenge hook.
 type OnPaymentRequired func(ctx context.Context, challenge *mpp.Challenge) (bool, error)
+
+// OnChallenge is called before the selected Challenge is paid, as mppx's
+// McpClient.wrap onChallenge. It has the semantics and signature of
+// client.OnChallengeFunc, which the HTTP client takes with
+// client.WithOnChallenge, so one hook converts to either:
+// mcpclient.OnChallenge(fn).
+//
+// createCredential creates the method's Credential; it runs the method at
+// most once per Challenge, and later calls return the first result. The hook
+// can:
+//
+//   - return (nil, nil) to pay with the method's Credential (the one
+//     createCredential already made, if it was called),
+//   - return a Credential, from createCredential or built another way, to
+//     send it,
+//   - return an error wrapping ErrPaymentDeclined, without calling
+//     createCredential, to decline: nothing is paid and the tool call fails
+//     with an error matching ErrPaymentDeclined,
+//   - return any other error to stop without paying: the tool call fails
+//     with that error, wrapped. It matches ErrPaymentDeclined only when no
+//     Credential was created, since the method may already have paid.
+//
+// It is not called when a payment-required answer offers again the Challenge
+// the last call answered: that call's Credential is sent again instead.
+type OnChallenge func(
+	ctx context.Context,
+	challenge *mpp.Challenge,
+	createCredential func(ctx context.Context) (*mpp.Credential, error),
+) (*mpp.Credential, error)
 
 // OrderChallenges filters and sorts the payable Challenges before one is
 // paid; the first one returned that passes the realm checks is paid. It has
@@ -74,7 +107,12 @@ type OrderChallenges func(
 type Config struct {
 	// Methods are the payment methods the client can pay with.
 	Methods []mppclient.Method
+	// OnChallenge, when set, runs before every payment and can supply the
+	// Credential or decline. It takes precedence over OnPaymentRequired.
+	OnChallenge OnChallenge
 	// OnPaymentRequired, when set, approves every payment before it is made.
+	//
+	// Deprecated: Use OnChallenge. It still runs when OnChallenge is nil.
 	OnPaymentRequired OnPaymentRequired
 	// OrderChallenges, when set, filters and sorts payable Challenges.
 	OrderChallenges OrderChallenges
@@ -144,10 +182,69 @@ type onPaymentRequiredOverride struct {
 }
 
 // WithOnPaymentRequired returns a context whose tool calls use fn instead of
-// Config.OnPaymentRequired. A nil fn pays without asking.
+// the configured hooks (Config.OnChallenge and Config.OnPaymentRequired). A
+// nil fn pays without asking. A WithOnChallenge override takes precedence.
+//
+// Deprecated: Use WithOnChallenge.
 func WithOnPaymentRequired(ctx context.Context, fn OnPaymentRequired) context.Context {
 	return context.WithValue(ctx, onPaymentRequiredKey{}, onPaymentRequiredOverride{fn: fn})
 }
+
+type onChallengeKey struct{}
+
+type onChallengeOverride struct {
+	fn OnChallenge
+}
+
+// WithOnChallenge returns a context whose tool calls use fn instead of the
+// configured hooks (Config.OnChallenge and Config.OnPaymentRequired), as
+// mppx's per-call onChallenge option. A nil fn pays without asking, as mppx's
+// null.
+func WithOnChallenge(ctx context.Context, fn OnChallenge) context.Context {
+	return context.WithValue(ctx, onChallengeKey{}, onChallengeOverride{fn: fn})
+}
+
+// onChallenge returns the hook a tool call runs, the first one set of: the
+// call's WithOnChallenge, its WithOnPaymentRequired, Config.OnChallenge and
+// Config.OnPaymentRequired, as in mppx. A deprecated approval hook runs as
+// an OnChallenge hook.
+func (config *Config) onChallenge(ctx context.Context) OnChallenge {
+	if override, ok := ctx.Value(onChallengeKey{}).(onChallengeOverride); ok {
+		return override.fn
+	}
+	if override, ok := ctx.Value(onPaymentRequiredKey{}).(onPaymentRequiredOverride); ok {
+		return fromApproval(override.fn)
+	}
+	if config.OnChallenge != nil {
+		return config.OnChallenge
+	}
+	return fromApproval(config.OnPaymentRequired)
+}
+
+// fromApproval runs a deprecated approval hook as an OnChallenge hook: its
+// errors are returned as they are, and false declines.
+func fromApproval(approve OnPaymentRequired) OnChallenge {
+	if approve == nil {
+		return nil
+	}
+	return func(ctx context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		approved, err := approve(ctx, challenge)
+		if err != nil {
+			return nil, approvalError{err: err}
+		}
+		if !approved {
+			return nil, ErrPaymentDeclined
+		}
+		return nil, nil
+	}
+}
+
+// approvalError is an error a deprecated approval hook returned, which the
+// tool call returns unchanged, as before OnChallenge.
+type approvalError struct{ err error }
+
+func (e approvalError) Error() string { return e.err.Error() }
+func (e approvalError) Unwrap() error { return e.err }
 
 func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -416,27 +513,20 @@ func (config *Config) pay(
 		return nil, credentialKey{}, nil, false, ErrPaymentReconciliationRequired
 	}
 
-	approve := config.OnPaymentRequired
-	if override, ok := ctx.Value(onPaymentRequiredKey{}).(onPaymentRequiredOverride); ok {
-		approve = override.fn
+	credential, own, err := createCredential(ctx, config.onChallenge(ctx), selected, cause)
+	if err != nil {
+		return nil, credentialKey{}, nil, false, err
 	}
-	if approve != nil {
-		approved, err := approve(ctx, selected.Challenge)
+	if credential == nil {
+		return nil, credentialKey{}, nil, false, fmt.Errorf("mpp: method %q created no credential", selected.Challenge.Method)
+	}
+	if !own {
+		// A Credential the hook built itself is keyed by the Challenge it
+		// echoes, which a later answer must offer again for it to be resent.
+		key, err = echoCredentialKey(credential.Challenge)
 		if err != nil {
 			return nil, credentialKey{}, nil, false, err
 		}
-		if !approved {
-			return nil, credentialKey{}, nil, false, fmt.Errorf("%w: %w", ErrPaymentDeclined, cause)
-		}
-	}
-
-	// A payment still settling is resumed for the same challenge, not paid
-	// again under a new one. MCP carries no origin for the method to check.
-	credential, err = paymentctx.RetryPending(ctx, maxPaymentAttempts, func() (*mpp.Credential, error) {
-		return selected.Method.CreateCredential(ctx, selected.Challenge)
-	})
-	if err != nil {
-		return nil, credentialKey{}, nil, false, fmt.Errorf("mpp: creating credential for method %q: %w", selected.Challenge.Method, err)
 	}
 	// Send the Credential in its canonical wire form.
 	authorization, err := mpp.FormatCredential(credential)
@@ -448,6 +538,64 @@ func (config *Config) pay(
 		return nil, credentialKey{}, nil, false, err
 	}
 	return withCredential(original, credential), key, credential, false, nil
+}
+
+// createCredential runs hook, when set, and otherwise creates the selected
+// method's Credential. own reports that the Credential returned is the one
+// the method created. The method runs at most once: it may pay on every
+// call, so a hook that calls createCredential and then returns (nil, nil),
+// or calls it twice, must not pay twice. A payment still settling is resumed
+// for the same Challenge, not paid again under a new one. MCP carries no
+// origin for the method to check.
+func createCredential(ctx context.Context, hook OnChallenge, selected mppclient.ChallengeCandidate, cause error) (credential *mpp.Credential, own bool, err error) {
+	var (
+		created    bool
+		createdVal *mpp.Credential
+		createdErr error
+	)
+	create := func(ctx context.Context) (*mpp.Credential, error) {
+		if created {
+			return createdVal, createdErr
+		}
+		created = true
+		createdVal, createdErr = paymentctx.RetryPending(ctx, maxPaymentAttempts, func() (*mpp.Credential, error) {
+			return selected.Method.CreateCredential(ctx, selected.Challenge)
+		})
+		if createdErr != nil {
+			createdVal = nil
+			createdErr = fmt.Errorf("mpp: creating credential for method %q: %w", selected.Challenge.Method, createdErr)
+		}
+		return createdVal, createdErr
+	}
+	if hook == nil {
+		credential, err = create(ctx)
+		return credential, true, err
+	}
+	credential, err = hook(ctx, selected.Challenge, create)
+	if err != nil {
+		var approval approvalError
+		switch {
+		case errors.As(err, &approval):
+			return nil, false, approval.err
+		case created && createdErr != nil && errors.Is(err, createdErr):
+			// A payment-method failure the hook forwarded.
+			return nil, false, err
+		case created && createdErr != nil:
+			return nil, false, fmt.Errorf("mpp: onChallenge after creating credential failed: %w", errors.Join(err, createdErr))
+		case created:
+			// The method may already have paid: not a decline.
+			return nil, false, fmt.Errorf("mpp: onChallenge after creating credential: %w", err)
+		case errors.Is(err, ErrPaymentDeclined):
+			return nil, false, fmt.Errorf("%w: %w", err, cause)
+		default:
+			return nil, false, fmt.Errorf("%w: onChallenge: %w", ErrPaymentDeclined, err)
+		}
+	}
+	if credential == nil {
+		credential, err = create(ctx)
+		return credential, true, err
+	}
+	return credential, created && credential == createdVal, nil
 }
 
 func withCredential(original *mcp.CallToolParams, credential *mpp.Credential) *mcp.CallToolParams {

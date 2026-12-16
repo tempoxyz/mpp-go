@@ -367,7 +367,8 @@ func TestApprovalHook(t *testing.T) {
 	var asked []string
 	c := mcpclient.Wrap(newClient(), mcpclient.Config{
 		Methods: []client.Method{payer},
-		OnPaymentRequired: func(_ context.Context, challenge *mpp.Challenge) (bool, error) {
+		//lint:ignore SA1019 the deprecated hook still runs
+		OnPaymentRequired: func(_ context.Context, challenge *mpp.Challenge) (bool, error) { //nolint:staticcheck // the deprecated hook still runs
 			asked = append(asked, challenge.ID)
 			return false, nil
 		},
@@ -380,13 +381,15 @@ func TestApprovalHook(t *testing.T) {
 	assert.Empty(t, payer.credentials())
 
 	// A per-call nil hook pays without asking.
-	ctx := mcpclient.WithOnPaymentRequired(context.Background(), nil)
+	//lint:ignore SA1019 the deprecated hook still runs
+	ctx := mcpclient.WithOnPaymentRequired(context.Background(), nil) //nolint:staticcheck // the deprecated hook still runs
 	_, err = callPremium(ctx, session, nil)
 	require.NoError(t, err)
 	assert.Len(t, asked, 1)
 
 	hookErr := errors.New("wallet locked")
-	ctx = mcpclient.WithOnPaymentRequired(context.Background(), func(context.Context, *mpp.Challenge) (bool, error) {
+	//lint:ignore SA1019 the deprecated hook still runs
+	ctx = mcpclient.WithOnPaymentRequired(context.Background(), func(context.Context, *mpp.Challenge) (bool, error) { //nolint:staticcheck // the deprecated hook still runs
 		return false, hookErr
 	})
 	_, err = callPremium(ctx, session, nil)
@@ -402,9 +405,9 @@ func TestCancelDuringApprovalCreatesNoCredential(t *testing.T) {
 	defer cancel(nil)
 	c := mcpclient.Wrap(newClient(), mcpclient.Config{
 		Methods: []client.Method{payer},
-		OnPaymentRequired: func(context.Context, *mpp.Challenge) (bool, error) {
+		OnChallenge: func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
 			cancel(reason)
-			return true, nil
+			return nil, nil
 		},
 	})
 	session := connect(t, newServer(chargeHandler(newPayment(t, method))), c)
@@ -599,8 +602,11 @@ func TestHashPaymentRetriesNeverCreateReplacementTransfers(t *testing.T) {
 				return nil, &jsonrpc.Error{Code: test.code, Message: "payment required", Data: data}
 			}
 			session := connect(t, newServer(handler), mcpclient.Wrap(newClient(), mcpclient.Config{
-				Methods:           []client.Method{payer},
-				OnPaymentRequired: func(context.Context, *mpp.Challenge) (bool, error) { approvals++; return true, nil },
+				Methods: []client.Method{payer},
+				OnChallenge: func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+					approvals++
+					return nil, nil
+				},
 			}))
 			_, err := callPremium(context.Background(), session, nil)
 			require.Error(t, err)
@@ -638,8 +644,11 @@ func TestCallerSuppliedHashNeverCreatesReplacementTransfer(t *testing.T) {
 				return nil, &jsonrpc.Error{Code: mpp.MCPPaymentRequiredCode, Message: "payment required", Data: data}
 			})
 			session := connect(t, srv, mcpclient.Wrap(newClient(), mcpclient.Config{
-				Methods:           []client.Method{payer},
-				OnPaymentRequired: func(context.Context, *mpp.Challenge) (bool, error) { approvals++; return true, nil },
+				Methods: []client.Method{payer},
+				OnChallenge: func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+					approvals++
+					return nil, nil
+				},
 			}))
 			_, err := callPremium(context.Background(), session, mcp.Meta{mpp.MCPCredentialMetaKey: value})
 			require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
@@ -712,8 +721,11 @@ func TestReplayedCredentialNeverPaysFreshChallenge(t *testing.T) {
 	payer := &testClientMethod{token: "valid"}
 	approvals := 0
 	session := connect(t, newServer(chargeHandler(newPayment(t, method))), mcpclient.Wrap(newClient(), mcpclient.Config{
-		Methods:           []client.Method{payer},
-		OnPaymentRequired: func(context.Context, *mpp.Challenge) (bool, error) { approvals++; return true, nil },
+		Methods: []client.Method{payer},
+		OnChallenge: func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			approvals++
+			return nil, nil
+		},
 	}))
 	result, err := callPremium(context.Background(), session, nil)
 	require.Nil(t, result)
@@ -746,8 +758,11 @@ func TestCallerSuppliedTransactionReplayNeverPaysFreshChallenge(t *testing.T) {
 		return nil, &jsonrpc.Error{Code: mpp.MCPPaymentVerificationFailedCode, Message: "credential has already been used", Data: data}
 	})
 	session := connect(t, srv, mcpclient.Wrap(newClient(), mcpclient.Config{
-		Methods:           []client.Method{payer},
-		OnPaymentRequired: func(context.Context, *mpp.Challenge) (bool, error) { approvals++; return true, nil },
+		Methods: []client.Method{payer},
+		OnChallenge: func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			approvals++
+			return nil, nil
+		},
 	}))
 	_, err := callPremium(context.Background(), session, mcp.Meta{mpp.MCPCredentialMetaKey: credential})
 	require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
