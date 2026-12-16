@@ -181,7 +181,7 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkMaxPayment(requirement); err != nil {
+	if err := s.checkMaxPayment(requirement, nil); err != nil {
 		return nil, err
 	}
 	resumer, ok := method.(paymentctx.Authorizer)
@@ -197,7 +197,7 @@ func (s spending) approve(ctx context.Context, method Method, challenge *mpp.Cha
 			// A new payment debits the amount plus the fee the method adds,
 			// so the limits cover the full debit.
 			charged.Amount = new(big.Int).Add(requirement.Amount, fee)
-			if err := s.checkMaxPayment(charged); err != nil {
+			if err := s.checkMaxPayment(requirement, fee); err != nil {
 				return err
 			}
 		}
@@ -255,10 +255,17 @@ func feeAbove(fee, approved *big.Int) bool {
 }
 
 // checkMaxPayment refuses requirement unless a WithMaxPayment limit names
-// its network and asset and every such limit allows its amount.
-func (s spending) checkMaxPayment(requirement Requirement) error {
+// its network and asset and every such limit allows its amount plus fee, a
+// fee the payment adds on top of it (nil for none).
+func (s spending) checkMaxPayment(requirement Requirement, fee *big.Int) error {
 	if !s.maxPaymentSet {
 		return nil
+	}
+	total := requirement.Amount
+	amount := fmt.Sprintf("amount %s base units", requirement.Amount)
+	if fee != nil {
+		total = new(big.Int).Add(requirement.Amount, fee)
+		amount = fmt.Sprintf("amount %s plus fee %s base units", requirement.Amount, fee)
 	}
 	key := assetKey(requirement.Network, requirement.Asset)
 	// Every limit naming the asset applies, so the tightest one wins.
@@ -268,11 +275,11 @@ func (s spending) checkMaxPayment(requirement Requirement) error {
 			continue
 		}
 		found = true
-		if requirement.Amount.Cmp(s.maxPayment[i].Amount) > 0 {
+		if total.Cmp(s.maxPayment[i].Amount) > 0 {
 			return &PaymentLimitExceededError{
 				Limit: "maxPayment", Reason: "amount",
-				detail: fmt.Sprintf("amount %s base units of %s exceeds the client's limit of %s base units",
-					requirement.Amount, assetLabel(requirement.Network, requirement.Asset), s.maxPayment[i].Amount),
+				detail: fmt.Sprintf("%s of %s exceeds the client's limit of %s base units",
+					amount, assetLabel(requirement.Network, requirement.Asset), s.maxPayment[i].Amount),
 			}
 		}
 	}

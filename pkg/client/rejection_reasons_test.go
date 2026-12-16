@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"io"
 	"math/big"
 	"net/http"
@@ -76,6 +77,17 @@ func TestTransportNamesEveryRejectedChallenge(t *testing.T) {
 	require.ErrorAs(t, err, &rejected)
 	require.Len(t, rejected.Rejections, 3)
 	assert.Equal(t, rejectionPathUSD, rejected.Rejections[0].Challenge.Request["currency"])
+}
+
+// A fee the payment adds is named apart from the Challenge's amount.
+func TestMaxPaymentRefusalNamesFee(t *testing.T) {
+	s := spending{maxPaymentSet: true, maxPayment: []AssetLimit{{Network: "tempo", Asset: "USD", Amount: big.NewInt(100)}}}
+	c := &mpp.Challenge{Method: "tempo", Intent: "charge", Request: map[string]any{"amount": "80", "currency": "USD"}}
+	deferred, err := s.approve(context.Background(), &feeAddingTestMethod{}, c)
+	require.NoError(t, err)
+	err = deferred(context.Background(), big.NewInt(30))
+	require.ErrorIs(t, err, ErrPaymentLimitExceeded)
+	assert.EqualError(t, err, "mpp: payment refused by maxPayment (amount): amount 80 plus fee 30 base units of USD on tempo exceeds the client's limit of 100 base units")
 }
 
 // A currency the server chose is cut short and stripped of control
