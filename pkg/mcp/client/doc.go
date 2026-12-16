@@ -16,8 +16,10 @@
 //	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "premium_tool"})
 //	receipt, err := mcpclient.Receipt(result)
 //
-// A rejected hash payment has already been submitted. Reconcile it before
-// retrying the tool call; the error retains both its Credential and server cause:
+// A rejected hash payment has already been submitted, and a Credential
+// answered with invalid-challenge or payment-expired may already have settled.
+// Reconcile it before retrying the tool call; the error retains both its
+// Credential and server cause:
 //
 // var reconciliation *mcpclient.ReconciliationError
 //

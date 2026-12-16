@@ -92,7 +92,14 @@ func Authorization(meta map[string]any) (string, error) {
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return "", malformed
 	}
-	if _, ok := fields["challenge"]; !ok {
+	// realm is required in the challenge echo, as ParseCredential requires
+	// it: decoding into mpp.Credential would turn a missing or null realm
+	// into "" and the round trip would accept it.
+	var challenge map[string]json.RawMessage
+	if err := json.Unmarshal(fields["challenge"], &challenge); err != nil || challenge == nil {
+		return "", malformed
+	}
+	if realm, ok := challenge["realm"]; !ok || string(realm) == "null" {
 		return "", malformed
 	}
 	if _, ok := fields["payload"]; !ok {

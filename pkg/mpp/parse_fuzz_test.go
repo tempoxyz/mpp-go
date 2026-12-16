@@ -158,8 +158,8 @@ func FuzzParseCredential(f *testing.F) {
 	echo.Header = "Payment-Authorization"
 	seed.Challenge = echo
 	f.Add("Bearer token, " + formatAuthorizationUnchecked(seed))
-	f.Add("Payment " + base64.RawURLEncoding.EncodeToString([]byte(`{"challenge":{"id":"x","method":"tempo","intent":"charge","request":"e30","opaque":{"a":"b"}},"payload":{"n":12345678901234567890123}}`)))
-	f.Add("Payment " + base64.RawURLEncoding.EncodeToString([]byte(`{"challenge":{"id":"x","method":"tempo","intent":"charge","request":"e30","opaque":"eyJhIjoiYiJ9"},"payload":{}}`)))
+	f.Add("Payment " + base64.RawURLEncoding.EncodeToString([]byte(`{"challenge":{"id":"x","realm":"api.example.com","method":"tempo","intent":"charge","request":"e30","opaque":{"a":"b"}},"payload":{"n":12345678901234567890123}}`)))
+	f.Add("Payment " + base64.RawURLEncoding.EncodeToString([]byte(`{"challenge":{"id":"x","realm":"api.example.com","method":"tempo","intent":"charge","request":"e30","opaque":"eyJhIjoiYiJ9"},"payload":{}}`)))
 	f.Add("Payment abc, Payment def")
 	f.Add("Payment e30")
 	f.Add("")

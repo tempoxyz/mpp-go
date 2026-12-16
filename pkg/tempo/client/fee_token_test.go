@@ -61,16 +61,21 @@ func TestFeeTokenPaysUnsponsoredFees(t *testing.T) {
 }
 
 // balanceRPC answers TIP-20 balanceOf eth_calls from balances (zero when
-// absent) and records the tokens read.
+// absent) and records the tokens read. It answers the fee manager's
+// userTokens call with preference (none when zero).
 type balanceRPC struct {
 	*mockRPC
-	balances map[string]int64
-	reads    []common.Address
+	balances   map[string]int64
+	preference common.Address
+	reads      []common.Address
 }
 
 func (r *balanceRPC) SendRequest(ctx context.Context, method string, params ...interface{}) (*temporpc.JSONRPCResponse, error) {
 	if method == "eth_call" && len(params) > 0 {
 		if call, ok := params[0].(map[string]any); ok {
+			if data, _ := call["data"].(string); strings.HasPrefix(data, "0xed498fa8") {
+				return &temporpc.JSONRPCResponse{Result: "0x" + strings.Repeat("0", 24) + strings.TrimPrefix(strings.ToLower(r.preference.Hex()), "0x")}, nil
+			}
 			if data, _ := call["data"].(string); strings.HasPrefix(data, "0x70a08231") {
 				token := common.HexToAddress(call["to"].(string))
 				r.reads = append(r.reads, token)
@@ -91,13 +96,15 @@ func TestUnsponsoredFeeTokenCoversAmountPlusGas(t *testing.T) {
 	root, err := temposigner.NewSigner(testPrivateKey)
 	require.NoError(t, err)
 	for _, tt := range []struct {
-		name      string
-		balances  map[string]int64
-		feeToken  string
-		accessKey bool
-		want      common.Address
-		reads     []common.Address
+		name       string
+		balances   map[string]int64
+		preference common.Address
+		feeToken   string
+		accessKey  bool
+		want       common.Address
+		reads      []common.Address
 	}{
+		{name: "pays gas in the payer's fee-token preference without balance reads", balances: map[string]int64{ousd.Hex(): 550_000}, preference: pathUSD, want: pathUSD},
 		{name: "pays gas in the payment currency when it covers the amount and gas", balances: map[string]int64{ousd.Hex(): 550_000}, want: ousd, reads: []common.Address{ousd}},
 		{name: "pays gas in the first supported fee token that covers it otherwise", balances: map[string]int64{ousd.Hex(): 500_000, pathUSD.Hex(): 50_000}, want: pathUSD, reads: []common.Address{ousd, pathUSD}},
 		{name: "keeps the payment currency when no other token covers gas", balances: map[string]int64{ousd.Hex(): 500_000, pathUSD.Hex(): 49_999}, want: ousd, reads: []common.Address{ousd, pathUSD}},
@@ -106,7 +113,7 @@ func TestUnsponsoredFeeTokenCoversAmountPlusGas(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			rpc := &balanceRPC{mockRPC: &mockRPC{chainID: 42431, gasPrice: "0x1", estimateGas: "0x5208"}, balances: tt.balances}
+			rpc := &balanceRPC{mockRPC: &mockRPC{chainID: 42431, gasPrice: "0x1", estimateGas: "0x5208"}, balances: tt.balances, preference: tt.preference}
 			config := Config{
 				PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil },
 				ChainID:       42431,

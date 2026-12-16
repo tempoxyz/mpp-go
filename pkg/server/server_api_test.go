@@ -326,5 +326,5 @@ func TestNewDefaultsSecretButNotRealmFromEnvironment(t *testing.T) {
 
 	t.Setenv("MPP_SECRET_KEY", "short")
 	_, err = New(composeTestMethod{name: "alpha"}, "", "")
-	assert.EqualError(t, err, "server: secret key must be at least 32 bytes")
+	assert.EqualError(t, err, "server: secret key must be at least 32 bytes (generate one with openssl rand -hex 32)")
 }
