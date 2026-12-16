@@ -93,3 +93,39 @@ func TestMemoryStoreSweepsExpiredClaims(t *testing.T) {
 	assert.NotContains(t, store.expiries, "stale")
 	assert.Contains(t, store.values, "fresh")
 }
+
+func TestMemoryStorePutUntil(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := NewMemoryStore()
+
+	require.Error(t, store.PutUntil(ctx, "k", "v", time.Now()), "an expiry not in the future is refused")
+	_, found, _ := store.Get(ctx, "k")
+	assert.False(t, found)
+
+	require.NoError(t, store.PutUntil(ctx, "k", "v", time.Now().Add(50*time.Millisecond)))
+	value, found, err := store.Get(ctx, "k")
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, "v", value)
+	ok, err := store.PutIfAbsent(ctx, "k", "other")
+	require.NoError(t, err)
+	assert.False(t, ok, "PutIfAbsent must respect a live value")
+
+	time.Sleep(60 * time.Millisecond)
+	_, found, err = store.Get(ctx, "k")
+	require.NoError(t, err)
+	assert.False(t, found, "Get must report an expired value as missing")
+	ok, err = store.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	assert.True(t, ok, "a key whose value expired can be claimed")
+
+	// A later Put replaces the expiry.
+	require.NoError(t, store.PutUntil(ctx, "p", "first", time.Now().Add(20*time.Millisecond)))
+	require.NoError(t, store.Put(ctx, "p", "second"))
+	time.Sleep(30 * time.Millisecond)
+	value, found, err = store.Get(ctx, "p")
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, "second", value)
+}

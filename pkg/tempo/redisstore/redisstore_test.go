@@ -267,3 +267,42 @@ func TestStorePutIfAbsentUntilUsesAbsoluteDeadline(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, found, "the key must outlive the verifier's TTL estimate")
 }
+
+var _ tempo.ExpiringPutStore = (*Store)(nil)
+
+func TestStorePutUntil(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	defer server.Close()
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	defer client.Close()
+	store := New(client, 0)
+
+	require.Error(t, store.PutUntil(ctx, "k", "v", time.Now().Add(-time.Second)))
+	assert.False(t, server.Exists("k"))
+
+	require.NoError(t, store.Put(ctx, "k", "old"))
+	require.NoError(t, store.PutUntil(ctx, "k", "v", time.Now().Add(time.Minute)))
+	ttl := server.TTL("k")
+	assert.Greater(t, ttl, 59*time.Second)
+	assert.LessOrEqual(t, ttl, time.Minute+time.Second)
+	value, found, err := store.Get(ctx, "k")
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, "v", value)
+	ok, err := store.PutIfAbsent(ctx, "k", "other")
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	server.FastForward(time.Minute + time.Second)
+	_, found, err = store.Get(ctx, "k")
+	require.NoError(t, err)
+	assert.False(t, found)
+
+	// A later Put replaces the expiry.
+	require.NoError(t, store.PutUntil(ctx, "p", "first", time.Now().Add(time.Minute)))
+	require.NoError(t, store.Put(ctx, "p", "second"))
+	assert.Zero(t, server.TTL("p"))
+}
