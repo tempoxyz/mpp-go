@@ -53,6 +53,21 @@ const replayClaimExpiryGrace = 10 * time.Minute
 // assets, so the fee budget uses the chain's shared 18-decimal fee accounting.
 var feePayerMaxGas = uint64(2_000_000)
 
+// feePayerKeyAuthorizationMaxGas is the sponsor gas cap for a transaction
+// that carries an inline keyAuthorization, as in mppx: installing a scoped
+// access key writes its limits and permissions on first use.
+var feePayerKeyAuthorizationMaxGas = uint64(8_000_000)
+
+// feePayerMaxGasFor returns the sponsor gas cap for tx:
+// feePayerKeyAuthorizationMaxGas when it carries a keyAuthorization, else
+// feePayerMaxGas.
+func feePayerMaxGasFor(tx *tempotx.Tx) uint64 {
+	if tx.KeyAuthorization != nil {
+		return feePayerKeyAuthorizationMaxGas
+	}
+	return feePayerMaxGas
+}
+
 var feePayerMaxFeePerGas = big.NewInt(100_000_000_000)
 
 var feePayerMaxPriorityFeePerGas = big.NewInt(100_000_000_000)
@@ -2700,7 +2715,7 @@ const sponsoredSimulationGasBuffer = 6_000
 // sponsor policy's gas cap and total fee budget (gas times maxFeePerGas), and
 // never below tx.Gas.
 func sponsoredSimulationGas(tx *tempotx.Tx, policy FeePayerPolicy) uint64 {
-	gas := feePayerMaxGas
+	gas := feePayerMaxGasFor(tx)
 	if tx.Gas <= math.MaxUint64-sponsoredSimulationGasBuffer && tx.Gas+sponsoredSimulationGasBuffer < gas {
 		gas = tx.Gas + sponsoredSimulationGasBuffer
 	}
@@ -3282,7 +3297,7 @@ func validateFeePayerTransaction(tx *tempotx.Tx, challengeExpires string, policy
 	if tx.Gas == 0 {
 		return mpp.ErrInvalidPayload("fee payer transaction must declare gas")
 	}
-	if tx.Gas > feePayerMaxGas {
+	if tx.Gas > feePayerMaxGasFor(tx) {
 		return mpp.ErrInvalidPayload("fee payer transaction gas exceeds sponsor policy")
 	}
 	if tx.MaxFeePerGas == nil || tx.MaxFeePerGas.Sign() <= 0 {
