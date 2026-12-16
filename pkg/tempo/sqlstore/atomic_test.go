@@ -31,6 +31,33 @@ func TestStoreContract(t *testing.T) {
 	}
 }
 
+func TestStoreLegacyClaims(t *testing.T) {
+	t.Parallel()
+	for _, b := range backends(t) {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			storetest.RunLegacyClaims(t, func(t *testing.T) (store.AtomicStore, storetest.Seed, storetest.Elapse) {
+				db, table := b.open(t)
+				st, err := New(db, b.dialect, Options{Table: table})
+				require.NoError(t, err)
+				// Earlier releases' PutIfAbsent inserted the value with a NULL
+				// expires, and PutIfAbsentUntil with its deadline.
+				seed := func(t *testing.T, key, value string, expiresAt time.Time) {
+					var expires any
+					if !expiresAt.IsZero() {
+						expires = millis(expiresAt)
+					}
+					require.NoError(t, st.ensureTable(context.Background()))
+					_, err := st.db.ExecContext(context.Background(),
+						st.prepare("INSERT INTO "+st.table+" (key, value, expires) VALUES (?, ?, ?)"), key, value, expires)
+					require.NoError(t, err)
+				}
+				return st, seed, storetest.Sleep
+			})
+		})
+	}
+}
+
 func TestStoreUpdateExpiry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -48,9 +75,7 @@ func TestStoreUpdateExpiry(t *testing.T) {
 		assert.Equal(t, "fresh", value, "ChangeSet replaces an expired entry")
 
 		// ChangeSet replaces a live claim's expiry, as Put does.
-		ok, err = st.PutIfAbsentUntil(ctx, "live", "claim", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		require.True(t, ok)
+		insertExpiredAt(t, st, "live", "claim", time.Now().Add(time.Hour))
 		require.NoError(t, update(ctx, st, "live", func(current string, ok bool) (store.Change, error) {
 			assert.True(t, ok)
 			assert.Equal(t, "claim", current)
@@ -100,9 +125,7 @@ func TestStoreUpdateMatchesTheExpiryItRead(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	forEachBackend(t, func(t *testing.T, st *Store, _ *sql.DB, _ string) {
-		ok, err := st.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		require.True(t, ok)
+		insertExpiredAt(t, st, "k", "claim", time.Now().Add(time.Hour))
 		calls := 0
 		require.NoError(t, update(ctx, st, "k", func(current string, ok bool) (store.Change, error) {
 			calls++

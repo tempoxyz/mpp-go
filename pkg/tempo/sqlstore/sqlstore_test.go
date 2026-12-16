@@ -21,7 +21,7 @@ import (
 )
 
 // Store must satisfy the stores the Tempo charge verifier accepts.
-var _ tempo.ExpiringStore = (*Store)(nil)
+var _ tempo.AtomicStore = (*Store)(nil)
 
 // postgresDSNEnv names the environment variable with a Postgres DSN to also
 // run the tests against, such as postgres://postgres:pg@localhost:5432/mpp_go.
@@ -163,16 +163,6 @@ func TestStoreOperations(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "replaced", value)
 
-		inserted, err := store.PutIfAbsent(ctx, "once", "first")
-		require.NoError(t, err)
-		assert.True(t, inserted)
-		inserted, err = store.PutIfAbsent(ctx, "once", "second")
-		require.NoError(t, err)
-		assert.False(t, inserted)
-		value, _, err = store.Get(ctx, "once")
-		require.NoError(t, err)
-		assert.Equal(t, "first", value)
-
 		require.NoError(t, store.Delete(ctx, "k"))
 		_, ok, err = store.Get(ctx, "k")
 		require.NoError(t, err)
@@ -181,66 +171,18 @@ func TestStoreOperations(t *testing.T) {
 	})
 }
 
-func TestStorePutIfAbsentUntil(t *testing.T) {
-	t.Parallel()
-	forEachBackend(t, func(t *testing.T, store *Store, _ *sql.DB, _ string) {
-		ctx := context.Background()
-
-		ok, err := store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(-time.Second))
-		require.NoError(t, err)
-		assert.False(t, ok, "an expiry in the past must not claim")
-		_, found, err := store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.False(t, found)
-
-		// The window leaves room for a slow backend under -race: a claim
-		// whose expiry passed before the insert ran would not be made.
-		until := time.Now().Add(time.Second)
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "v", until)
-		require.NoError(t, err)
-		require.True(t, ok)
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "other", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		assert.False(t, ok, "an unexpired claim must not be replaced")
-		ok, err = store.PutIfAbsent(ctx, "k", "other")
-		require.NoError(t, err)
-		assert.False(t, ok, "PutIfAbsent must respect an unexpired claim")
-		value, found, err := store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.True(t, found)
-		assert.Equal(t, "v", value)
-
-		time.Sleep(time.Until(until) + 50*time.Millisecond)
-		_, found, err = store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.False(t, found, "Get must report an expired claim as missing")
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "again", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		assert.True(t, ok, "an expired claim can be claimed again")
-		value, _, err = store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.Equal(t, "again", value)
-	})
-}
-
-func TestStorePutIfAbsentReplacesExpiredClaim(t *testing.T) {
+func TestStoreTryClaimReplacesExpiredEntry(t *testing.T) {
 	t.Parallel()
 	forEachBackend(t, func(t *testing.T, store *Store, _ *sql.DB, _ string) {
 		ctx := context.Background()
 		insertExpired(t, store, "k", "stale")
 
-		ok, err := store.PutIfAbsent(ctx, "k", "persistent")
+		ok, err := store.TryClaim(ctx, "k", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		assert.True(t, ok)
-
-		// The new entry never expires.
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "other", time.Now().Add(time.Hour))
+		ok, err = store.TryClaim(ctx, "k", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		assert.False(t, ok)
-		value, found, err := store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.True(t, found)
-		assert.Equal(t, "persistent", value)
 	})
 }
 
@@ -254,7 +196,7 @@ func TestStorePutClearsExpiry(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Equal(t, "kept", value)
-		ok, err := store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(time.Hour))
+		ok, err := store.TryClaim(ctx, "k", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		assert.False(t, ok, "Put's entry never expires")
 	})
@@ -265,9 +207,7 @@ func TestStorePurgeExpired(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, store *Store, _ *sql.DB, _ string) {
 		ctx := context.Background()
 		require.NoError(t, store.Put(ctx, "permanent", "1"))
-		ok, err := store.PutIfAbsentUntil(ctx, "live", "2", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		require.True(t, ok)
+		insertExpiredAt(t, store, "live", "2", time.Now().Add(time.Hour))
 		insertExpiredAt(t, store, "stale", "3", time.Now().Add(-DefaultPurgeGrace-time.Minute))
 		// Expired, but within the grace period that covers clock skew between
 		// processes: PurgeExpired keeps it, Get reports it missing.
@@ -325,13 +265,11 @@ func TestStoreConcurrentClaims(t *testing.T) {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						var ok bool
-						var err error
+						var owner []string
 						if i%2 == 0 {
-							ok, err = store.PutIfAbsentUntil(ctx, key, fmt.Sprint(i), time.Now().Add(time.Hour))
-						} else {
-							ok, err = store.PutIfAbsent(ctx, key, fmt.Sprint(i))
+							owner = append(owner, fmt.Sprint(i))
 						}
+						ok, err := store.TryClaim(ctx, key, time.Now().Add(time.Hour), owner...)
 						if err != nil {
 							errs <- err
 						}
@@ -396,7 +334,7 @@ func TestStoreSkipCreateTable(t *testing.T) {
 			_, err = db.ExecContext(ctx, "CREATE TABLE "+table+
 				" (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires DOUBLE PRECISION)")
 			require.NoError(t, err)
-			ok, err := store.PutIfAbsent(ctx, "k", "v")
+			ok, err := store.TryClaim(ctx, "k", time.Now().Add(time.Hour))
 			require.NoError(t, err)
 			assert.True(t, ok)
 		})

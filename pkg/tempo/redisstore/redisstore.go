@@ -1,7 +1,7 @@
 // Package redisstore provides a Redis-backed store.Store (the key-value store
 // every payment method shares, and the Tempo charge verifier's replay store),
-// with every optional interface of package store: store.ExpiringStore,
-// store.AtomicStore, store.Claimer and store.ClaimReleaser. It lives in its own
+// with every optional interface of package store: store.AtomicStore,
+// store.Claimer and store.ClaimReleaser. It lives in its own
 // package so that importing pkg/store or pkg/tempo does not link go-redis.
 package redisstore
 
@@ -21,36 +21,26 @@ import (
 // updateLabel names the store in an *store.UpdateConflictError.
 const updateLabel = "Redis store"
 
-// Store implements store.Store, store.ExpiringStore, store.AtomicStore,
-// store.Claimer and store.ClaimReleaser (and so tempo.Store) with Redis
-// commands. It replaces tempo.RedisStore, which moved here.
+// Store implements store.Store, store.AtomicStore, store.Claimer and
+// store.ClaimReleaser (and so tempo.AtomicStore) with Redis commands. It
+// replaces tempo.RedisStore, which moved here.
 type Store struct {
 	client redis.Cmdable
 }
 
 var (
-	_ store.ExpiringStore = (*Store)(nil)
 	_ store.AtomicStore   = (*Store)(nil)
 	_ store.Claimer       = (*Store)(nil)
 	_ store.ClaimReleaser = (*Store)(nil)
 )
 
-// New constructs a Redis-backed store, mppx's Store.redis. It replaces
-// tempo.NewRedisStore.
+// New constructs a Redis-backed store, mppx's Store.redis.
 //
 // As in mppx, a value never expires unless it is Put with
-// store.PutOptions.TTL. PutIfAbsent always keeps replay-protection keys
-// persistent so used payment proofs and hashes cannot become valid again
-// after a TTL window; PutIfAbsentUntil, which the Tempo charge verifier calls
-// when configured with ExpireReplayKeys, and TryClaim store keys that expire
-// at their deadline.
-//
-// The ttl parameter is deprecated and ignored, since mppx's Store.redis has
-// no default expiry: Put without a TTL and Update store values that never
-// expire. Pass a TTL to Put with store.PutOptions instead. (New itself is not
-// deprecated, so this note has no "Deprecated:" marker.)
-func New(client redis.Cmdable, ttl time.Duration) *Store {
-	_ = ttl
+// store.PutOptions.TTL; claims made with store.TryClaim expire at their
+// deadline. Replay keys written by earlier releases (with SET NX, kept
+// forever or until a SET EXAT deadline) still block claims.
+func New(client redis.Cmdable) *Store {
 	return &Store{client: client}
 }
 
@@ -99,40 +89,6 @@ func ceilMillis(d time.Duration) time.Duration {
 		return rounded + time.Millisecond
 	}
 	return d
-}
-
-// roundUpToSecond rounds t up to EXAT's whole seconds, so a key never expires
-// before t.
-func roundUpToSecond(t time.Time) time.Time {
-	deadline := t.Truncate(time.Second)
-	if deadline.Before(t) {
-		deadline = deadline.Add(time.Second)
-	}
-	return deadline
-}
-
-// PutIfAbsent stores a replay-protection value only when the key is unused.
-func (s *Store) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
-	return s.client.SetNX(ctx, key, value, 0).Result()
-}
-
-// PutIfAbsentUntil stores a replay-protection value only when the key is
-// unused, with SET NX EXAT, so Redis expires it at the absolute deadline
-// expiresAt rather than after a TTL measured with this process's clock. It
-// stores nothing and returns false when expiresAt is not in the future.
-// EXAT requires Redis 6.2 or later.
-func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error) {
-	if !expiresAt.After(time.Now()) {
-		return false, nil
-	}
-	err := s.client.SetArgs(ctx, key, value, redis.SetArgs{Mode: "NX", ExpireAt: roundUpToSecond(expiresAt)}).Err()
-	if errors.Is(err, redis.Nil) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // TryClaim records the store.ReplayMarker for expires and owner at key,

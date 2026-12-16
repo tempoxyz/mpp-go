@@ -9,55 +9,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMemoryStorePutIfAbsentUntil(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := NewMemoryStore()
-
-	ok, err := store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(-time.Second))
-	require.NoError(t, err)
-	assert.False(t, ok, "an expiry in the past must not claim")
-	_, found, _ := store.Get(ctx, "k")
-	assert.False(t, found)
-
-	ok, err = store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(50*time.Millisecond))
-	require.NoError(t, err)
-	require.True(t, ok)
-	ok, err = store.PutIfAbsentUntil(ctx, "k", "other", time.Now().Add(time.Hour))
-	require.NoError(t, err)
-	assert.False(t, ok, "an unexpired claim must not be replaced")
-	ok, err = store.PutIfAbsent(ctx, "k", "other")
-	require.NoError(t, err)
-	assert.False(t, ok, "PutIfAbsent must respect an unexpired claim")
-	value, found, err := store.Get(ctx, "k")
-	require.NoError(t, err)
-	assert.True(t, found)
-	assert.Equal(t, "v", value)
-
-	time.Sleep(60 * time.Millisecond)
-	_, found, err = store.Get(ctx, "k")
-	require.NoError(t, err)
-	assert.False(t, found, "Get must report an expired claim as missing")
-	ok, err = store.PutIfAbsent(ctx, "k", "persistent")
-	require.NoError(t, err)
-	assert.True(t, ok, "an expired claim can be claimed again")
-
-	// PutIfAbsent keys never expire.
-	time.Sleep(60 * time.Millisecond)
-	value, found, err = store.Get(ctx, "k")
-	require.NoError(t, err)
-	assert.True(t, found)
-	assert.Equal(t, "persistent", value)
-}
-
 func TestMemoryStorePutClearsExpiry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := NewMemoryStore()
 
-	ok, err := store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(20*time.Millisecond))
-	require.NoError(t, err)
-	require.True(t, ok)
+	require.NoError(t, store.Put(ctx, "k", "v", PutOptions{TTL: 20 * time.Millisecond}))
 	require.NoError(t, store.Put(ctx, "k", "kept"))
 	time.Sleep(30 * time.Millisecond)
 	value, found, err := store.Get(ctx, "k")
@@ -65,8 +22,11 @@ func TestMemoryStorePutClearsExpiry(t *testing.T) {
 	assert.True(t, found)
 	assert.Equal(t, "kept", value)
 
+	ok, err := TryClaim(ctx, store, "k", time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	assert.False(t, ok, "a value that never expires blocks a claim")
 	require.NoError(t, store.Delete(ctx, "k"))
-	ok, err = store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(time.Hour))
+	ok, err = TryClaim(ctx, store, "k", time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	assert.True(t, ok)
 }
@@ -76,7 +36,7 @@ func TestMemoryStoreSweepsExpiredClaims(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()
 
-	ok, err := store.PutIfAbsentUntil(ctx, "stale", "v", time.Now().Add(10*time.Millisecond))
+	ok, err := TryClaim(ctx, store, "stale", time.Now().Add(10*time.Millisecond))
 	require.NoError(t, err)
 	require.True(t, ok)
 	time.Sleep(20 * time.Millisecond)
@@ -84,7 +44,7 @@ func TestMemoryStoreSweepsExpiredClaims(t *testing.T) {
 	store.lastSweep = time.Time{}
 	store.mu.Unlock()
 
-	ok, err = store.PutIfAbsentUntil(ctx, "fresh", "v", time.Now().Add(time.Hour))
+	ok, err = TryClaim(ctx, store, "fresh", time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	require.True(t, ok)
 	store.mu.Lock()

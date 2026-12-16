@@ -6,22 +6,15 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/store"
 )
 
-// Store is the replay-protection contract used by the Tempo charge verifier.
-// It is an alias of store.Store, the key-value store every payment method
-// shares; see package github.com/tempoxyz/mpp-go/pkg/store for the full
-// interface (Put with store.PutOptions, AtomicStore, TryClaim and
-// ReleaseClaim).
+// Store is an alias of store.Store, the key-value store every payment method
+// shares (mppx's Store: Get, Put with store.PutOptions, Delete); see package
+// github.com/tempoxyz/mpp-go/pkg/store.
 type Store = store.Store
 
-// ExpiringStore is an alias of store.ExpiringStore: an optional extension of
-// Store for replay keys that only need to outlive the credential they
-// protect. The Tempo charge verifier calls PutIfAbsentUntil instead of
-// PutIfAbsent only when configured with ExpireReplayKeys.
-type ExpiringStore = store.ExpiringStore
-
-// AtomicStore is an alias of store.AtomicStore: an optional extension of
-// Store with an atomic Update of one key, mppx's AtomicStore.update. Its
-// Change, ChangeOp, UpdateFunc and UpdateConflictError live in package store.
+// AtomicStore is an alias of store.AtomicStore: Store with an atomic Update
+// of one key, mppx's AtomicStore.update, which the Tempo charge verifier
+// requires to claim replay keys with store.TryClaim. Its Change, ChangeOp,
+// UpdateFunc and UpdateConflictError live in package store.
 type AtomicStore = store.AtomicStore
 
 // MemoryStore is an alias of store.MemoryStore, the opt-in in-process

@@ -1,7 +1,7 @@
 // Package sqlstore provides a SQL-backed store.Store (the key-value store every
 // payment method shares, and the Tempo charge verifier's replay store) with
-// every optional interface of package store (store.ExpiringStore,
-// store.AtomicStore, store.Claimer and store.ClaimReleaser) on database/sql, for
+// every optional interface of package store (store.AtomicStore,
+// store.Claimer and store.ClaimReleaser) on database/sql, for
 // Postgres and SQLite 3.35 or later. It lives in its own package and imports no
 // driver: pass a database opened with the driver of your choice.
 //
@@ -84,9 +84,8 @@ const updateLabel = "SQL store"
 // to interpolate into SQL.
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
 
-// Store implements store.Store, store.ExpiringStore, store.AtomicStore,
-// store.Claimer and store.ClaimReleaser (and so tempo.Store) with SQL
-// statements.
+// Store implements store.Store, store.AtomicStore, store.Claimer and
+// store.ClaimReleaser (and so tempo.AtomicStore) with SQL statements.
 type Store struct {
 	db       DB
 	dialect  Dialect
@@ -106,9 +105,9 @@ type Store struct {
 // optionally schema-qualified. Unless Options.SkipCreateTable is set, the
 // table is created on first use.
 //
-// PutIfAbsent keeps replay-protection keys until they are deleted. Only
-// PutIfAbsentUntil, which the Tempo charge verifier calls when configured with
-// ExpireReplayKeys, stores keys that expire.
+// Rows written by earlier releases' PutIfAbsent (expires NULL) and
+// PutIfAbsentUntil (expires set) keep blocking store.TryClaim, until their
+// expiry or forever.
 func New(db DB, dialect Dialect, options Options) (*Store, error) {
 	if isNil(db) {
 		return nil, errors.New("sqlstore: nil DB")
@@ -144,7 +143,6 @@ func New(db DB, dialect Dialect, options Options) (*Store, error) {
 }
 
 var (
-	_ store.ExpiringStore = (*Store)(nil)
 	_ store.AtomicStore   = (*Store)(nil)
 	_ store.Claimer       = (*Store)(nil)
 	_ store.ClaimReleaser = (*Store)(nil)
@@ -224,34 +222,14 @@ func ceilMillis(t time.Time) int64 {
 	return ms
 }
 
-// PutIfAbsent stores a replay-protection value only when the key is unused or
-// its previous entry has expired. The entry never expires.
-func (s *Store) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
-	return s.claim(ctx, key, value, nil)
-}
-
-// PutIfAbsentUntil stores a replay-protection value only when the key is
-// unused or its previous entry has expired, and keeps it until expiresAt. One
-// INSERT ... ON CONFLICT DO UPDATE ... WHERE statement inserts the entry or
-// replaces an expired one, so an unexpired entry is never replaced. It stores
-// nothing and returns false when expiresAt is not in the future. Expiry is
-// measured with this process's clock.
-func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error) {
-	if !expiresAt.After(time.Now()) {
-		return false, nil
-	}
-	claimed, err := s.claim(ctx, key, value, millis(expiresAt))
-	// The claim's own expiry may have passed while the statement ran.
-	return claimed && expiresAt.After(time.Now()), err
-}
-
 // TryClaim records the store.ReplayMarker for expires and owner at key in one
 // statement, mppx's tryClaim on Store.sql; call it through store.TryClaim. The
 // INSERT ... ON CONFLICT DO UPDATE ... WHERE inserts the marker, or replaces
 // an entry whose expires has passed (an expired value or a lapsed marker,
 // whose expiry the expires column mirrors), so concurrent claims have exactly
-// one winner. It returns false, storing nothing, when expires is not in the
-// future.
+// one winner. Any other live entry, including one with no expiry, is never
+// replaced. It returns false, storing nothing, when expires is not in the
+// future. Expiry is measured with this process's clock.
 func (s *Store) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
 	if !expires.After(time.Now()) {
 		return false, nil
@@ -260,7 +238,9 @@ func (s *Store) TryClaim(ctx context.Context, key string, expires time.Time, own
 	if err != nil {
 		return false, err
 	}
-	return s.PutIfAbsentUntil(ctx, key, marker, expires)
+	claimed, err := s.claim(ctx, key, marker, millis(expires))
+	// The claim's own expiry may have passed while the statement ran.
+	return claimed && expires.After(time.Now()), err
 }
 
 // ReleaseClaim deletes key only while it holds a store.ReplayMarker whose
@@ -277,7 +257,7 @@ func (s *Store) ReleaseClaim(ctx context.Context, key, owner string) error {
 // It reads key's stored value and expiry and commits with one compare-and-swap statement: an UPDATE or
 // DELETE that matches only the row it read (the same value and the same
 // expires), or, for a key that was missing or expired, the same INSERT ...
-// ON CONFLICT statement as PutIfAbsent. Matching the expiry means a
+// ON CONFLICT statement as TryClaim. Matching the expiry means a
 // statement delayed past the entry's expiry still applies only if no other
 // writer touched the row since the read, so it never overwrites a claim made
 // after the entry expired. When another writer changed key in between, it

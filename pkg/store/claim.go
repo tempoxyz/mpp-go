@@ -78,9 +78,15 @@ var errTooManyOwners = errors.New("store: a replay claim takes at most one owner
 //
 // It returns true when this call recorded the key, and false when the key
 // already holds an unexpired claim or any other value, or when expires is not
-// in the future. The owner is optional, as in mppx: without one the claim is
-// unowned; with one (any string, including "") ReleaseClaim with the same
-// owner releases it. More than one owner is an error.
+// in the future. Any value that is not a ReplayMarker blocks the claim until
+// the store expires it, or forever when it has no expiry, so replay keys
+// written by releases before TryClaim (with PutIfAbsent, as the replayed hash
+// or challenge ID, kept forever, or until their deadline with
+// PutIfAbsentUntil) stay claimed.
+//
+// The owner is optional, as in mppx: without one the claim is unowned; with
+// one (any string, including "") ReleaseClaim with the same owner releases
+// it. More than one owner is an error.
 //
 // When s implements Claimer (every store this SDK ships does), the claim is
 // its single operation, mppx's optional tryClaim fast path. Otherwise it
