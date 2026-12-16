@@ -396,7 +396,7 @@ func writeProblem(w http.ResponseWriter, err error, challenges ...*mpp.Challenge
 			w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
 		}
 		w.WriteHeader(pe.Status)
-		json.NewEncoder(w).Encode(problemDetails(pe, challenges))
+		_ = json.NewEncoder(w).Encode(problemDetails(pe, challenges))
 		return
 	}
 
