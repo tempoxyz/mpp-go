@@ -399,12 +399,14 @@ func (i *Intent) createPaymentIntent(
 	// A 409 means the first request with this idempotency key is still in
 	// flight; a replayed error is its final answer. Either way this Credential
 	// was already used, as mppx's CredentialReplayedError. A different
-	// Challenge uses a different key.
+	// Challenge uses a different key. A replayed 5xx leaves the first
+	// request's outcome unknown, so it is reported below as
+	// payment-outcome-unknown, as in mppx.
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		if resp.StatusCode == http.StatusConflict {
 			return nil, mpp.ErrCredentialReplayed("Payment is already being processed")
 		}
-		if resp.Header.Get("Idempotent-Replayed") == "true" {
+		if resp.StatusCode < 500 && resp.Header.Get("Idempotent-Replayed") == "true" {
 			return nil, mpp.ErrCredentialReplayed("Payment has already been processed")
 		}
 		if isIdempotencyError(body) {

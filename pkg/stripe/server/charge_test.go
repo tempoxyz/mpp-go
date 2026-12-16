@@ -212,7 +212,7 @@ func TestChargeRejectsStripeIdempotencyConflict(t *testing.T) {
 		want     string
 	}{
 		{name: "in flight", status: http.StatusConflict, body: `{"error":{"code":"idempotency_key_in_use"}}`, want: "Payment is already being processed"},
-		{name: "replayed error", status: http.StatusInternalServerError, replayed: true, body: `{}`, want: "Payment has already been processed"},
+		{name: "replayed error", status: http.StatusPaymentRequired, replayed: true, body: `{"error":{"type":"card_error"}}`, want: "Payment has already been processed"},
 		{name: "idempotency error type", status: http.StatusBadRequest, body: `{"error":{"type":"idempotency_error"}}`, want: "Payment is already being processed"},
 		{name: "idempotency key in use", status: http.StatusBadRequest, body: `{"error":{"code":"idempotency_key_in_use"}}`, want: "Payment is already being processed"},
 	} {
@@ -439,6 +439,14 @@ func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":{"message":"An unknown error occurred"}}`))
+		}},
+		{name: "replayed server error", handler: func(w http.ResponseWriter, r *http.Request) {
+			// Stripe stored a 5xx for this idempotency key: the first
+			// request's outcome stays unknown.
+			w.Header().Set("Idempotent-Replayed", "true")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{}`))
 		}},
 		{name: "malformed body", handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
