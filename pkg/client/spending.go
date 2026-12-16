@@ -8,7 +8,6 @@ import (
 	"maps"
 	"math"
 	"math/big"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,6 +116,7 @@ func WithMaxPayment(limits ...AssetLimit) Option {
 	return func(c *Client) {
 		c.spending.maxPayment = append([]AssetLimit(nil), limits...)
 		c.spending.maxPaymentSet = true
+		c.spending.accepted = acceptedLabel(limits)
 	}
 }
 
@@ -136,7 +136,10 @@ func WithAuthorize(fn AuthorizeFunc) Option {
 type spending struct {
 	maxPayment    []AssetLimit
 	maxPaymentSet bool
-	authorize     AuthorizeFunc
+	// accepted names the assets maxPayment allows, for an asset refusal:
+	// built once, when WithMaxPayment is set.
+	accepted  string
+	authorize AuthorizeFunc
 }
 
 func (s spending) enabled() bool { return s.maxPaymentSet || s.authorize != nil }
@@ -284,22 +287,48 @@ func (s spending) checkMaxPayment(requirement Requirement, fee *big.Int) error {
 		}
 	}
 	if !found {
-		accepted := make([]string, 0, len(s.maxPayment))
-		for _, limit := range s.maxPayment {
-			if label := assetLabel(limit.Network, limit.Asset); !slices.Contains(accepted, label) {
-				accepted = append(accepted, label)
-			}
-		}
-		if len(accepted) == 0 {
-			accepted = append(accepted, "none")
+		accepted := s.accepted
+		if accepted == "" {
+			accepted = acceptedLabel(s.maxPayment)
 		}
 		return &PaymentLimitExceededError{
 			Limit: "maxPayment", Reason: "asset",
 			detail: "currency " + assetLabel(requirement.Network, requirement.Asset) +
-				" is not one of the client's currencies: " + strings.Join(accepted, ", "),
+				" is not one of the client's currencies: " + accepted,
 		}
 	}
 	return nil
+}
+
+// maxAcceptedLabels caps how many assets an asset refusal lists.
+const maxAcceptedLabels = 3
+
+// acceptedLabel lists the distinct assets limits allow, the first
+// maxAcceptedLabels of them and a count of the rest, or "none".
+func acceptedLabel(limits []AssetLimit) string {
+	seen := make(map[string]struct{}, len(limits))
+	labels := make([]string, 0, min(len(limits), maxAcceptedLabels))
+	more := 0
+	for _, limit := range limits {
+		key := assetKey(limit.Network, limit.Asset)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if len(labels) == maxAcceptedLabels {
+			more++
+			continue
+		}
+		labels = append(labels, assetLabel(limit.Network, limit.Asset))
+	}
+	if len(labels) == 0 {
+		return "none"
+	}
+	label := strings.Join(labels, ", ")
+	if more > 0 {
+		label += fmt.Sprintf(" and %d more", more)
+	}
+	return label
 }
 
 // assetLabel names an asset on a network in an error message.

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -77,6 +78,32 @@ func TestTransportNamesEveryRejectedChallenge(t *testing.T) {
 	require.ErrorAs(t, err, &rejected)
 	require.Len(t, rejected.Rejections, 3)
 	assert.Equal(t, rejectionPathUSD, rejected.Rejections[0].Challenge.Request["currency"])
+}
+
+// With many limits and many refused offers, each refusal lists only the
+// first few accepted assets, so the message stays bounded.
+func TestTransportRejectionCapsAcceptedAssets(t *testing.T) {
+	limits := make([]AssetLimit, 0, 1000)
+	for i := range 1000 {
+		limits = append(limits, AssetLimit{Network: "eip155:42431", Asset: fmt.Sprintf("0x%040x", i), Amount: big.NewInt(1)})
+	}
+	limits = append(limits, limits[0]) // a duplicate is listed once
+	offers := make([]map[string]any, 50)
+	for i := range offers {
+		offers[i] = chargeRequest("1", rejectionPathUSD, 4217)
+	}
+	err := rejectionResponse(t, offers, WithMaxPayment(limits...))
+	require.Error(t, err)
+	var rejected *ChallengesRejectedError
+	require.ErrorAs(t, err, &rejected)
+	require.Len(t, rejected.Rejections, 50)
+	want := "currency " + rejectionPathUSD + " on eip155:4217 is not one of the client's currencies: " +
+		"0x0000000000000000000000000000000000000000 on eip155:42431, 0x0000000000000000000000000000000000000001 on eip155:42431, " +
+		"0x0000000000000000000000000000000000000002 on eip155:42431 and 997 more"
+	for _, r := range rejected.Rejections {
+		assert.Equal(t, want, rejectionReason(r.Err))
+	}
+	assert.Less(t, len(err.Error()), 50*400)
 }
 
 // A fee the payment adds is named apart from the Challenge's amount.
