@@ -205,6 +205,24 @@ type IntentConfig struct {
 	//
 	// Deprecated: Use CredentialGrace, which also covers hash credentials.
 	ZoneCredentialGrace time.Duration
+	// PrepareBroadcast receives a transaction credential's exact final
+	// serialized bytes before broadcast (the co-signed envelope for a
+	// sponsored transaction), for example to persist a broadcast fence, as
+	// mppx's prepareBroadcast. It runs beside the final pre-broadcast
+	// simulation and must not broadcast; the broadcast waits for both, and an
+	// error stops the payment before anything is broadcast. Hash, proof and
+	// zone credentials never call it. It can't be combined with a Relay.
+	PrepareBroadcast func(ctx context.Context, serializedTransaction string) error
+	// SimulateBeforeBroadcast set to false skips the pre-broadcast
+	// simulations of transactions the payer funds itself, for payers whose
+	// sender state the caller has already proven, as mppx's
+	// simulateBeforeBroadcast. Sponsored transactions are always simulated,
+	// since the fee payer pays gas for a revert, and so is a credential
+	// checked with Validate. Settlement always waits for the confirmed
+	// receipt; a reverted receipt fails with verification-failed
+	// ("transaction reverted") and Details["revertedTransaction"] set to the
+	// final hash. Nil means true. It can't be combined with a Relay.
+	SimulateBeforeBroadcast *bool
 }
 
 // MaxCredentialGrace is the longest CredentialGrace a verifier accepts, and
@@ -246,6 +264,11 @@ type Intent struct {
 	expireReplayKeys bool
 	// credentialGrace is IntentConfig.CredentialGrace.
 	credentialGrace time.Duration
+	// prepareBroadcast is IntentConfig.PrepareBroadcast.
+	prepareBroadcast func(ctx context.Context, serializedTransaction string) error
+	// skipBroadcastSimulation is IntentConfig.SimulateBeforeBroadcast set
+	// to false.
+	skipBroadcastSimulation bool
 	// rpcClients holds the RPC clients built from URLs, so each is built
 	// once rather than per credential.
 	rpcClients *rpccache.Cache
@@ -429,6 +452,9 @@ func newIntent(config IntentConfig) (*Intent, error) {
 		store:            store,
 		expireReplayKeys: config.ExpireReplayKeys,
 		credentialGrace:  credentialGrace,
+
+		prepareBroadcast:        config.PrepareBroadcast,
+		skipBroadcastSimulation: config.SimulateBeforeBroadcast != nil && !*config.SimulateBeforeBroadcast,
 	}, nil
 }
 
@@ -444,7 +470,8 @@ func (i *Intent) Validate(
 	credential *mpp.Credential,
 	requestMap map[string]any,
 ) (*mppserver.Validation, error) {
-	validated, err := i.validateCredential(ctx, credential, requestMap)
+	// Standalone validation always simulates.
+	validated, err := i.validateCredential(ctx, credential, requestMap, true)
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +546,7 @@ func (i *Intent) Broadcast(
 	credential *mpp.Credential,
 	requestMap map[string]any,
 ) (*mpp.Receipt, error) {
-	validated, err := i.validateCredential(ctx, credential, requestMap)
+	validated, err := i.validateCredential(ctx, credential, requestMap, !i.skipBroadcastSimulation)
 	if err != nil {
 		return nil, err
 	}
@@ -547,10 +574,14 @@ func (i *Intent) Verify(
 	return i.Broadcast(ctx, credential, requestMap)
 }
 
+// validateCredential checks credential against requestMap. simulate is
+// whether to simulate a transaction the payer funds itself: only Broadcast,
+// whose confirmed receipt gates settlement, may skip it.
 func (i *Intent) validateCredential(
 	ctx context.Context,
 	credential *mpp.Credential,
 	requestMap map[string]any,
+	simulate bool,
 ) (*validatedChargeCredential, error) {
 	if credential == nil {
 		return nil, mpp.ErrMalformedCredential("credential is required")
@@ -630,7 +661,7 @@ func (i *Intent) validateCredential(
 			return nil, err
 		}
 	case tempo.CredentialTypeTransaction:
-		if err := i.validateTransaction(ctx, credential, validated); err != nil {
+		if err := i.validateTransaction(ctx, credential, validated, simulate); err != nil {
 			return nil, err
 		}
 	case tempo.CredentialTypeZone:
@@ -915,6 +946,7 @@ func (i *Intent) validateTransaction(
 	ctx context.Context,
 	credential *mpp.Credential,
 	validated *validatedChargeCredential,
+	simulate bool,
 ) error {
 	request := validated.request
 	tx, feePayerForm, err := deserializeTransactionCredential(validated.payload.Signature)
@@ -1072,7 +1104,7 @@ func (i *Intent) validateTransaction(
 				return errMemoNotBound()
 			}
 		}
-		if included == nil {
+		if included == nil && simulate {
 			if err := simulateTransactionExecution(ctx, validated.rpc, tx); err != nil {
 				return mpp.WithPaymentStage(err, stageSimulateTempoTransaction)
 			}
@@ -1246,7 +1278,8 @@ func (i *Intent) broadcastTransaction(
 		// not it succeeded, so its claims stay.
 		included = true
 		if asString(receiptMap["status"]) != "0x1" {
-			return nil, mpp.ErrVerificationFailed("transaction reverted")
+			// txHash is the final transaction this server broadcast.
+			return nil, transactionRevertedError(txHash)
 		}
 		return settle(txHash, receiptMap)
 	}
@@ -1443,14 +1476,32 @@ func (i *Intent) broadcastTransaction(
 			}
 		}
 		tolerateOutOfGas := simulated.Gas-tx.Gas < sponsoredSimulationGasBuffer
-		if err := simulateSponsoredTransactionExecution(ctx, rpc, simulated, tx, sponsorAddress, tolerateOutOfGas); err != nil {
-			return nil, mpp.WithPaymentStage(err, stagePreflightSponsorship)
+		// The fee payer co-signed above, so the exact bytes to broadcast are
+		// prepared beside the final sponsored simulation.
+		if err := i.simulateBesidePreparation(ctx, serialized, func() error {
+			if err := simulateSponsoredTransactionExecution(ctx, rpc, simulated, tx, sponsorAddress, tolerateOutOfGas); err != nil {
+				return mpp.WithPaymentStage(err, stagePreflightSponsorship)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 	} else {
 		// Match mppx's final pre-broadcast simulation to narrow the window
-		// in which account or contract state can change after validation.
-		if err := simulateTransactionExecution(ctx, rpc, tx); err != nil {
-			return nil, mpp.WithPaymentStage(err, stageSimulateTempoTransaction)
+		// in which account or contract state can change after validation,
+		// unless SimulateBeforeBroadcast is false: the confirmed receipt
+		// still gates settlement.
+		var simulate func() error
+		if !i.skipBroadcastSimulation {
+			simulate = func() error {
+				if err := simulateTransactionExecution(ctx, rpc, tx); err != nil {
+					return mpp.WithPaymentStage(err, stageSimulateTempoTransaction)
+				}
+				return nil
+			}
+		}
+		if err := i.simulateBesidePreparation(ctx, serialized, simulate); err != nil {
+			return nil, err
 		}
 	}
 	if err := validateChallengeExpiry(credential, 0); err != nil {
@@ -1527,6 +1578,9 @@ func (i *Intent) broadcastTransaction(
 		// not it succeeded, so its claims stay.
 		included = true
 		if asString(recoveredReceipt["status"]) != "0x1" {
+			if strings.EqualFold(recoveredHash, signedHash) {
+				return nil, transactionRevertedError(signedHash)
+			}
 			return nil, mpp.ErrVerificationFailed("transaction reverted")
 		}
 		txHash, receiptMap = recoveredHash, recoveredReceipt
@@ -1541,7 +1595,7 @@ func (i *Intent) broadcastTransaction(
 		if err != nil {
 			if isTransactionReverted(err) {
 				included = true
-				return nil, err
+				return nil, transactionRevertedError(signedHash)
 			}
 			return nil, broadcastOutcomeUnknown(credential.Challenge.ID)
 		}
@@ -1676,6 +1730,53 @@ func canonicalBroadcastTransaction(serialized string) (string, error) {
 		signature[len(signature)-1] = recoveryID + 27
 	}
 	return hexutil.Encode(raw), nil
+}
+
+// simulateBesidePreparation runs simulate, when set, beside
+// IntentConfig.PrepareBroadcast for serialized, the exact bytes about to be
+// broadcast, and returns once both finish: a failure of either fails the
+// payment before broadcast, and a failed simulation still waits for the
+// preparation to settle so a caller cleaning up never races it.
+func (i *Intent) simulateBesidePreparation(ctx context.Context, serialized string, simulate func() error) error {
+	if i.prepareBroadcast == nil {
+		if simulate == nil {
+			return nil
+		}
+		return simulate()
+	}
+	prepared := make(chan error, 1)
+	go func() {
+		returned := false
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				prepared <- fmt.Errorf("tempo server: PrepareBroadcast panicked: %v", recovered)
+			} else if !returned {
+				// runtime.Goexit: the hook never returned.
+				prepared <- errors.New("tempo server: PrepareBroadcast exited without returning")
+			}
+		}()
+		err := i.prepareBroadcast(ctx, serialized)
+		returned = true
+		prepared <- err
+	}()
+	var simulateErr error
+	if simulate != nil {
+		simulateErr = simulate()
+	}
+	prepareErr := <-prepared
+	if simulateErr != nil {
+		return simulateErr
+	}
+	return prepareErr
+}
+
+// transactionRevertedError reports that the final signed transaction hash
+// was included and reverted, so it can never settle: the caller may release
+// what it held for that broadcast.
+func transactionRevertedError(hash string) error {
+	err := mpp.ErrVerificationFailed("transaction reverted")
+	err.Details = map[string]any{"revertedTransaction": hash}
+	return err
 }
 
 // isTransactionReverted reports whether fetchReceipt found a reverted receipt.
