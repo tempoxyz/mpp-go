@@ -278,3 +278,47 @@ func TestTakeSettledPaymentChecksChallengeAndRequest(t *testing.T) {
 	assert.Equal(t, testReceiptHash, receipt.Reference)
 	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request))
 }
+
+// putUntilStore records the expiries PutUntil writes.
+type putUntilStore struct {
+	*tempo.MemoryStore
+	expiries map[string]time.Time
+}
+
+func (s *putUntilStore) PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error {
+	s.expiries[key] = expiresAt
+	return s.MemoryStore.PutUntil(ctx, key, value, expiresAt)
+}
+
+func TestSaveSettledWritesItsExpiry(t *testing.T) {
+	ctx := context.Background()
+	store := &putUntilStore{MemoryStore: tempo.NewMemoryStore(), expiries: map[string]time.Time{}}
+	intent, err := NewIntent(IntentConfig{Store: store})
+	require.NoError(t, err)
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	expires := time.Now().Add(time.Minute).UTC().Truncate(time.Millisecond)
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: expires.Format(time.RFC3339Nano)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+	key, _ := settledStoreKey(credential)
+	require.Contains(t, store.expiries, key)
+	var record settledRecord
+	value, exists, err := store.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.NoError(t, json.Unmarshal([]byte(value), &record))
+	assert.Equal(t, record.Expires, store.expiries[key].UnixMilli(), "the Store expires the record with the record")
+
+	// A record already past its expiry could never be used: nothing is written.
+	past := *credential
+	past.Challenge.ID = "past"
+	past.Challenge.Expires = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	intent.saveSettled(ctx, &past, request, mpp.Success(tempo.MethodName, testReceiptHash))
+	pastKey, _ := settledStoreKey(&past)
+	assert.NotContains(t, store.expiries, pastKey)
+	_, exists, err = store.Get(ctx, pastKey)
+	require.NoError(t, err)
+	assert.False(t, exists)
+}

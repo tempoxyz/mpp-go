@@ -3371,9 +3371,10 @@ const settledRecordType = "mppx:settled"
 // settledRecord is the Receipt of a settled payment, kept through its
 // challenge's expiry plus the longest Zone redemption grace any server
 // grants, so that the same Credential sent again for the same request (such
-// as after a lost response) recovers it once. It is deleted when that replay
-// uses it or when it is read after it expired; a Store with no expiry of its
-// own keeps one that is never read again.
+// as after a lost response) recovers it once. It is written with that expiry
+// to a tempo.ExpiringPutStore, so the Store reclaims it, and is deleted when
+// that replay uses it or when it is read after it expired; a Store with no
+// expiry of its own keeps one that is never read again.
 type settledRecord struct {
 	ChallengeID string `json:"challengeId"`
 	// Expires is when the record stops recovering, in Unix milliseconds.
@@ -3418,6 +3419,10 @@ func (i *Intent) saveSettled(ctx context.Context, credential *mpp.Credential, re
 		return
 	}
 	expiresAt := expires.Add(zone.RedemptionGrace)
+	// Past its expiry the record could never be used.
+	if !expiresAt.After(time.Now()) {
+		return
+	}
 	value, err := json.Marshal(settledRecord{
 		ChallengeID: credential.Challenge.ID,
 		Expires:     expiresAt.UnixMilli(),
@@ -3426,6 +3431,12 @@ func (i *Intent) saveSettled(ctx context.Context, credential *mpp.Credential, re
 		Type:        settledRecordType,
 	})
 	if err != nil {
+		return
+	}
+	// The record keeps its own expiry, which TakeSettledPayment checks: the
+	// Store's expiry only reclaims it, as mppx writes it with ttlMs.
+	if store, ok := i.store.(tempo.ExpiringPutStore); ok {
+		_ = store.PutUntil(ctx, key, string(value), expiresAt)
 		return
 	}
 	if store, ok := i.store.(tempo.ExpiringStore); ok && i.expireReplayKeys {

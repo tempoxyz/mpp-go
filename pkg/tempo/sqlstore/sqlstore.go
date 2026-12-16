@@ -67,7 +67,8 @@ type Options struct {
 // to interpolate into SQL.
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
 
-// Store implements tempo.Store and tempo.ExpiringStore with SQL statements.
+// Store implements tempo.Store, tempo.ExpiringStore and tempo.ExpiringPutStore
+// with SQL statements.
 type Store struct {
 	db      DB
 	dialect Dialect
@@ -134,6 +135,23 @@ func (s *Store) Put(ctx context.Context, key, value string) error {
 	}
 	_, err := s.db.ExecContext(ctx, s.prepare("INSERT INTO "+s.table+" (key, value, expires) VALUES (?, ?, NULL) "+
 		"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = NULL"), key, value)
+	return err
+}
+
+// PutUntil stores a value, replacing any existing entry and its expiry, and
+// keeps it until expiresAt in the expires column, so Get reports it missing
+// and PurgeExpired removes it once it has expired. It returns an error,
+// storing nothing, when expiresAt is not in the future. Expiry is measured
+// with this process's clock.
+func (s *Store) PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error {
+	if !expiresAt.After(time.Now()) {
+		return errors.New("sqlstore: PutUntil expiry must be in the future")
+	}
+	if err := s.ensureTable(ctx); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, s.prepare("INSERT INTO "+s.table+" (key, value, expires) VALUES (?, ?, ?) "+
+		"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires"), key, value, millis(expiresAt))
 	return err
 }
 
