@@ -274,6 +274,43 @@ func TestChargeFlow_MethodDetailsMemoCannotReplaceAttributionWithBodyDigest(t *t
 		require.NoError(t, err)
 	})
 
+	t.Run("own earlier sponsored broadcast is recovered", func(t *testing.T) {
+		request := withMemo(buildRequest(t, true, nil), serverMemo)
+		rpc := newMockRPC(request)
+		challenge := buildChallenge(t, request)
+		challenge.Digest = digest
+		credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, challenge)
+		require.NoError(t, err)
+		signature, ok := credential.Payload["signature"].(string)
+		require.True(t, ok)
+		tx, _, err := deserializeTransactionCredential(signature)
+		require.NoError(t, err)
+		sender, err := verifyTransactionSender(tx)
+		require.NoError(t, err)
+		clientTxHash, err := sponsoredTransactionHash(tx, sender)
+		require.NoError(t, err)
+		store := tempo.NewMemoryStore()
+		// An earlier attempt broadcast it for this challenge, and its
+		// outcome was unknown.
+		_, err = store.PutIfAbsent(ctx, broadcastSponsoredStoreKey(clientTxHash), credential.Challenge.ID+" "+testReceiptHash)
+		require.NoError(t, err)
+		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc, FeePayerPrivateKey: feePayerKey})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		if err != nil {
+			assert.NotContains(t, err.Error(), "memo is not bound to this challenge")
+		}
+
+		// Another challenge's record does not count.
+		other := tempo.NewMemoryStore()
+		_, err = other.PutIfAbsent(ctx, broadcastSponsoredStoreKey(clientTxHash), "other-challenge "+testReceiptHash)
+		require.NoError(t, err)
+		intent, err = NewIntent(IntentConfig{Store: other, RPC: rpc, FeePayerPrivateKey: feePayerKey})
+		require.NoError(t, err)
+		_, err = intent.Verify(ctx, credential, request.Map())
+		assert.ErrorContains(t, err, "memo is not bound to this challenge")
+	})
+
 	t.Run("settled sponsored transaction is answered as a replay", func(t *testing.T) {
 		request := withMemo(buildRequest(t, true, nil), serverMemo)
 		rpc := newMockRPC(request)
