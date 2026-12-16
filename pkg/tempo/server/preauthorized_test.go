@@ -73,7 +73,7 @@ func newPreAuthorizedChain(t *testing.T, request tempo.ChargeRequest, root commo
 		case to == keychain.GetKeychainAddress() && selector == keychain.IsAdminKeySelector:
 			account := common.BytesToAddress(data[4:36])
 			key := common.BytesToAddress(data[36:68])
-			return boolResult(account == key && !(account == root && chain.rootRetired)), nil
+			return boolResult(account == key && (account != root || !chain.rootRetired)), nil
 		case to == keychain.GetKeychainAddress() && selector == keychain.IsKeyAuthorizationWitnessBurnedSelector:
 			return boolResult(chain.witnessBurned), nil
 		case to == keychain.GetSignatureVerifierAddress() && selector == hexutil.Encode(signatureVerifySelector):
