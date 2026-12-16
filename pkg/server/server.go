@@ -789,13 +789,15 @@ func (m *Mpp) charge(ctx context.Context, params ChargeParams) (*ChargeResult, e
 		return nil, err
 	}
 
-	if result.verifyFailed {
-		if challenges := m.rebuildRetryChallenges(ctx, params, verifyParams); challenges != nil {
-			challenge := challenges[0]
-			if selected < len(challenges) {
-				challenge = challenges[selected]
-			}
-			return &ChargeResult{Challenge: challenge, Challenges: challenges}, err
+	// A payment-outcome-unknown 402 carries no Challenge, so a rebuild would
+	// be discarded.
+	if result.verifyFailed && !IsPaymentOutcomeUnknown(err) {
+		challenges, rebuiltRequests := m.rebuildRetryChallenges(ctx, params, verifyParams)
+		// The retry Challenge must be the offer the Credential paid: a rebuild
+		// may drop or reorder offers, so match it by currency, and keep the
+		// original Challenges when the offer is gone.
+		if index := sameOfferIndex(requests, selected, rebuiltRequests); challenges != nil && index >= 0 {
+			return &ChargeResult{Challenge: challenges[index], Challenges: challenges}, err
 		}
 	}
 
@@ -822,29 +824,41 @@ var retryChallengeTimeout = 2 * time.Second
 
 // rebuildRetryChallenges issues the Challenges a fresh 402 would after the
 // method rejected a Credential, when the method is a ChallengeRebuilder that
-// opts in. It returns nil, keeping the original Challenge, when the method
-// doesn't opt in or the rebuild fails or outlasts retryChallengeTimeout.
-func (m *Mpp) rebuildRetryChallenges(ctx context.Context, params ChargeParams, verifyParams VerifyParams) []*mpp.Challenge {
+// opts in, with the requests they were issued for. It returns nil, keeping
+// the original Challenge, when the method doesn't opt in or the rebuild fails
+// or outlasts retryChallengeTimeout. As on a fresh 402, the request builder
+// sees the request's headers without the Payment credential, so an
+// application credential such as a Bearer key stays.
+func (m *Mpp) rebuildRetryChallenges(ctx context.Context, params ChargeParams, verifyParams VerifyParams) ([]*mpp.Challenge, []map[string]any) {
 	rebuilder, ok := m.method.(ChallengeRebuilder)
 	if !ok || !rebuilder.RebuildChallengeOnFailure() {
-		return nil
+		return nil, nil
 	}
-	params.Authorization = ""
-	params.PaymentAuthorization = ""
+	params.Authorization = withoutPaymentCredential(params.Authorization)
+	params.PaymentAuthorization = withoutPaymentCredential(params.PaymentAuthorization)
 	verifyParams.Authorization = ""
 	ctx, cancel := context.WithTimeout(ctx, retryChallengeTimeout)
 	defer cancel()
-	rebuilt := make(chan []*mpp.Challenge, 1)
+	type rebuild struct {
+		challenges []*mpp.Challenge
+		requests   []map[string]any
+	}
+	rebuilt := make(chan rebuild, 1)
 	go func() {
 		var challenges []*mpp.Challenge
+		var requests []map[string]any
 		defer func() {
 			_ = recover()
-			rebuilt <- challenges
+			if challenges == nil {
+				requests = nil
+			}
+			rebuilt <- rebuild{challenges: challenges, requests: requests}
 		}()
-		requests, err := m.buildChargeRequests(params)
+		built, err := m.buildChargeRequests(params)
 		if err != nil {
 			return
 		}
+		requests = built
 		issued := make([]*mpp.Challenge, len(requests))
 		for i, request := range requests {
 			verifyParams.Request = request
@@ -857,11 +871,32 @@ func (m *Mpp) rebuildRetryChallenges(ctx context.Context, params ChargeParams, v
 		challenges = issued
 	}()
 	select {
-	case challenges := <-rebuilt:
-		return challenges
+	case result := <-rebuilt:
+		return result.challenges, result.requests
 	case <-ctx.Done():
-		return nil
+		return nil, nil
 	}
+}
+
+// sameOfferIndex returns the index of the request in rebuilt that is the
+// same offer as requests[selected] (the only offer of a method that makes
+// one, otherwise the one with the same currency), or -1 when there is none
+// or more than one.
+func sameOfferIndex(requests []map[string]any, selected int, rebuilt []map[string]any) int {
+	if len(requests) == 1 && len(rebuilt) == 1 {
+		return 0
+	}
+	currency, _ := requests[selected]["currency"].(string)
+	index := -1
+	for i, request := range rebuilt {
+		if other, _ := request["currency"].(string); other == currency {
+			if index >= 0 {
+				return -1
+			}
+			index = i
+		}
+	}
+	return index
 }
 
 // chargeOfferChallenges issues a fresh Challenge for every offer, reusing the

@@ -216,3 +216,117 @@ func TestRetryChallengeRebuildFallsBackToOriginal(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryChallengeRebuildKeepsApplicationAuthorization(t *testing.T) {
+	var rebuilt []string
+	method := rebuildTestMethod{
+		rebuild: true,
+		build: func(params ChargeParams) (map[string]any, error) {
+			if params.PaymentAuthorization == "" {
+				rebuilt = append(rebuilt, params.Authorization)
+			}
+			return map[string]any{"amount": params.Amount, "currency": "usd"}, nil
+		},
+		verify: func(*mpp.Credential) error { return mpp.ErrVerificationFailed("rejected") },
+	}
+	m, err := New(method, composeRealm, composeSecret, WithRequiresAuth(true))
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	first, err := m.Charge(ctx, ChargeParams{Amount: "1", Authorization: "Bearer api-key"})
+	require.NoError(t, err)
+	rebuilt = nil
+
+	_, err = m.Charge(ctx, ChargeParams{
+		Amount:               "1",
+		Authorization:        "Bearer api-key",
+		PaymentAuthorization: payChallenge(t, first.Challenge),
+	})
+	require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+	// The rebuild sees the application credential, as a fresh 402 does.
+	assert.Equal(t, []string{"Bearer api-key"}, rebuilt)
+}
+
+func TestRetryChallengeSkipsRebuildForPaymentOutcomeUnknown(t *testing.T) {
+	calls := 0
+	m := rebuildTestServer(t, rebuildTestMethod{
+		rebuild: true,
+		build: func(params ChargeParams) (map[string]any, error) {
+			calls++
+			return map[string]any{"amount": params.Amount, "currency": "usd"}, nil
+		},
+		verify: func(credential *mpp.Credential) error {
+			return mpp.ErrPaymentOutcomeUnknown(credential.Challenge.ID)
+		},
+	})
+	ctx := context.Background()
+
+	first, err := m.Charge(ctx, ChargeParams{Amount: "1"})
+	require.NoError(t, err)
+	calls = 0
+
+	_, err = m.Charge(ctx, ChargeParams{Amount: "1", Authorization: payChallenge(t, first.Challenge)})
+	require.ErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
+	// That 402 carries no Challenge, so nothing is rebuilt.
+	assert.Equal(t, 1, calls)
+}
+
+// rebuildOffersMethod offers one request per currency in currencies().
+type rebuildOffersMethod struct {
+	currencies func(ChargeParams) []string
+}
+
+func (rebuildOffersMethod) Name() string { return "deposit" }
+
+func (rebuildOffersMethod) Intents() map[string]Intent {
+	return map[string]Intent{"charge": rebuildTestIntent{verify: func(*mpp.Credential) error {
+		return mpp.ErrVerificationFailed("rejected")
+	}}}
+}
+
+func (m rebuildOffersMethod) BuildChargeRequests(params ChargeParams) ([]map[string]any, error) {
+	var requests []map[string]any
+	for _, currency := range m.currencies(params) {
+		requests = append(requests, map[string]any{"amount": params.Amount, "currency": currency})
+	}
+	return requests, nil
+}
+
+func (rebuildOffersMethod) RebuildChallengeOnFailure() bool { return true }
+
+func TestRetryChallengeRebuildKeepsThePaidOffer(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		rebuilt []string
+		want    string
+		rebuild bool
+	}{
+		{"reordered", []string{"eur", "usd"}, "eur", true},
+		{"offer dropped", []string{"usd"}, "eur", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := New(rebuildOffersMethod{currencies: func(params ChargeParams) []string {
+				if params.Authorization == "" && params.Description == "rebuild" {
+					return tc.rebuilt
+				}
+				return []string{"usd", "eur"}
+			}}, composeRealm, composeSecret)
+			require.NoError(t, err)
+
+			first, err := m.Charge(ctx, ChargeParams{Amount: "1"})
+			require.NoError(t, err)
+			require.Len(t, first.Challenges, 2)
+			paid := first.Challenges[1]
+			require.Equal(t, "eur", paid.Request["currency"])
+
+			retry, err := m.Charge(ctx, ChargeParams{Amount: "1", Description: "rebuild", Authorization: payChallenge(t, paid)})
+			require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+			// The retry Challenge is always the offer the Credential paid.
+			assert.Equal(t, tc.want, retry.Challenge.Request["currency"])
+			if !tc.rebuild {
+				assert.Equal(t, paid.ID, retry.Challenge.ID)
+			}
+		})
+	}
+}
