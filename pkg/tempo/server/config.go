@@ -99,8 +99,9 @@ type Config struct {
 
 // New constructs a Tempo charge method from one config struct. It returns an
 // error when the configuration is invalid: a missing replay Store (without
-// Relay), an invalid currency or fee-payer configuration, or Intent combined
-// with Relay.
+// Relay), an invalid currency or fee-payer configuration, Intent combined
+// with Relay, or local broadcast options (PrepareBroadcast,
+// SimulateBeforeBroadcast) combined with Relay or Intent.
 //
 // Without Currencies, the method accepts
 // tempo.DefaultCurrenciesForChain for the configured chain, or for the chain
@@ -135,6 +136,9 @@ func New(config Config) (*Method, error) {
 	}
 	if config.Intent != nil && (config.FeePayerURL != "" || config.HostedFeePayer != nil) {
 		return nil, fmt.Errorf("tempo server: configure FeePayerURL or HostedFeePayer on the IntentConfig of Config.Intent")
+	}
+	if config.Intent != nil && (config.PrepareBroadcast != nil || config.SimulateBeforeBroadcast != nil) {
+		return nil, fmt.Errorf("tempo server: configure PrepareBroadcast and SimulateBeforeBroadcast on the IntentConfig of Config.Intent")
 	}
 	if methodConfig.Intent == nil {
 		buildIntent := NewIntent

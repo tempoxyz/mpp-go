@@ -1250,7 +1250,8 @@ func (i *Intent) broadcastTransaction(
 		// not it succeeded, so its claims stay.
 		included = true
 		if asString(receiptMap["status"]) != "0x1" {
-			return nil, mpp.ErrVerificationFailed("transaction reverted")
+			// txHash is the final transaction this server broadcast.
+			return nil, transactionRevertedError(txHash)
 		}
 		return settle(txHash, receiptMap)
 	}
@@ -1709,12 +1710,18 @@ func (i *Intent) simulateBesidePreparation(ctx context.Context, serialized strin
 	}
 	prepared := make(chan error, 1)
 	go func() {
+		returned := false
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				prepared <- fmt.Errorf("tempo server: PrepareBroadcast panicked: %v", recovered)
+			} else if !returned {
+				// runtime.Goexit: the hook never returned.
+				prepared <- errors.New("tempo server: PrepareBroadcast exited without returning")
 			}
 		}()
-		prepared <- i.prepareBroadcast(ctx, serialized)
+		err := i.prepareBroadcast(ctx, serialized)
+		returned = true
+		prepared <- err
 	}()
 	var simulateErr error
 	if simulate != nil {

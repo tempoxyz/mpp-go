@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 
@@ -163,6 +164,83 @@ func TestRevertedReceiptReportsRevertedTransaction(t *testing.T) {
 	assert.Equal(t, "transaction reverted", paymentErr.Detail)
 	require.Len(t, rpc.sentRawTxs, 1)
 	assert.Equal(t, map[string]any{"revertedTransaction": mustTxHash(rpc.sentRawTxs[0])}, paymentErr.Details)
+}
+
+// A retry of this server's own earlier broadcast whose receipt reverted also
+// names the reverted transaction.
+func TestRecoveredRevertedReceiptReportsRevertedTransaction(t *testing.T) {
+	ctx := context.Background()
+	request := buildRequest(t, false, nil)
+	rpc := newMockRPC(request)
+	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
+	require.NoError(t, err)
+	signature, ok := credential.Payload["signature"].(string)
+	require.True(t, ok)
+	serialized, err := canonicalBroadcastTransaction(signature)
+	require.NoError(t, err)
+	hash := mustTxHash(serialized)
+	rpc.receipts[hash] = map[string]any{"status": "0x0", "logs": []any{}}
+	store := tempo.NewMemoryStore()
+	_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash), credential.Challenge.ID)
+	require.NoError(t, err)
+	intent, err := NewIntent(IntentConfig{RPC: rpc, Store: store})
+	require.NoError(t, err)
+
+	_, err = intent.Verify(ctx, credential, request.Map())
+	var paymentErr *mpp.PaymentError
+	require.ErrorAs(t, err, &paymentErr)
+	assert.Equal(t, "transaction reverted", paymentErr.Detail)
+	assert.Equal(t, map[string]any{"revertedTransaction": hash}, paymentErr.Details)
+	assert.Empty(t, rpc.sentRawTxs)
+}
+
+// A PrepareBroadcast hook that exits without returning (runtime.Goexit)
+// fails the payment instead of blocking it.
+func TestPrepareBroadcastGoexitFailsPayment(t *testing.T) {
+	ctx := context.Background()
+	request := buildRequest(t, false, nil)
+	rpc := newMockRPC(request)
+	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
+	require.NoError(t, err)
+	intent, err := NewIntent(IntentConfig{
+		RPC:              rpc,
+		Store:            tempo.NewMemoryStore(),
+		PrepareBroadcast: func(context.Context, string) error { runtime.Goexit(); return nil },
+	})
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := intent.Verify(ctx, credential, request.Map())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "PrepareBroadcast exited without returning")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Verify blocked on a PrepareBroadcast hook that exited")
+	}
+	assert.Empty(t, rpc.sentRawTxs)
+}
+
+// The local broadcast options configure the Intent New builds, so they are
+// refused beside a prebuilt Config.Intent.
+func TestLocalBroadcastOptionsRejectedWithIntent(t *testing.T) {
+	t.Parallel()
+	shared, err := NewIntent(IntentConfig{RPC: newMockRPC(buildRequest(t, false, nil)), Store: tempo.NewMemoryStore()})
+	require.NoError(t, err)
+	simulate := true
+	for _, config := range []Config{
+		{PrepareBroadcast: func(context.Context, string) error { return nil }},
+		{SimulateBeforeBroadcast: &simulate},
+	} {
+		config.Currencies = []string{testCurrency}
+		config.Recipient = testRecipient
+		config.ChainID = tempo.ChainIDModerato
+		config.Intent = shared
+		_, err := New(config)
+		assert.ErrorContains(t, err, "on the IntentConfig of Config.Intent")
+	}
 }
 
 // A relay broadcasts credentials itself, so the local broadcast options are
