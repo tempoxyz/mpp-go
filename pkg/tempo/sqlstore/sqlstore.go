@@ -1,5 +1,5 @@
 // Package sqlstore provides a SQL-backed replay-protection store for the Tempo
-// charge verifier (tempo.Store and tempo.ExpiringStore) on database/sql, for
+// charge verifier (tempo.Store, tempo.ExpiringStore and tempo.AtomicStore) on database/sql, for
 // Postgres and SQLite 3.35 or later. It lives in its own package and imports no
 // driver: pass a database opened with the driver of your choice.
 //
@@ -7,7 +7,8 @@
 // the columns key TEXT PRIMARY KEY, value TEXT NOT NULL and expires DOUBLE
 // PRECISION (milliseconds since the Unix epoch, or NULL for entries that never
 // expire). Every write is a single statement, so the store needs no
-// transactions and stays atomic across processes sharing the database.
+// transactions and stays atomic across processes sharing the database; Update
+// commits with a compare-and-swap statement, as mppx's Store.sql does.
 package sqlstore
 
 import (
@@ -21,6 +22,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/tempoxyz/mpp-go/pkg/tempo"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/storecas"
 )
 
 // DefaultTable is the table New uses when Options.Table is empty.
@@ -67,7 +71,8 @@ type Options struct {
 // to interpolate into SQL.
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
 
-// Store implements tempo.Store and tempo.ExpiringStore with SQL statements.
+// Store implements tempo.Store, tempo.ExpiringStore and tempo.AtomicStore
+// with SQL statements.
 type Store struct {
 	db      DB
 	dialect Dialect
@@ -157,6 +162,61 @@ func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expires
 	claimed, err := s.claim(ctx, key, value, &expires)
 	// The claim's own expiry may have passed while the statement ran.
 	return claimed && expiresAt.After(time.Now()), err
+}
+
+// Update atomically applies the Change fn computes from key's current value,
+// like mppx's AtomicStore.update on Store.sql. It reads key as Get does and
+// commits with one compare-and-swap statement: an UPDATE or DELETE that
+// matches only the value it read on a live entry, or, for a key that was
+// missing or expired, the same INSERT ... ON CONFLICT statement as
+// PutIfAbsent. When another writer changed key in between, it calls fn again
+// on the new value, up to tempo.DefaultUpdateMaxAttempts times, and then
+// fails with an error wrapping tempo.ErrUpdateConflict. ChangeSet writes a
+// value that never expires, as Put does. It needs no transaction and works on
+// Postgres and SQLite alike.
+func (s *Store) Update(ctx context.Context, key string, fn tempo.UpdateFunc) error {
+	return storecas.Update(ctx, "sqlstore", key, tempo.DefaultUpdateMaxAttempts,
+		func(ctx context.Context) (string, bool, error) { return s.Get(ctx, key) },
+		func(ctx context.Context, current string, ok bool, change tempo.Change) (bool, error) {
+			return s.swap(ctx, key, current, ok, change)
+		},
+		fn)
+}
+
+// swap applies change to key only if it still holds current on a live entry
+// (or, when ok is false, has no live entry), and reports whether it did.
+func (s *Store) swap(ctx context.Context, key, current string, ok bool, change tempo.Change) (bool, error) {
+	if !ok {
+		if change.Op == tempo.ChangeDelete {
+			// Nothing live to delete; an expired entry stays until it is
+			// purged or replaced.
+			return true, nil
+		}
+		return s.claim(ctx, key, change.Value, nil)
+	}
+	if err := s.ensureTable(ctx); err != nil {
+		return false, err
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	now := millis(time.Now())
+	if change.Op == tempo.ChangeDelete {
+		res, err = s.db.ExecContext(ctx, s.prepare("DELETE FROM "+s.table+
+			" WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?)"), key, current, now)
+	} else {
+		res, err = s.db.ExecContext(ctx, s.prepare("UPDATE "+s.table+" SET value = ?, expires = NULL"+
+			" WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?)"), change.Value, key, current, now)
+	}
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
 }
 
 // Delete removes a replay-protection value.

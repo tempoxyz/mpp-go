@@ -6,12 +6,17 @@ package redisstore
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/tempoxyz/mpp-go/pkg/tempo"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/storecas"
 )
 
-// Store implements tempo.Store and tempo.ExpiringStore with Redis commands.
+// Store implements tempo.Store, tempo.ExpiringStore and tempo.AtomicStore
+// with Redis commands.
 // It replaces tempo.RedisStore, which moved here.
 type Store struct {
 	client redis.Cmdable
@@ -75,6 +80,62 @@ func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expires
 		return false, err
 	}
 	return true, nil
+}
+
+// compareAndSwap applies a change to KEYS[1] only if it still holds the value
+// Update read: ARGV[1] is "1" when it held ARGV[2] and "0" when it was
+// missing (Redis drops expired keys, so they read as missing). ARGV[3] is
+// "set" or "delete"; "set" writes ARGV[4], with a PX expiry of ARGV[5]
+// milliseconds when it is positive. It returns 1 when it applied the change.
+var compareAndSwap = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if ARGV[1] == '1' then
+  if current ~= ARGV[2] then return 0 end
+elseif current then
+  return 0
+end
+if ARGV[3] == 'set' then
+  if tonumber(ARGV[5]) > 0 then
+    redis.call('SET', KEYS[1], ARGV[4], 'PX', ARGV[5])
+  else
+    redis.call('SET', KEYS[1], ARGV[4])
+  end
+else
+  redis.call('DEL', KEYS[1])
+end
+return 1
+`)
+
+// Update atomically applies the Change fn computes from key's current value,
+// like mppx's AtomicStore.update. It reads key with GET and commits with a
+// Lua compare-and-swap, so it works on one Redis node and on a cluster (one
+// key per script). When another writer changed key in between, it calls fn
+// again on the new value, up to tempo.DefaultUpdateMaxAttempts times, and
+// then fails with an error wrapping tempo.ErrUpdateConflict. ChangeSet writes
+// the value as Put does, with the store's ttl and replacing any expiry. The
+// client must allow EVAL and EVALSHA.
+func (s *Store) Update(ctx context.Context, key string, fn tempo.UpdateFunc) error {
+	ttl := "0"
+	if s.ttl > 0 {
+		ttl = strconv.FormatInt(max(s.ttl.Milliseconds(), 1), 10)
+	}
+	return storecas.Update(ctx, "redisstore", key, tempo.DefaultUpdateMaxAttempts,
+		func(ctx context.Context) (string, bool, error) { return s.Get(ctx, key) },
+		func(ctx context.Context, current string, ok bool, change tempo.Change) (bool, error) {
+			held, op := "0", "delete"
+			if ok {
+				held = "1"
+			}
+			if change.Op == tempo.ChangeSet {
+				op = "set"
+			}
+			applied, err := compareAndSwap.Run(ctx, s.client, []string{key}, held, current, op, change.Value, ttl).Int()
+			if err != nil {
+				return false, err
+			}
+			return applied == 1, nil
+		},
+		fn)
 }
 
 // Delete removes a replay-protection value.

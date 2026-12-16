@@ -2,6 +2,8 @@ package tempo
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +46,67 @@ type ExpiringStore interface {
 	PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error)
 }
 
+// ChangeOp names the write an AtomicStore.Update callback asks for, like the
+// op of mppx's Store.Change.
+type ChangeOp int
+
+const (
+	// ChangeNoop leaves the stored value unchanged (mppx's "noop").
+	ChangeNoop ChangeOp = iota
+	// ChangeSet writes Change.Value for the key (mppx's "set").
+	ChangeSet
+	// ChangeDelete removes the key (mppx's "delete").
+	ChangeDelete
+)
+
+// Change describes the write an AtomicStore.Update callback asks for, like
+// mppx's Store.Change. The zero Change is a ChangeNoop. Callbacks return
+// their result, mppx's Change.result, through a variable they close over.
+type Change struct {
+	// Op is the write to perform.
+	Op ChangeOp
+	// Value is the value ChangeSet writes; other ops ignore it.
+	Value string
+}
+
+// UpdateFunc computes an AtomicStore.Update's change from the key's current
+// value, with ok false when the key is missing or its entry has expired.
+// Implementations may call it more than once, so it must be fast and free of
+// side effects other than recording its result, and must not call the store.
+// A non-nil error ends the Update without writing and is returned as is.
+type UpdateFunc func(current string, ok bool) (Change, error)
+
+// DefaultUpdateMaxAttempts is how many times the redisstore and sqlstore
+// Updates run their callback before failing with ErrUpdateConflict, the
+// default maxAttempts of mppx's compare-and-swap stores.
+const DefaultUpdateMaxAttempts = 32
+
+// ErrUpdateConflict reports an AtomicStore.Update that gave up because other
+// writers changed the key on every attempt.
+var ErrUpdateConflict = errors.New("tempo: store update conflicted")
+
+// AtomicStore is an optional extension of Store with an atomic
+// read-modify-write of one key, like mppx's AtomicStore.update.
+//
+// Update reads key, calls fn with its current value and applies the Change fn
+// returns only if no other writer changed key in between. Stores that commit
+// with a compare-and-swap (redisstore, sqlstore) read again and call fn again
+// when another writer won, after a short jittered backoff, and fail with an
+// error wrapping ErrUpdateConflict after DefaultUpdateMaxAttempts attempts.
+// MemoryStore holds its lock across fn and never retries.
+//
+// An entry stored with PutIfAbsentUntil whose expiry has passed is missing to
+// fn (ok is false). ChangeSet writes the value as Put does, replacing any
+// expiry; ChangeDelete removes the entry, expiring or not. Concurrent Updates
+// of one key never lose a write.
+type AtomicStore interface {
+	Store
+	// Update atomically applies the Change fn computes from key's current
+	// value. It returns fn's error, a store error, or an error wrapping
+	// ErrUpdateConflict.
+	Update(ctx context.Context, key string, fn UpdateFunc) error
+}
+
 // memoryStoreSweepInterval bounds how often MemoryStore scans for expired
 // entries that were never read again.
 const memoryStoreSweepInterval = time.Minute
@@ -59,7 +122,10 @@ type MemoryStore struct {
 	lastSweep time.Time
 }
 
-var _ ExpiringStore = (*MemoryStore)(nil)
+var (
+	_ ExpiringStore = (*MemoryStore)(nil)
+	_ AtomicStore   = (*MemoryStore)(nil)
+)
 
 // NewMemoryStore constructs an in-memory replay-protection store.
 func NewMemoryStore() *MemoryStore {
@@ -117,6 +183,33 @@ func (s *MemoryStore) PutIfAbsentUntil(_ context.Context, key, value string, exp
 	s.values[key] = value
 	s.expiries[key] = expiresAt
 	return true, nil
+}
+
+// Update atomically applies the Change fn computes from key's current value,
+// holding the store's lock across fn, so it never conflicts or retries. fn
+// must not call the store. An expired entry is missing to fn; ChangeSet
+// writes a value that never expires, as Put does.
+func (s *MemoryStore) Update(_ context.Context, key string, fn UpdateFunc) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evictExpiredLocked(key, time.Now())
+	current, ok := s.values[key]
+	change, err := fn(current, ok)
+	if err != nil {
+		return err
+	}
+	switch change.Op {
+	case ChangeNoop:
+	case ChangeSet:
+		s.values[key] = change.Value
+		delete(s.expiries, key)
+	case ChangeDelete:
+		delete(s.values, key)
+		delete(s.expiries, key)
+	default:
+		return fmt.Errorf("tempo: unknown store change op %d", change.Op)
+	}
+	return nil
 }
 
 // Delete removes a replay-protection value.
