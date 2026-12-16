@@ -433,22 +433,22 @@ func (i *Intent) createPaymentIntent(
 type ChargeErrorCode string
 
 const (
-	// CodeCardDeclined: the card issuer or Stripe declined the payment
+	// CodeCardDeclined means the card issuer or Stripe declined the payment
 	// method (a Stripe card_error).
 	CodeCardDeclined ChargeErrorCode = "stripe.card_declined"
-	// CodeAmountTooSmall: the amount is below Stripe's minimum for the
+	// CodeAmountTooSmall means the amount is below Stripe's minimum for the
 	// payment method.
 	CodeAmountTooSmall ChargeErrorCode = "stripe.amount_too_small"
-	// CodeTokenRejected: Stripe refused the Shared Payment Token (unknown,
+	// CodeTokenRejected means Stripe refused the Shared Payment Token (unknown,
 	// expired, used, revoked or outside its usage limits).
-	CodeTokenRejected ChargeErrorCode = "stripe.token_rejected"
-	// CodeRequestRejected: Stripe refused the request for another reason
+	CodeTokenRejected ChargeErrorCode = "stripe.token_rejected" //nolint:gosec // error code, not a credential
+	// CodeRequestRejected means Stripe refused the request for another reason
 	// (invalid request, authentication, permissions, rate limit).
 	CodeRequestRejected ChargeErrorCode = "stripe.request_rejected"
-	// CodePaymentFailed: the PaymentIntent ended without a charge
+	// CodePaymentFailed means the PaymentIntent ended without a charge
 	// (requires_payment_method, requires_confirmation or canceled).
 	CodePaymentFailed ChargeErrorCode = "stripe.payment_failed"
-	// CodeOutcomeUnknown: the request may have charged: no response, an HTTP
+	// CodeOutcomeUnknown means the request may have charged: no response, an HTTP
 	// status other than a 4xx, or a PaymentIntent in any other status, such
 	// as processing or requires_capture.
 	CodeOutcomeUnknown ChargeErrorCode = "stripe.outcome_unknown"
@@ -469,10 +469,10 @@ var chargeErrorReasons = map[ChargeErrorCode]string{
 type ChargeOutcome string
 
 const (
-	// OutcomeNotCharged: Stripe definitively refused the request, or the
+	// OutcomeNotCharged means Stripe definitively refused the request, or the
 	// PaymentIntent ended without a charge.
 	OutcomeNotCharged ChargeOutcome = "not_charged"
-	// OutcomeUnknown: the request may have charged; reconcile it.
+	// OutcomeUnknown means the request may have charged; reconcile it.
 	OutcomeUnknown ChargeOutcome = "unknown"
 )
 
