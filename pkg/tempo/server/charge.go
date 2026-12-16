@@ -3371,8 +3371,9 @@ const settledRecordType = "mppx:settled"
 // settledRecord is the Receipt of a settled payment, kept through its
 // challenge's expiry plus the longest Zone redemption grace any server
 // grants, so that the same Credential sent again for the same request (such
-// as after a lost response) recovers it once. It is written with that expiry
-// to a tempo.ExpiringPutStore, so the Store reclaims it, and is deleted when
+// as after a lost response) recovers it once. With ExpireReplayKeys it is
+// written with that expiry to a tempo.ExpiringPutStore, so the Store reclaims
+// it, and it is deleted when
 // that replay uses it or when it is read after it expired; a Store with no
 // expiry of its own keeps one that is never read again.
 type settledRecord struct {
@@ -3434,14 +3435,19 @@ func (i *Intent) saveSettled(ctx context.Context, credential *mpp.Credential, re
 		return
 	}
 	// The record keeps its own expiry, which TakeSettledPayment checks: the
-	// Store's expiry only reclaims it, as mppx writes it with ttlMs.
-	if store, ok := i.store.(tempo.ExpiringPutStore); ok {
-		_ = store.PutUntil(ctx, key, string(value), expiresAt)
-		return
-	}
-	if store, ok := i.store.(tempo.ExpiringStore); ok && i.expireReplayKeys {
-		_, _ = store.PutIfAbsentUntil(ctx, key, string(value), expiresAt)
-		return
+	// Store's expiry only reclaims it, as mppx writes it with ttlMs. Expiring
+	// writes need ExpireReplayKeys, as for replay claims: a Store may
+	// implement them with commands its backend lacks (redisstore's SET EXAT
+	// needs Redis 6.2). A failed expiring write falls back to Put.
+	if i.expireReplayKeys {
+		if store, ok := i.store.(tempo.ExpiringPutStore); ok {
+			if store.PutUntil(ctx, key, string(value), expiresAt) == nil {
+				return
+			}
+		} else if store, ok := i.store.(tempo.ExpiringStore); ok {
+			_, _ = store.PutIfAbsentUntil(ctx, key, string(value), expiresAt)
+			return
+		}
 	}
 	_ = i.store.Put(ctx, key, string(value))
 }

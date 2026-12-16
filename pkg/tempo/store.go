@@ -48,9 +48,10 @@ type ExpiringStore interface {
 // ExpiringPutStore is an optional extension of Store whose values can expire,
 // like mppx's Store.put with a ttlMs.
 //
-// The Tempo charge verifier writes the Receipt it keeps for recovering a lost
-// response with PutUntil when the store implements it, so the store reclaims
-// the record once it can no longer be used; otherwise it falls back to Put.
+// With ExpireReplayKeys, the Tempo charge verifier writes the Receipt it keeps
+// for recovering a lost response with PutUntil when the store implements it,
+// so the store reclaims the record once it can no longer be used; otherwise,
+// or when PutUntil fails, it falls back to Put.
 // A store that embeds MemoryStore, redisstore.Store or sqlstore.Store and
 // overrides Put must also override PutUntil.
 type ExpiringPutStore interface {
