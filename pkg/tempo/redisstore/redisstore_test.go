@@ -129,27 +129,16 @@ func TestStoreOperations(t *testing.T) {
 			},
 		},
 		{
-			name: "ttl expires key",
+			name: "deprecated ttl does not expire put",
 			ttl:  time.Minute,
 			run: func(t *testing.T, store *Store, server *miniredis.Miniredis) {
 				t.Helper()
-				{
-					err := store.Put(context.Background(), "k", "v")
-					if !assert.NoErrorf(t, err,
-						"Put() error = %v", err) {
-						return
-					}
-				}
-
+				require.NoError(t, store.Put(context.Background(), "k", "v"))
 				server.FastForward(time.Minute + time.Second)
-				{
-					value, ok, err := store.Get(context.Background(), "k")
-					if !assert.Falsef(t, err != nil || ok || value != "",
-						"Get() after expiry = (%q, %t, %v), want (\"\", false, nil)", value, ok, err) {
-						return
-					}
-				}
-
+				value, ok, err := store.Get(context.Background(), "k")
+				require.NoError(t, err)
+				assert.True(t, ok, "a Put without a TTL never expires, as in mppx")
+				assert.Equal(t, "v", value)
 			},
 		},
 		{

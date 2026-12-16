@@ -136,6 +136,48 @@ func RunExpiring(t *testing.T, open Open[Store]) {
 		assert.True(t, inserted, "an expired value's key is unused")
 	})
 
+	t.Run("a JSON value expires and reads back as written", func(t *testing.T) {
+		// Stores that keep the expiry with the value embed a JSON value in
+		// mppx's "mppx:expiring" record; reads must return it unchanged.
+		s, elapse := open(t)
+		for _, value := range []string{`{"amount":"1","payer":"0xabc"}`, `"v"`, "12", "null", `[1, {"a": true}]`} {
+			require.NoError(t, s.Put(ctx, "live", value, store.PutOptions{TTL: time.Hour}))
+			got, ok, err := s.Get(ctx, "live")
+			require.NoError(t, err)
+			assert.True(t, ok, value)
+			assert.Equal(t, value, got)
+			require.NoError(t, update(ctx, s, "live", func(current string, ok bool) (store.Change, error) {
+				assert.True(t, ok, value)
+				assert.Equal(t, value, current, "Update sees the value as Get does")
+				return store.Change{}, nil
+			}))
+		}
+		require.NoError(t, s.Put(ctx, "k", `{"amount":"1"}`, store.PutOptions{TTL: ttl}))
+		elapse(elapsed)
+		_, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok, "reads return missing once the value expires")
+	})
+
+	t.Run("a value shaped like an expiring record reads back as written", func(t *testing.T) {
+		// mppx escapes a value of its "mppx:expiring" record's shape, so it
+		// never passes for an expiry.
+		s, elapse := open(t)
+		const shaped = `{"expires":1,"type":"mppx:expiring","value":"inner"}`
+		require.NoError(t, s.Put(ctx, "put", shaped))
+		require.NoError(t, s.Put(ctx, "ttl", shaped, store.PutOptions{TTL: time.Hour}))
+		require.NoError(t, update(ctx, s, "update", func(string, bool) (store.Change, error) {
+			return store.Change{Op: store.ChangeSet, Value: shaped}, nil
+		}))
+		elapse(elapsed)
+		for _, key := range []string{"put", "ttl", "update"} {
+			value, ok, err := s.Get(ctx, key)
+			require.NoError(t, err)
+			assert.True(t, ok, key)
+			assert.Equal(t, shaped, value, key)
+		}
+	})
+
 	t.Run("a later put replaces the expiry", func(t *testing.T) {
 		s, elapse := open(t)
 		require.NoError(t, s.Put(ctx, "k", "v", store.PutOptions{TTL: ttl}))

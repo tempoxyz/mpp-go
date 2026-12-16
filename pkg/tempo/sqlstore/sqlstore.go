@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/storecas"
 	"github.com/tempoxyz/mpp-go/pkg/store"
 )
@@ -149,50 +150,78 @@ var (
 	_ store.ClaimReleaser = (*Store)(nil)
 )
 
-// Get loads a replay-protection value. An entry whose expiry has passed is
-// reported as missing.
+// Get loads a value, mppx's get on Store.sql. An entry whose expiry has
+// passed is reported as missing. An "mppx:expiring" record (written by a Put
+// with a TTL, here or by mppx) reads as its value, and as missing once it has
+// expired; any other value, including one written before records existed,
+// reads as stored.
 func (s *Store) Get(ctx context.Context, key string) (string, bool, error) {
-	var value string
-	found, err := s.queryRow(ctx, &value,
+	var stored string
+	now := time.Now()
+	found, err := s.queryRow(ctx, &stored,
 		"SELECT value FROM "+s.table+" WHERE key = ? AND (expires IS NULL OR expires > ?)",
-		key, millis(time.Now()))
+		key, millis(now))
 	if err != nil || !found {
 		return "", false, err
 	}
-	return value, true, nil
+	value, ok := expiring.Unwrap(stored, now)
+	return value, ok, nil
 }
 
 // Put stores a value, replacing any existing entry and its expiry, mppx's
 // put on Store.sql: one INSERT ... ON CONFLICT DO UPDATE that writes the
 // expires column, so Get reports the value missing and PurgeExpired removes
-// it once it has expired. The expiry is store.PutOptions.TTL from now, or for
-// a value without a TTL the expiry of a store.ReplayMarker (NULL, never, for
-// any other value), as in mppx. It stores nothing for a negative TTL. Expiry
-// is measured with this process's clock.
+// it once it has expired. With store.PutOptions.TTL it stores mppx's
+// "mppx:expiring" record, {"expires":<Unix ms>,"type":"mppx:expiring","value":<value>}
+// (value embedded as JSON; a value that is not JSON is stored as is), and
+// writes the same expiry (the TTL from now, rounded up to whole
+// milliseconds) to the expires column, so mppx servers sharing the table read
+// it. Without a TTL the expires column mirrors a store.ReplayMarker's expiry
+// (NULL, never, for any other value), as in mppx, and a value of that
+// record's own shape is stored inside a record that never expires, so it
+// reads back as written. It stores nothing for a negative TTL. Expiry is
+// measured with this process's clock.
 func (s *Store) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
 	expiresAt, expires, err := store.PutExpiry(time.Now(), options)
 	if err != nil {
 		return err
 	}
-	expiresArg := expiresOf(value)
+	stored := expiring.Escape(value)
+	expiresArg := expiresOf(stored)
 	if expires {
-		expiresArg = millis(expiresAt)
+		at := ceilMillis(expiresAt)
+		stored, _ = expiring.Record(value, at)
+		expiresArg = float64(at)
 	}
 	if err := s.ensureTable(ctx); err != nil {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, s.prepare("INSERT INTO "+s.table+" (key, value, expires) VALUES (?, ?, ?) "+
-		"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires"), key, value, expiresArg)
+		"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires"), key, stored, expiresArg)
 	return err
 }
 
-// expiresOf is the expires column of value written without a TTL, mppx's
-// expiresOf: a store.ReplayMarker's expiry, or NULL.
-func expiresOf(value string) any {
-	if expiresAt, ok := store.MarkerExpiry(value); ok {
+// expiresOf is the expires column of a stored value written without a TTL,
+// mppx's expiresOf: a store.ReplayMarker's expiry, an "mppx:expiring"
+// record's expiry unless it never expires, or NULL.
+func expiresOf(stored string) any {
+	if expiresAt, ok := store.MarkerExpiry(stored); ok {
 		return millis(expiresAt)
 	}
+	if expires, ok := expiring.Expiry(stored); ok {
+		return expires
+	}
 	return nil
+}
+
+// ceilMillis returns t in Unix milliseconds, rounded up, so a value never
+// expires before t.
+func ceilMillis(t time.Time) int64 {
+	ms := t.UnixMilli()
+	if time.UnixMilli(ms).Before(t) {
+		ms++
+	}
+	return ms
 }
 
 // PutIfAbsent stores a replay-protection value only when the key is unused or
@@ -243,8 +272,9 @@ func (s *Store) ReleaseClaim(ctx context.Context, key, owner string) error {
 }
 
 // Update atomically applies the Change fn computes from key's current value
-// and returns its Result, mppx's AtomicStore.update on Store.sql. It reads key's value and expiry as
-// Get does and commits with one compare-and-swap statement: an UPDATE or
+// and returns its Result, mppx's AtomicStore.update on Store.sql. fn sees
+// values as Get returns them (an expired "mppx:expiring" record is missing).
+// It reads key's stored value and expiry and commits with one compare-and-swap statement: an UPDATE or
 // DELETE that matches only the row it read (the same value and the same
 // expires), or, for a key that was missing or expired, the same INSERT ...
 // ON CONFLICT statement as PutIfAbsent. Matching the expiry means a
@@ -258,22 +288,34 @@ func (s *Store) ReleaseClaim(ctx context.Context, key, owner string) error {
 // store.ReplayMarker, whose expiry the expires column mirrors. It needs no
 // transaction and works on Postgres and SQLite alike.
 func (s *Store) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
-	// The expiry the last read returned; storecas calls read and swap in turn.
-	var expires sql.NullFloat64
+	// The stored row the last read returned, which the compare-and-swap
+	// matches; fn sees its value unwrapped. storecas calls read and swap in
+	// turn.
+	var (
+		raw     string
+		found   bool
+		expires sql.NullFloat64
+	)
 	return storecas.Update(ctx, updateLabel, key, s.attempts,
 		func(ctx context.Context) (string, bool, error) {
-			value, found, readExpires, err := s.read(ctx, key)
-			expires = readExpires
-			return value, found, err
+			var err error
+			now := time.Now()
+			raw, found, expires, err = s.read(ctx, key, now)
+			if err != nil || !found {
+				return "", false, err
+			}
+			value, ok := expiring.Unwrap(raw, now)
+			return value, ok, nil
 		},
-		func(ctx context.Context, current string, ok bool, change store.Change) (bool, error) {
-			return s.swap(ctx, key, current, expires, ok, change)
+		func(ctx context.Context, _ string, _ bool, change store.Change) (bool, error) {
+			change.Value = expiring.Escape(change.Value)
+			return s.swap(ctx, key, raw, expires, found, change)
 		},
 		fn)
 }
 
-// read loads key's live value and its expiry, as Get does.
-func (s *Store) read(ctx context.Context, key string) (string, bool, sql.NullFloat64, error) {
+// read loads key's live stored value and its expiry at now.
+func (s *Store) read(ctx context.Context, key string, now time.Time) (string, bool, sql.NullFloat64, error) {
 	var (
 		value   string
 		expires sql.NullFloat64
@@ -282,7 +324,7 @@ func (s *Store) read(ctx context.Context, key string) (string, bool, sql.NullFlo
 		return "", false, expires, err
 	}
 	err := s.db.QueryRowContext(ctx, s.prepare("SELECT value, expires FROM "+s.table+
-		" WHERE key = ? AND (expires IS NULL OR expires > ?)"), key, millis(time.Now())).Scan(&value, &expires)
+		" WHERE key = ? AND (expires IS NULL OR expires > ?)"), key, millis(now)).Scan(&value, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, expires, nil
 	}

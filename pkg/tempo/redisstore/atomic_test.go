@@ -49,11 +49,11 @@ func TestStorePutWithTTLUsesPX(t *testing.T) {
 	ctx := context.Background()
 	st, server := newTestStore(t, time.Minute)
 	require.NoError(t, st.Put(ctx, "k", "v", store.PutOptions{TTL: time.Hour}))
-	assert.Equal(t, time.Hour, server.TTL("k"), "a Put TTL replaces the store's ttl")
+	assert.Equal(t, time.Hour, server.TTL("k"))
 	require.NoError(t, st.Put(ctx, "ms", "v", store.PutOptions{TTL: 1500 * time.Microsecond}))
 	assert.Equal(t, 2*time.Millisecond, server.TTL("ms"), "the TTL is rounded up to whole milliseconds")
 	require.NoError(t, st.Put(ctx, "k", "v"))
-	assert.Equal(t, time.Minute, server.TTL("k"), "a Put without a TTL takes the store's ttl")
+	assert.Zero(t, server.TTL("k"), "a Put without a TTL never expires, whatever the deprecated ttl")
 }
 
 func TestStoreTryClaimSetsPXAT(t *testing.T) {
@@ -100,15 +100,23 @@ func TestStoreUpdateExpiry(t *testing.T) {
 	assert.Zero(t, server.TTL("k"))
 }
 
-func TestStoreUpdateUsesTTL(t *testing.T) {
+func TestStoreIgnoresDeprecatedTTL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st, server := newTestStore(t, time.Minute)
 
-	require.NoError(t, update(ctx, st, "k", func(string, bool) (store.Change, error) {
+	require.NoError(t, st.Put(ctx, "put", "v"))
+	require.NoError(t, update(ctx, st, "update", func(string, bool) (store.Change, error) {
 		return store.Change{Op: store.ChangeSet, Value: "v"}, nil
 	}))
-	assert.Equal(t, time.Minute, server.TTL("k"), "ChangeSet writes with the st's ttl, as Put does")
+	server.FastForward(time.Hour)
+	for _, key := range []string{"put", "update"} {
+		assert.Zero(t, server.TTL(key), key)
+		value, ok, err := st.Get(ctx, key)
+		require.NoError(t, err)
+		assert.True(t, ok, "%s never expires, as in mppx", key)
+		assert.Equal(t, "v", value)
+	}
 }
 
 func TestStoreUpdateConflict(t *testing.T) {
