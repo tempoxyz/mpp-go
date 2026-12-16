@@ -58,7 +58,8 @@ func parseAuthParams(s string) (params map[string]string, legacy bool, err error
 		}
 
 		start := i
-		for i < len(s) && isAuthParamKeyChar(s[i]) {
+		// Auth-param names are tokens (RFC 9110 §5.6.2), as in mppx.
+		for i < len(s) && isTokenChar(s[i]) {
 			i++
 		}
 		key := s[start:i]
@@ -243,18 +244,6 @@ func paymentChallengeStart(header string) int {
 		return end
 	}
 	return -1
-}
-
-func isAuthParamKeyChar(ch byte) bool {
-	switch {
-	case ch >= 'a' && ch <= 'z':
-		return true
-	case ch >= 'A' && ch <= 'Z':
-		return true
-	case ch >= '0' && ch <= '9':
-		return true
-	}
-	return ch == '_' || ch == '-'
 }
 
 func isTokenChar(ch byte) bool {
