@@ -21,7 +21,7 @@ func TestPaymentStageKeepsAPaymentErrorsType(t *testing.T) {
 	t.Parallel()
 	original := ErrVerificationFailed("transaction submission failed")
 	staged := WithPaymentStage(original, "sendRawTransaction")
-	paymentErr, ok := staged.(*PaymentError)
+	paymentErr, ok := staged.(*PaymentError) //nolint:errorlint // checks the returned type itself
 	assert.True(t, ok)
 	assert.Equal(t, original.Detail, paymentErr.Detail)
 	assert.ErrorIs(t, staged, ErrVerification)

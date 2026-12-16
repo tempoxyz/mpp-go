@@ -306,6 +306,11 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 		}
 		var pe *mpp.PaymentError
 		if errors.As(err, &pe) {
+			// Keep a stage recorded on an error wrapping pe for PaymentFailed.
+			var staged *mpp.PaymentError
+			if errors.As(mpp.WithPaymentStage(pe, mpp.PaymentStage(err)), &staged) {
+				pe = staged
+			}
 			if pe.Status != http.StatusPaymentRequired {
 				return nil, pe
 			}

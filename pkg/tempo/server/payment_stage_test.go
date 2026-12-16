@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
-	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 )
 
 // failedStages pays a route whose RPC fails as configure sets it up and

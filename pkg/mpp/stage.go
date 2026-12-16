@@ -28,7 +28,7 @@ func WithPaymentStage(err error, stage string) error {
 	if err == nil || stage == "" || PaymentStage(err) != "" {
 		return err
 	}
-	if paymentErr, ok := err.(*PaymentError); ok {
+	if paymentErr, ok := err.(*PaymentError); ok { //nolint:errorlint // only a direct PaymentError keeps its type
 		staged := *paymentErr
 		staged.stage = stage
 		return &staged
@@ -41,7 +41,7 @@ func WithPaymentStage(err error, stage string) error {
 // Read the original failure from err and the errors it wraps.
 func PaymentStage(err error) string {
 	for depth := 0; err != nil && depth < maxPaymentStageDepth; depth++ {
-		switch e := err.(type) {
+		switch e := err.(type) { //nolint:errorlint // walks the chain one error at a time
 		case *PaymentError:
 			if e.stage != "" {
 				return e.stage
