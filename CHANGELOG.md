@@ -1,5 +1,54 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.9`
+
+### Patch Changes
+
+- When the HTTP Transport refuses every offered Challenge before paying (spending limits or origin checks), it now returns `*client.ChallengesRejectedError`, whose message names each refused Challenge and why, for example `Rejected: tempo.charge: currency 0x20C0… on eip155:42431 is not one of the client's currencies: 0x20c0…74BE on eip155:42431`. It unwraps to each refusal, so `errors.Is(err, client.ErrPaymentLimitExceeded)` still matches. `*PaymentLimitExceededError` messages now name the refused currency, network or amount. Server-provided values are sanitized and truncated. The README quick start now uses the same server and client programs as the mpp.dev Go quickstart and runs `go mod tidy` before `go run .`. (by @brendanjryan, [#417](https://github.com/tempoxyz/mpp-go/pull/417))
+
+## `github.com/tempoxyz/mpp-go@0.13.8`
+
+### Patch Changes
+
+- Changed the HTTP client and the MCP client middleware to stop after a payment-expired answer to a Credential they sent, instead of paying the fresh Challenge it offers, since the expired Credential may already have settled. The HTTP client returns the 402 and the MCP client returns a `ReconciliationError` holding the sent Credential, and either resends that Credential when it selects the same Challenge again. (by @brendanjryan, [#413](https://github.com/tempoxyz/mpp-go/pull/413))
+
+## `github.com/tempoxyz/mpp-go@0.13.7`
+
+### Patch Changes
+
+- `ParseCredential` and the MCP transport rejected a Credential whose Challenge echo had no `realm` (an empty realm was still accepted), as mppx does. The HTTP client returned the `402` instead of paying again when the caller's own Credential had no realm. (by @brendanjryan, [#410](https://github.com/tempoxyz/mpp-go/pull/410))
+
+## `github.com/tempoxyz/mpp-go@0.13.6`
+
+### Patch Changes
+
+- Logged the cause of every 500 internal payment error through `log/slog`, and warned from the Tempo server's `New` when `Config.Recipient` is empty. `server.New` without a secret now names `MPP_SECRET_KEY`, and Tempo client policy errors carry their prefix once and give amounts in display and base units. (by @brendanjryan, [#414](https://github.com/tempoxyz/mpp-go/pull/414))
+- Fixed the Tempo charge client to pay an unsponsored transaction's fee in the payer's fee-token preference, read from the fee manager, when one is set and no `FeeToken` is configured, as mppx does. Before, it set the charge currency and overrode the preference. A preference that cannot be read keeps the earlier choice; access keys keep the charge currency. (by @brendanjryan, [#401](https://github.com/tempoxyz/mpp-go/pull/401))
+- Changed the client's spending approval for a payment that adds a fee (a Tempo Zone withdrawal) to run again when a retry of the same Challenge pays anew with a higher fee than the one approved, so `WithMaxPayment` and `WithAuthorize` see the new total. (by @brendanjryan, [#400](https://github.com/tempoxyz/mpp-go/pull/400))
+
+## `github.com/tempoxyz/mpp-go@0.13.5`
+
+### Patch Changes
+
+- Local fee payers defaulted to OUSD, the chain's default currency, then pathUSD as fee tokens, and picked the first whose balance covered the gas budget, falling back to pathUSD rather than OUSD as mppx does. Clients paying their own gas switched to another default fee token when their balance of the payment currency did not cover the amount plus gas. (by @brendanjryan, [#384](https://github.com/tempoxyz/mpp-go/pull/384))
+
+## `github.com/tempoxyz/mpp-go@0.13.4`
+
+### Patch Changes
+
+- `DefaultCurrencyForChain` returned pathUSD instead of AlphaUSD on Moderato and other non-mainnet chains, matching mppx and pympp, because the Moderato faucet stopped sending AlphaUSD. (by @brendanjryan, [#397](https://github.com/tempoxyz/mpp-go/pull/397))
+
+## `github.com/tempoxyz/mpp-go@0.13.3`
+
+### Patch Changes
+
+- Added NewHTTPClient and MaxAmountAnyCurrency for Tempo charge clients. (by @brendanjryan, [#395](https://github.com/tempoxyz/mpp-go/pull/395))
+- Added checks that build the client and server quickstarts in separate Go modules. (by @brendanjryan, [#394](https://github.com/tempoxyz/mpp-go/pull/394))
+- Updated the Go quickstarts to install the packages they import and check setup and response errors. (by @brendanjryan, [#393](https://github.com/tempoxyz/mpp-go/pull/393))
+- Added ChargeFunc for fixed-price HTTP handlers and PaymentFromRequest for reading the Credential and Receipt together. (by @brendanjryan, [#396](https://github.com/tempoxyz/mpp-go/pull/396))
+- Updated the Go and Node setup actions and the release tooling used to verify and publish the SDK. (by @brendanjryan, [#392](https://github.com/tempoxyz/mpp-go/pull/392))
+- Raised the minimum Go version to 1.26.12 for standard library security fixes. Updated the Go SDK and test dependencies together, including go-ethereum 1.17.11 and the MCP Go SDK 1.9.1. (by @brendanjryan, [#390](https://github.com/tempoxyz/mpp-go/pull/390))
+
 ## `github.com/tempoxyz/mpp-go@0.13.2`
 
 ### Patch Changes

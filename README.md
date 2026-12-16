@@ -37,13 +37,39 @@ Package docs:
 
 ## Install
 
+Requires Go 1.26.12 or later.
+
+In your Go module, install the package for the side you use (or both):
+
 ```bash
-go get github.com/tempoxyz/mpp-go
+go get github.com/tempoxyz/mpp-go/pkg/tempo/client
+go get github.com/tempoxyz/mpp-go/pkg/tempo/server
 ```
+
+Install these packages rather than the module root: `go get github.com/tempoxyz/mpp-go` adds none of their dependencies, so the first build fails with missing `go.sum` entries until you run `go mod tidy`.
+
+`go get` records the SDK as `// indirect` until your code imports it. After you add the code below, run `go mod tidy` so `go.mod` lists it as a direct dependency.
 
 ## Quick Start
 
+### Get a testnet wallet
+
+The examples run on the Moderato testnet (chain ID 42431). Create a key with [Foundry](https://getfoundry.sh)'s `cast`, then fund its address with test OUSD and pathUSD from the [Tempo faucet](https://tempo.com/developers/docs/quickstart/faucet):
+
+```bash
+cast wallet new
+cast rpc tempo_fundAddress <address> --rpc-url https://rpc.moderato.tempo.xyz
+```
+
+The client signs with the private key (`MPP_PRIVATE_KEY`). The server needs only an address to receive payments (`Recipient`).
+
 ### Server
+
+Set `MPP_SECRET_KEY`, which signs Challenges, to a random secret of at least 32 bytes:
+
+```bash
+export MPP_SECRET_KEY=$(openssl rand -hex 32)
+```
 
 ```go
 package main
@@ -52,6 +78,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
@@ -59,32 +86,45 @@ import (
 )
 
 func main() {
-	method, _ := charge.New(charge.Config{
-		// Development only; use a shared persistent Store in production.
-		Store:     tempo.NewMemoryStore(),
-		RPCURL:    "https://rpc.moderato.tempo.xyz",
-		Recipient: "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+	method, err := charge.New(charge.Config{
+		Currencies: []string{tempo.OUSDAddress},                  // OUSD
+		Recipient:  "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266", // Your address
+		RPCURL:     "https://rpc.moderato.tempo.xyz",             // Tempo testnet (Moderato)
+		Store:      tempo.NewMemoryStore(),                       // Development only
 	})
-
-	// Secret must be at least 32 bytes (generate with: openssl rand -base64 32).
-	payment, err := server.New(method, "api.example.com", "replace-me-with-a-32-byte-min-secret")
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	handler := server.ChargeMiddleware(payment, server.ChargeParams{
-		Amount:      "0.50",
-		Description: "Paid content",
-	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data":  "paid content",
-			"payer": server.CredentialFromContext(r.Context()).Source,
-		})
+	payment, err := server.New(
+		method,
+		"localhost", // Realm: your public host, the same on every replica
+		os.Getenv("MPP_SECRET_KEY"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	// ChargeFunc returns the 402 Challenge until the request carries a valid Credential.
+	mux.Handle("GET /resource", payment.ChargeFunc("0.1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"data": "..."})
 	}))
 
-	_ = http.ListenAndServe(":8080", handler)
+	log.Println("Listening on http://localhost:3000")
+	log.Fatal(http.ListenAndServe("localhost:3000", mux))
 }
 ```
+
+```bash
+go mod tidy
+go run .
+```
+
+Request `http://localhost:3000/resource` to see the 402 Challenge, then pay it with the client below.
+
+`payment.ChargeFunc(amount, handler)` charges a fixed price; use `server.ChargeMiddleware` with `server.ChargeParams` for a description, a per-route recipient or other options. In the handler, `server.PaymentFromRequest(r)` returns the Credential and Receipt. The realm is bound into every Challenge, so replicas that disagree on it reject each other's Challenges; `server.DetectRealm()` reads it from the environment. Internal payment errors, such as a route with no recipient, answer with a 500 that hides the cause and log it through `log/slog`.
 
 If the endpoint already uses `Authorization` (API keys, Bearer tokens), create the server with `server.WithRequiresAuth(true)`. Challenges then advertise `header="Payment-Authorization"`, and clients send the Payment credential in that header instead of `Authorization`.
 
@@ -114,13 +154,16 @@ verification delegates replay protection to the relay.
 
 ### Client
 
+Set `MPP_PRIVATE_KEY` to the funded testnet key. The example pays https://mpp.dev/api/ping/paid, a Moderato endpoint that charges 0.10 pathUSD; replace it with your paid endpoint.
+
 ```go
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"os"
 
 	"github.com/tempoxyz/mpp-go/pkg/client"
@@ -129,31 +172,42 @@ import (
 )
 
 func main() {
-	method, _ := charge.New(charge.Config{
-		PrivateKey: os.Getenv("MPP_PRIVATE_KEY"),
-		RPCURL:     "https://rpc.moderato.tempo.xyz",
-		// Pay at most 0.50 per request, in any of the 6-decimal Tempo stablecoins.
-		PaymentPolicy: charge.MaxAmount("", "0.50", 6),
+	method, err := charge.New(charge.Config{
+		PaymentPolicy: charge.MaxAmountAnyCurrency("0.10", 6), // Max per request
+		PrivateKey:    os.Getenv("MPP_PRIVATE_KEY"),
+		RPCURL:        "https://rpc.moderato.tempo.xyz", // Tempo testnet (Moderato)
 	})
-
-	c := client.New([]client.Method{method})
-	response, err := c.Get(context.Background(), "https://api.example.com/paid")
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
-	defer response.Body.Close()
+	c := client.New([]client.Method{method})
 
-	receipt, _ := mpp.ParseReceipt(response.Header.Get("Payment-Receipt"))
-
-	var body struct {
-		Data  string `json:"data"`
-		Payer string `json:"payer"`
+	resp, err := c.Get(context.Background(), "https://mpp.dev/api/ping/paid")
+	if err != nil {
+		log.Fatal(err)
 	}
-	_ = json.NewDecoder(response.Body).Decode(&body)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	fmt.Printf("paid request for %q from %s with receipt %s\n", body.Data, body.Payer, receipt.Reference)
+	fmt.Println("Status:", resp.StatusCode)
+	if receipt, err := mpp.ReceiptFromResponse(resp); err == nil {
+		fmt.Println("Reference:", receipt.Reference)
+	}
+	fmt.Println("Body:", string(body))
 }
 ```
+
+```bash
+go mod tidy
+go run .
+```
+
+To pay the server above, change the URL to `http://localhost:3000/resource`.
+
+The limit is in display units. `charge.MaxAmountAnyCurrency` applies it to every currency, which suits the Tempo stablecoins (all 6 decimals) on testnet, where the ping endpoint charges pathUSD and the server above accepts only OUSD. To pay one currency only, use `charge.MaxAmount(tempo.OUSDAddress, "0.10", 6)`; combine policies with `charge.AllPolicies` and `charge.AllowChainIDs`. The policy runs after the client picks a Challenge, so to skip offers in other currencies or above a limit while choosing among several, also pass `client.WithMaxPayment(client.AssetLimit{...})`, in base units, to `client.New`. For a standard `*http.Client`, use `charge.NewHTTPClient(config)`.
 
 ## Examples
 

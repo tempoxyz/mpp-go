@@ -86,16 +86,16 @@ func TestNewMethodDefaultCurrencies(t *testing.T) {
 			want:        []string{ousdAddress, usdceAddress},
 		},
 		{
-			name:        "unknown chain keeps legacy single default",
+			name:        "unknown chain falls back to pathUSD alone",
 			config:      methodConfig{Intent: customIntent, ChainID: 999999},
 			wantChainID: 999999,
-			want:        []string{tempotx.AlphaUSDAddress.Hex()},
+			want:        []string{pathUSDAddress},
 		},
 		{
-			name:        "unrecognized rpc url without chain id keeps legacy single default",
+			name:        "unrecognized rpc url without chain id falls back to pathUSD alone",
 			config:      methodConfig{Intent: customIntent},
 			wantChainID: 0,
-			want:        []string{tempotx.AlphaUSDAddress.Hex()},
+			want:        []string{pathUSDAddress},
 		},
 		{
 			name:        "zero config offers mainnet defaults",
@@ -335,9 +335,8 @@ func TestDefaultFeePayerPoliciesUnchanged(t *testing.T) {
 		"0x20C0000000000000000000000000000000000000": want,
 		"0x20C0000000000000000000000000000000000001": want,
 		"0x20C000000000000000000000b9537d11c60E8b50": want,
+		"0x20c0000000000000000000006a37DA5C996874BE": want,
 	}, intent.feePayerPolicy)
-	_, ok := intent.feePayerPolicy[common.HexToAddress(ousdAddress).Hex()]
-	assert.False(t, ok, "OUSD must not be a default sponsored fee token")
 
 	raw := defaultFeePayerPolicies()
 	keys := make([]string, 0, len(raw))
@@ -348,6 +347,7 @@ func TestDefaultFeePayerPoliciesUnchanged(t *testing.T) {
 		"0x20c0000000000000000000000000000000000000",
 		"0x20C0000000000000000000000000000000000001",
 		"0x20C000000000000000000000b9537d11c60E8b50",
+		"0x20c0000000000000000000006a37DA5C996874BE",
 	}, keys)
 }
 

@@ -781,6 +781,11 @@ func ParseCredential(header string) (*Credential, error) {
 	if echo.Request == "" {
 		return nil, fmt.Errorf("mpp: credential challenge missing required field: request")
 	}
+	// realm is required, as in mppx: an empty realm is valid, but a missing
+	// or null one is not.
+	if realm, ok := challengeMap["realm"]; !ok || realm == nil {
+		return nil, fmt.Errorf("mpp: credential challenge missing required field: realm")
+	}
 
 	if opaqueRaw, ok := challengeMap["opaque"]; ok {
 		switch opaque := opaqueRaw.(type) {

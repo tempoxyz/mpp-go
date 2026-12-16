@@ -45,9 +45,14 @@ func backends(t *testing.T) []backend {
 		open: func(t *testing.T) (*sql.DB, string) {
 			t.Helper()
 			path := filepath.Join(t.TempDir(), "store.db")
-			db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)")
+			db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(10000)")
 			require.NoError(t, err)
 			t.Cleanup(func() { db.Close() })
+			// WAL mode persists for the file. Set it once before concurrent
+			// connections race to claim keys, not on every connection open.
+			var mode string
+			require.NoError(t, db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode))
+			require.Equal(t, "wal", mode)
 			return db, DefaultTable
 		},
 	}}

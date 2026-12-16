@@ -63,3 +63,21 @@ func TestAllowChainIDsAndAllPolicies(t *testing.T) {
 	require.ErrorIs(t, all(ctx, policyRequest("1", tempo.OUSDAddress, tempo.ChainIDModerato)), custom)
 	assert.NoError(t, AllPolicies()(ctx, tempo.ChargeRequest{}))
 }
+
+func TestFormatUnits(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		amount   int64
+		decimals int
+		want     string
+	}{
+		{500_000, 6, "0.5"},
+		{1, 6, "0.000001"},
+		{1_500_000, 6, "1.5"},
+		{2_000_000, 6, "2"},
+		{0, 6, "0"},
+		{123, 0, "123"},
+	} {
+		assert.Equal(t, tt.want, formatUnits(big.NewInt(tt.amount), tt.decimals), "%d with %d decimals", tt.amount, tt.decimals)
+	}
+}

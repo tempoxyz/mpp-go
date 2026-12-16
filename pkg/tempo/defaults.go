@@ -69,13 +69,15 @@ func IsKnownChainID(chainID int64) bool {
 	}
 }
 
-// DefaultCurrencyForChain returns the default stablecoin used for charges on a chain.
+// DefaultCurrencyForChain returns the default stablecoin used for charges on a
+// chain: USDC.e on mainnet and pathUSD elsewhere, matching mppx. The Moderato
+// faucet sends only pathUSD and OUSD.
 func DefaultCurrencyForChain(chainID int64) string {
 	switch chainID {
 	case tempotx.ChainIdMainnet:
 		return USDCEAddress
 	default:
-		return tempotx.AlphaUSDAddress.Hex()
+		return PathUSDAddress
 	}
 }
 

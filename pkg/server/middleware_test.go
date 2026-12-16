@@ -546,3 +546,52 @@ func TestWritePaymentResponseOmitsRetryChallengesForOutcomeUnknown(t *testing.T)
 	WritePaymentResponse(resp, mpp.ErrVerificationFailed("bad proof"), challenge)
 	assert.Len(t, resp.Header().Values(mpp.HeaderWWWAuthenticate), 1)
 }
+
+func TestChargeFunc(t *testing.T) {
+	payment := newTestServer(t, middlewareTestMethod{}, "api.example.com", "test-secret-key-minimum-32-byte-secret")
+	require.Panics(t, func() { payment.ChargeFunc("0.50", nil) })
+	calls := 0
+	handler := payment.ChargeFunc("0.50", func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		cred, receipt, ok := PaymentFromRequest(r)
+		require.True(t, ok)
+		require.Equal(t, "did:key:z6Mkrdemo", cred.Source)
+		require.Same(t, ReceiptFromContext(r.Context()), receipt)
+		w.WriteHeader(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://api.example.com/weather", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	require.Zero(t, calls)
+	require.Equal(t, http.StatusPaymentRequired, w.Code)
+	ch, err := mpp.ParseChallenge(w.Header().Get("WWW-Authenticate"))
+	require.NoError(t, err)
+	require.Equal(t, "0.50", ch.Request["amount"])
+	req.Header.Set("Authorization", mpptest.FormatCredential(&mpp.Credential{
+		Challenge: ch.ToEcho(), Source: "did:key:z6Mkrdemo", Payload: map[string]any{"type": "hash", "hash": "0xabc123"},
+	}))
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	require.Equal(t, 1, calls)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotEmpty(t, w.Header().Get("Payment-Receipt"))
+}
+
+func TestPaymentFromRequestMissing(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	for _, req := range []*http.Request{nil, r, r.WithContext(ContextWithPayment(r.Context(), nil, &mpp.Receipt{}))} {
+		cred, receipt, ok := PaymentFromRequest(req)
+		require.False(t, ok)
+		require.Nil(t, cred)
+		require.Nil(t, receipt)
+	}
+}
+
+func TestPaymentFromRequestWithoutReceipt(t *testing.T) {
+	want := &mpp.Credential{Source: "did:key:z6Mkrdemo"}
+	ctx := ContextWithPayment(t.Context(), want, nil)
+	cred, receipt, ok := PaymentFromRequest(httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil))
+	require.True(t, ok)
+	require.Same(t, want, cred)
+	require.Nil(t, receipt)
+}
