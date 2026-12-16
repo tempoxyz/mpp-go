@@ -1,7 +1,7 @@
 // Package storetest is the contract every store.Store implementation this
-// SDK ships runs: the base Store, values that expire (store.Put with a TTL),
-// store.AtomicStore's Update and the replay claim helpers store.TryClaim and
-// store.ReleaseClaim.
+// SDK ships runs: the base Store, values that expire (Put with
+// store.PutOptions.TTL), store.AtomicStore's Update and the replay claim
+// helpers store.TryClaim and store.ReleaseClaim.
 package storetest
 
 import (
@@ -24,7 +24,14 @@ import (
 type Store interface {
 	store.AtomicStore
 	store.ExpiringStore
-	store.ExpiringPutStore
+	store.Claimer
+	store.ClaimReleaser
+}
+
+// update runs s.Update, dropping its result.
+func update(ctx context.Context, s store.AtomicStore, key string, fn store.UpdateFunc) error {
+	_, err := s.Update(ctx, key, fn)
+	return err
 }
 
 // Elapse lets d pass for a store's expiries: it sleeps, and fast-forwards a
@@ -100,26 +107,26 @@ func RunStore(t *testing.T, open Open[Store]) {
 	})
 }
 
-// RunExpiring tests values that expire: store.Put with a TTL and PutUntil.
+// RunExpiring tests values that expire: Put with store.PutOptions.TTL.
 func RunExpiring(t *testing.T, open Open[Store]) {
 	t.Helper()
 	ctx := context.Background()
 
 	t.Run("a value expires", func(t *testing.T) {
 		s, elapse := open(t)
-		require.NoError(t, store.Put(ctx, s, "live", "v", store.PutOptions{TTL: time.Hour}))
+		require.NoError(t, s.Put(ctx, "live", "v", store.PutOptions{TTL: time.Hour}))
 		value, ok, err := s.Get(ctx, "live")
 		require.NoError(t, err)
 		assert.True(t, ok)
 		assert.Equal(t, "v", value, "a value reads back until it expires")
 
-		require.NoError(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: ttl}))
+		require.NoError(t, s.Put(ctx, "k", "v", store.PutOptions{TTL: ttl}))
 		elapse(elapsed)
 		_, ok, err = s.Get(ctx, "k")
 		require.NoError(t, err)
 		assert.False(t, ok, "reads return missing once the value expires")
 		var present bool
-		require.NoError(t, s.Update(ctx, "k", func(_ string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, s, "k", func(_ string, ok bool) (store.Change, error) {
 			present = ok
 			return store.Change{}, nil
 		}))
@@ -131,10 +138,10 @@ func RunExpiring(t *testing.T, open Open[Store]) {
 
 	t.Run("a later put replaces the expiry", func(t *testing.T) {
 		s, elapse := open(t)
-		require.NoError(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: ttl}))
+		require.NoError(t, s.Put(ctx, "k", "v", store.PutOptions{TTL: ttl}))
 		require.NoError(t, s.Put(ctx, "k", "kept"))
-		require.NoError(t, store.Put(ctx, s, "other", "v", store.PutOptions{TTL: ttl}))
-		require.NoError(t, store.Put(ctx, s, "other", "kept", store.PutOptions{}))
+		require.NoError(t, s.Put(ctx, "other", "v", store.PutOptions{TTL: ttl}))
+		require.NoError(t, s.Put(ctx, "other", "kept", store.PutOptions{}))
 		elapse(elapsed)
 		for _, key := range []string{"k", "other"} {
 			value, ok, err := s.Get(ctx, key)
@@ -146,8 +153,8 @@ func RunExpiring(t *testing.T, open Open[Store]) {
 
 	t.Run("a later update replaces the expiry", func(t *testing.T) {
 		s, elapse := open(t)
-		require.NoError(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: ttl}))
-		require.NoError(t, s.Update(ctx, "k", func(string, bool) (store.Change, error) {
+		require.NoError(t, s.Put(ctx, "k", "v", store.PutOptions{TTL: ttl}))
+		require.NoError(t, update(ctx, s, "k", func(string, bool) (store.Change, error) {
 			return store.Change{Op: store.ChangeSet, Value: "kept"}, nil
 		}))
 		elapse(elapsed)
@@ -160,17 +167,18 @@ func RunExpiring(t *testing.T, open Open[Store]) {
 	t.Run("a put with a ttl replaces a value that never expires", func(t *testing.T) {
 		s, elapse := open(t)
 		require.NoError(t, s.Put(ctx, "k", "v"))
-		require.NoError(t, store.Put(ctx, s, "k", "short", store.PutOptions{TTL: ttl}))
+		require.NoError(t, s.Put(ctx, "k", "short", store.PutOptions{TTL: ttl}))
 		elapse(elapsed)
 		_, ok, err := s.Get(ctx, "k")
 		require.NoError(t, err)
 		assert.False(t, ok)
 	})
 
-	t.Run("an expiry that is not in the future stores nothing", func(t *testing.T) {
+	t.Run("a negative ttl or extra options store nothing", func(t *testing.T) {
 		s, _ := open(t)
-		require.Error(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: -time.Second}))
-		require.Error(t, s.PutUntil(ctx, "k", "v", time.Now().Add(-time.Second)))
+		require.Error(t, s.Put(ctx, "k", "v", store.PutOptions{TTL: -time.Second}))
+		require.Error(t, s.Put(ctx, "k", "v", store.PutOptions{TTL: time.Hour}, store.PutOptions{TTL: time.Hour}),
+			"more than one PutOptions is an error")
 		_, ok, err := s.Get(ctx, "k")
 		require.NoError(t, err)
 		assert.False(t, ok)
@@ -194,11 +202,11 @@ func RunAtomicStore(t *testing.T, open func(t *testing.T) store.AtomicStore) {
 			}
 		}
 
-		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, s, "k", func(current string, ok bool) (store.Change, error) {
 			record(current, ok)
 			return store.Change{Op: store.ChangeSet, Value: "first"}, nil
 		}))
-		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, s, "k", func(current string, ok bool) (store.Change, error) {
 			record(current, ok)
 			return store.Change{}, nil
 		}))
@@ -207,7 +215,7 @@ func RunAtomicStore(t *testing.T, open func(t *testing.T) store.AtomicStore) {
 		assert.True(t, ok)
 		assert.Equal(t, "first", value, "a noop leaves the value")
 
-		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, s, "k", func(current string, ok bool) (store.Change, error) {
 			record(current, ok)
 			return store.Change{Op: store.ChangeDelete}, nil
 		}))
@@ -215,18 +223,46 @@ func RunAtomicStore(t *testing.T, open func(t *testing.T) store.AtomicStore) {
 		require.NoError(t, err)
 		assert.False(t, ok, "a delete removes the key")
 
-		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, s, "k", func(current string, ok bool) (store.Change, error) {
 			record(current, ok)
 			return store.Change{Op: store.ChangeDelete}, nil
 		}))
 		assert.Equal(t, []string{"<missing>", "first", "first", "<missing>"}, seen)
 	})
 
+	t.Run("update returns the committed change's result", func(t *testing.T) {
+		s := open(t)
+		result, err := s.Update(ctx, "k", func(string, bool) (store.Change, error) {
+			return store.Change{Op: store.ChangeSet, Value: "v", Result: "set"}, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "set", result)
+		result, err = s.Update(ctx, "k", func(string, bool) (store.Change, error) {
+			return store.Change{Result: 7}, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 7, result, "a noop returns its result")
+		deleted, err := store.Update[bool](ctx, s, "k", func(_ string, ok bool) (store.Change, error) {
+			return store.Change{Op: store.ChangeDelete, Result: ok}, nil
+		})
+		require.NoError(t, err)
+		assert.True(t, deleted, "store.Update returns a typed result")
+		missing, err := store.Update[string](ctx, s, "k", func(string, bool) (store.Change, error) {
+			return store.Change{}, nil
+		})
+		require.NoError(t, err)
+		assert.Empty(t, missing, "a nil result is the zero value")
+		_, err = store.Update[string](ctx, s, "k", func(string, bool) (store.Change, error) {
+			return store.Change{Result: 1}, nil
+		})
+		require.Error(t, err, "a result of another type is an error")
+	})
+
 	t.Run("an empty value is present", func(t *testing.T) {
 		s := open(t)
 		require.NoError(t, s.Put(ctx, "k", ""))
 		var present bool
-		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, s, "k", func(current string, ok bool) (store.Change, error) {
 			present = ok
 			return store.Change{Op: store.ChangeSet, Value: "next"}, nil
 		}))
@@ -240,7 +276,7 @@ func RunAtomicStore(t *testing.T, open func(t *testing.T) store.AtomicStore) {
 		s := open(t)
 		require.NoError(t, s.Put(ctx, "k", "kept"))
 		refused := errors.New("refused")
-		err := s.Update(ctx, "k", func(string, bool) (store.Change, error) {
+		err := update(ctx, s, "k", func(string, bool) (store.Change, error) {
 			return store.Change{Op: store.ChangeDelete}, refused
 		})
 		require.ErrorIs(t, err, refused)
@@ -252,7 +288,7 @@ func RunAtomicStore(t *testing.T, open func(t *testing.T) store.AtomicStore) {
 
 	t.Run("an unknown op is an error", func(t *testing.T) {
 		s := open(t)
-		err := s.Update(ctx, "k", func(string, bool) (store.Change, error) {
+		err := update(ctx, s, "k", func(string, bool) (store.Change, error) {
 			return store.Change{Op: store.ChangeOp(99), Value: "x"}, nil
 		})
 		require.Error(t, err)
@@ -271,7 +307,7 @@ func RunAtomicStore(t *testing.T, open func(t *testing.T) store.AtomicStore) {
 			go func() {
 				defer wg.Done()
 				for range increments {
-					errs <- s.Update(ctx, "counter", func(current string, ok bool) (store.Change, error) {
+					errs <- update(ctx, s, "counter", func(current string, ok bool) (store.Change, error) {
 						n := 0
 						if ok {
 							var err error
@@ -308,7 +344,7 @@ func RunAtomicStore(t *testing.T, open func(t *testing.T) store.AtomicStore) {
 			go func() {
 				defer wg.Done()
 				var won bool
-				err := s.Update(ctx, "claim", func(_ string, ok bool) (store.Change, error) {
+				err := update(ctx, s, "claim", func(_ string, ok bool) (store.Change, error) {
 					won = !ok
 					if ok {
 						return store.Change{}, nil
@@ -335,18 +371,18 @@ func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
 
 	t.Run("first claim wins until it expires", func(t *testing.T) {
 		s, elapse := open(t)
-		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(-time.Second), "")
+		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(-time.Second))
 		require.NoError(t, err)
 		assert.False(t, claimed, "an expiry that has passed never claims")
 		_, ok, err := s.Get(ctx, "k")
 		require.NoError(t, err)
 		assert.False(t, ok, "and stores nothing")
 
-		expires := time.Now().Add(time.Hour)
-		claimed, err = store.TryClaim(ctx, s, "k", expires, "")
+		expires := time.Now().Add(time.Hour).Truncate(time.Millisecond)
+		claimed, err = store.TryClaim(ctx, s, "k", expires)
 		require.NoError(t, err)
 		assert.True(t, claimed)
-		claimed, err = store.TryClaim(ctx, s, "k", time.Now().Add(2*time.Hour), "")
+		claimed, err = store.TryClaim(ctx, s, "k", time.Now().Add(2*time.Hour))
 		require.NoError(t, err)
 		assert.False(t, claimed, "an unexpired claim blocks another")
 
@@ -354,13 +390,13 @@ func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		assert.JSONEq(t, `{"expires":`+strconv.FormatInt(expires.UnixMilli(), 10)+`,"type":"mppx:replay"}`, value,
-			"the claim is mppx's ReplayMarker")
+			"an unowned claim is mppx's ReplayMarker without an owner")
 
-		claimed, err = store.TryClaim(ctx, s, "short", time.Now().Add(ttl), "")
+		claimed, err = store.TryClaim(ctx, s, "short", time.Now().Add(ttl))
 		require.NoError(t, err)
 		require.True(t, claimed)
 		elapse(elapsed)
-		claimed, err = store.TryClaim(ctx, s, "short", time.Now().Add(time.Hour), "")
+		claimed, err = store.TryClaim(ctx, s, "short", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		assert.True(t, claimed, "an expired claim can be claimed again")
 	})
@@ -368,12 +404,41 @@ func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
 	t.Run("another value blocks a claim", func(t *testing.T) {
 		s, _ := open(t)
 		require.NoError(t, s.Put(ctx, "k", "value"))
-		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour), "")
+		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		assert.False(t, claimed)
 		value, _, err := s.Get(ctx, "k")
 		require.NoError(t, err)
 		assert.Equal(t, "value", value)
+	})
+
+	t.Run("a lapsed marker stored without an expiry is unclaimed", func(t *testing.T) {
+		// mppx's update fallback, and an Update-only store, leave a claim in
+		// place after it lapses, with no backend expiry.
+		s, _ := open(t)
+		require.NoError(t, update(ctx, s, "k", func(string, bool) (store.Change, error) {
+			return store.Change{Op: store.ChangeSet, Value: `{"expires":1,"owner":"a","type":"mppx:replay"}`}, nil
+		}))
+		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		assert.True(t, claimed)
+
+		require.NoError(t, s.Put(ctx, "put", `{"expires":1,"type":"mppx:replay"}`))
+		claimed, err = store.TryClaim(ctx, s, "put", time.Now().Add(time.Hour), "b")
+		require.NoError(t, err)
+		assert.True(t, claimed)
+	})
+
+	t.Run("a live mppx marker blocks a claim and its owner releases it", func(t *testing.T) {
+		s, _ := open(t)
+		require.NoError(t, s.Put(ctx, "k", `{"expires":9e15,"owner":"a","type":"mppx:replay"}`))
+		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		assert.False(t, claimed)
+		require.NoError(t, store.ReleaseClaim(ctx, s, "k", "a"))
+		_, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok)
 	})
 
 	t.Run("concurrent first claims have one winner", func(t *testing.T) {
@@ -404,7 +469,7 @@ func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
 
 	t.Run("only the owner releases a claim", func(t *testing.T) {
 		s, _ := open(t)
-		expires := time.Now().Add(time.Hour)
+		expires := time.Now().Add(time.Hour).Truncate(time.Millisecond)
 		claimed, err := store.TryClaim(ctx, s, "k", expires, "a")
 		require.NoError(t, err)
 		require.True(t, claimed)
@@ -412,7 +477,8 @@ func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
 		require.NoError(t, err)
 		var marker store.ReplayMarker
 		require.NoError(t, json.Unmarshal([]byte(value), &marker))
-		assert.Equal(t, store.ReplayMarker{Expires: expires.UnixMilli(), Owner: "a", Type: store.ReplayMarkerType}, marker)
+		owner := "a"
+		assert.Equal(t, store.ReplayMarker{Expires: expires.UnixMilli(), Owner: &owner, Type: store.ReplayMarkerType}, marker)
 
 		require.NoError(t, store.ReleaseClaim(ctx, s, "k", "b"))
 		claimed, err = store.TryClaim(ctx, s, "k", expires, "b")
@@ -425,9 +491,33 @@ func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
 		assert.True(t, claimed, "the owner's release frees the key")
 	})
 
+	t.Run("an empty owner is an owner", func(t *testing.T) {
+		s, _ := open(t)
+		expires := time.Now().Add(time.Hour).Truncate(time.Millisecond)
+		claimed, err := store.TryClaim(ctx, s, "owned", expires, "")
+		require.NoError(t, err)
+		require.True(t, claimed)
+		value, _, err := s.Get(ctx, "owned")
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"expires":`+strconv.FormatInt(expires.UnixMilli(), 10)+`,"owner":"","type":"mppx:replay"}`, value)
+
+		claimed, err = store.TryClaim(ctx, s, "unowned", expires)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		require.NoError(t, store.ReleaseClaim(ctx, s, "unowned", ""))
+		_, ok, err := s.Get(ctx, "unowned")
+		require.NoError(t, err)
+		assert.True(t, ok, "an empty owner does not release an unowned claim")
+
+		require.NoError(t, store.ReleaseClaim(ctx, s, "owned", ""))
+		_, ok, err = s.Get(ctx, "owned")
+		require.NoError(t, err)
+		assert.False(t, ok, "the empty owner releases its claim")
+	})
+
 	t.Run("release leaves unowned claims and other values", func(t *testing.T) {
 		s, _ := open(t)
-		claimed, err := store.TryClaim(ctx, s, "unowned", time.Now().Add(time.Hour), "")
+		claimed, err := store.TryClaim(ctx, s, "unowned", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		require.True(t, claimed)
 		require.NoError(t, store.ReleaseClaim(ctx, s, "unowned", "a"))
@@ -442,6 +532,14 @@ func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
 		assert.True(t, ok)
 
 		require.NoError(t, store.ReleaseClaim(ctx, s, "missing", "a"))
-		require.ErrorIs(t, store.ReleaseClaim(ctx, s, "unowned", ""), store.ErrClaimOwnerRequired)
+	})
+
+	t.Run("more than one owner is an error", func(t *testing.T) {
+		s, _ := open(t)
+		_, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour), "a", "b")
+		require.Error(t, err)
+		_, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok)
 	})
 }

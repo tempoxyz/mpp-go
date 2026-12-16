@@ -1,14 +1,15 @@
 // Package sqlstore provides a SQL-backed store.Store (the key-value store every
 // payment method shares, and the Tempo charge verifier's replay store) with
 // every optional interface of package store (store.ExpiringStore,
-// store.ExpiringPutStore and store.AtomicStore) on database/sql, for
+// store.AtomicStore, store.Claimer and store.ClaimReleaser) on database/sql, for
 // Postgres and SQLite 3.35 or later. It lives in its own package and imports no
 // driver: pass a database opened with the driver of your choice.
 //
 // Values live in one table (mppx_store by default, as in mppx's Store.sql) with
 // the columns key TEXT PRIMARY KEY, value TEXT NOT NULL and expires DOUBLE
 // PRECISION (milliseconds since the Unix epoch, or NULL for entries that never
-// expire). Every write is a single statement, so the store needs no
+// expire). As in mppx, expires mirrors a store.ReplayMarker's own expiry, so a
+// claim needs no JSON in SQL. Every write is a single statement, so the store needs no
 // transactions and stays atomic across processes sharing the database; Update
 // commits with a compare-and-swap statement, as mppx's Store.sql does.
 package sqlstore
@@ -67,20 +68,31 @@ type Options struct {
 	// between processes sharing the table. DefaultPurgeGrace when zero; New
 	// rejects a negative value.
 	PurgeGrace time.Duration
+	// MaxAttempts is how many compare-and-swap attempts Update makes before
+	// it fails with a *store.UpdateConflictError, mppx's sql maxAttempts.
+	// store.DefaultUpdateMaxAttempts (32) when zero; New rejects a negative
+	// value.
+	MaxAttempts int
 }
+
+// updateLabel names the store in an *store.UpdateConflictError, as mppx's
+// Store.sql does.
+const updateLabel = "SQL store"
 
 // tableName matches a table name, optionally schema-qualified, that is safe
 // to interpolate into SQL.
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
 
-// Store implements store.Store, store.ExpiringStore, store.ExpiringPutStore
-// and store.AtomicStore (and so tempo.Store) with SQL statements.
+// Store implements store.Store, store.ExpiringStore, store.AtomicStore,
+// store.Claimer and store.ClaimReleaser (and so tempo.Store) with SQL
+// statements.
 type Store struct {
-	db      DB
-	dialect Dialect
-	table   string
-	create  bool
-	grace   time.Duration
+	db       DB
+	dialect  Dialect
+	table    string
+	create   bool
+	grace    time.Duration
+	attempts int
 
 	// sem guards table creation: a one-slot semaphore rather than a mutex, so a
 	// caller whose context ends stops waiting for another caller's CREATE TABLE.
@@ -117,8 +129,25 @@ func New(db DB, dialect Dialect, options Options) (*Store, error) {
 	if grace == 0 {
 		grace = DefaultPurgeGrace
 	}
-	return &Store{db: db, dialect: dialect, table: table, create: !options.SkipCreateTable, grace: grace, sem: make(chan struct{}, 1)}, nil
+	attempts := options.MaxAttempts
+	if attempts < 0 {
+		return nil, fmt.Errorf("sqlstore: negative MaxAttempts %d", attempts)
+	}
+	if attempts == 0 {
+		attempts = store.DefaultUpdateMaxAttempts
+	}
+	return &Store{
+		db: db, dialect: dialect, table: table, create: !options.SkipCreateTable, grace: grace, attempts: attempts,
+		sem: make(chan struct{}, 1),
+	}, nil
 }
+
+var (
+	_ store.ExpiringStore = (*Store)(nil)
+	_ store.AtomicStore   = (*Store)(nil)
+	_ store.Claimer       = (*Store)(nil)
+	_ store.ClaimReleaser = (*Store)(nil)
+)
 
 // Get loads a replay-protection value. An entry whose expiry has passed is
 // reported as missing.
@@ -133,33 +162,37 @@ func (s *Store) Get(ctx context.Context, key string) (string, bool, error) {
 	return value, true, nil
 }
 
-// Put stores a replay-protection value, replacing any existing entry and its
-// expiry.
-func (s *Store) Put(ctx context.Context, key, value string) error {
+// Put stores a value, replacing any existing entry and its expiry, mppx's
+// put on Store.sql: one INSERT ... ON CONFLICT DO UPDATE that writes the
+// expires column, so Get reports the value missing and PurgeExpired removes
+// it once it has expired. The expiry is store.PutOptions.TTL from now, or for
+// a value without a TTL the expiry of a store.ReplayMarker (NULL, never, for
+// any other value), as in mppx. It stores nothing for a negative TTL. Expiry
+// is measured with this process's clock.
+func (s *Store) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
+	expiresAt, expires, err := store.PutExpiry(time.Now(), options)
+	if err != nil {
+		return err
+	}
+	expiresArg := expiresOf(value)
+	if expires {
+		expiresArg = millis(expiresAt)
+	}
 	if err := s.ensureTable(ctx); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, s.prepare("INSERT INTO "+s.table+" (key, value, expires) VALUES (?, ?, NULL) "+
-		"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = NULL"), key, value)
+	_, err = s.db.ExecContext(ctx, s.prepare("INSERT INTO "+s.table+" (key, value, expires) VALUES (?, ?, ?) "+
+		"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires"), key, value, expiresArg)
 	return err
 }
 
-// PutUntil stores a value, replacing any existing entry and its expiry, and
-// keeps it until expiresAt in the expires column, so Get reports it missing
-// and PurgeExpired removes it once it has expired. It returns an error,
-// storing nothing, when expiresAt is not in the future. It is mppx's put with
-// ttlMs; call it through store.Put with store.PutOptions.TTL. Expiry is
-// measured with this process's clock.
-func (s *Store) PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error {
-	if !expiresAt.After(time.Now()) {
-		return errors.New("sqlstore: PutUntil expiry must be in the future")
+// expiresOf is the expires column of value written without a TTL, mppx's
+// expiresOf: a store.ReplayMarker's expiry, or NULL.
+func expiresOf(value string) any {
+	if expiresAt, ok := store.MarkerExpiry(value); ok {
+		return millis(expiresAt)
 	}
-	if err := s.ensureTable(ctx); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, s.prepare("INSERT INTO "+s.table+" (key, value, expires) VALUES (?, ?, ?) "+
-		"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires"), key, value, millis(expiresAt))
-	return err
+	return nil
 }
 
 // PutIfAbsent stores a replay-protection value only when the key is unused or
@@ -178,14 +211,39 @@ func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expires
 	if !expiresAt.After(time.Now()) {
 		return false, nil
 	}
-	expires := millis(expiresAt)
-	claimed, err := s.claim(ctx, key, value, &expires)
+	claimed, err := s.claim(ctx, key, value, millis(expiresAt))
 	// The claim's own expiry may have passed while the statement ran.
 	return claimed && expiresAt.After(time.Now()), err
 }
 
-// Update atomically applies the Change fn computes from key's current value,
-// mppx's AtomicStore.update on Store.sql. It reads key's value and expiry as
+// TryClaim records the store.ReplayMarker for expires and owner at key in one
+// statement, mppx's tryClaim on Store.sql; call it through store.TryClaim. The
+// INSERT ... ON CONFLICT DO UPDATE ... WHERE inserts the marker, or replaces
+// an entry whose expires has passed (an expired value or a lapsed marker,
+// whose expiry the expires column mirrors), so concurrent claims have exactly
+// one winner. It returns false, storing nothing, when expires is not in the
+// future.
+func (s *Store) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
+	if !expires.After(time.Now()) {
+		return false, nil
+	}
+	marker, err := store.NewReplayMarker(expires, owner...)
+	if err != nil {
+		return false, err
+	}
+	return s.PutIfAbsentUntil(ctx, key, marker, expires)
+}
+
+// ReleaseClaim deletes key only while it holds a store.ReplayMarker whose
+// owner is owner, mppx's releaseClaim on Store.sql (a read, then a DELETE
+// matching the value it read); call it through store.ReleaseClaim.
+func (s *Store) ReleaseClaim(ctx context.Context, key, owner string) error {
+	_, err := s.Update(ctx, key, store.ReleaseUpdate(owner))
+	return err
+}
+
+// Update atomically applies the Change fn computes from key's current value
+// and returns its Result, mppx's AtomicStore.update on Store.sql. It reads key's value and expiry as
 // Get does and commits with one compare-and-swap statement: an UPDATE or
 // DELETE that matches only the row it read (the same value and the same
 // expires), or, for a key that was missing or expired, the same INSERT ...
@@ -193,14 +251,16 @@ func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expires
 // statement delayed past the entry's expiry still applies only if no other
 // writer touched the row since the read, so it never overwrites a claim made
 // after the entry expired. When another writer changed key in between, it
-// calls fn again on the new value, up to store.DefaultUpdateMaxAttempts
-// times, and then fails with an error wrapping store.ErrUpdateConflict.
-// ChangeSet writes a value that never expires, as Put does. It needs no
+// calls fn again on the new value after a jittered backoff, up to
+// Options.MaxAttempts times (store.DefaultUpdateMaxAttempts by default), and
+// then fails with a *store.UpdateConflictError. ChangeSet writes the value as
+// Put without a TTL does: it never expires, unless it is a
+// store.ReplayMarker, whose expiry the expires column mirrors. It needs no
 // transaction and works on Postgres and SQLite alike.
-func (s *Store) Update(ctx context.Context, key string, fn store.UpdateFunc) error {
+func (s *Store) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
 	// The expiry the last read returned; storecas calls read and swap in turn.
 	var expires sql.NullFloat64
-	return storecas.Update(ctx, "sqlstore", key, store.DefaultUpdateMaxAttempts,
+	return storecas.Update(ctx, updateLabel, key, s.attempts,
 		func(ctx context.Context) (string, bool, error) {
 			value, found, readExpires, err := s.read(ctx, key)
 			expires = readExpires
@@ -242,7 +302,7 @@ func (s *Store) swap(ctx context.Context, key, current string, expires sql.NullF
 			// purged or replaced.
 			return true, nil
 		}
-		return s.claim(ctx, key, change.Value, nil)
+		return s.claim(ctx, key, change.Value, expiresOf(change.Value))
 	}
 	if err := s.ensureTable(ctx); err != nil {
 		return false, err
@@ -260,8 +320,8 @@ func (s *Store) swap(ctx context.Context, key, current string, expires sql.NullF
 	if change.Op == store.ChangeDelete {
 		res, err = s.db.ExecContext(ctx, s.prepare("DELETE FROM "+s.table+match), args...)
 	} else {
-		res, err = s.db.ExecContext(ctx, s.prepare("UPDATE "+s.table+" SET value = ?, expires = NULL"+match),
-			append([]any{change.Value}, args...)...)
+		res, err = s.db.ExecContext(ctx, s.prepare("UPDATE "+s.table+" SET value = ?, expires = ?"+match),
+			append([]any{change.Value, expiresOf(change.Value)}, args...)...)
 	}
 	if err != nil {
 		return false, err
@@ -305,18 +365,15 @@ func (s *Store) PurgeExpired(ctx context.Context) (int64, error) {
 }
 
 // claim inserts key, or replaces an entry whose expiry has passed, in one
-// statement, and reports whether it wrote. A nil expires never expires.
-func (s *Store) claim(ctx context.Context, key, value string, expires *float64) (bool, error) {
-	var expiresArg any
-	if expires != nil {
-		expiresArg = *expires
-	}
+// statement, and reports whether it wrote. expires is the expires column: a
+// float64 of Unix milliseconds, or nil for an entry that never expires.
+func (s *Store) claim(ctx context.Context, key, value string, expires any) (bool, error) {
 	var returned string
 	return s.queryRow(ctx, &returned,
 		"INSERT INTO "+s.table+" AS existing (key, value, expires) VALUES (?, ?, ?) "+
 			"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires "+
 			"WHERE existing.expires IS NOT NULL AND existing.expires <= ? RETURNING key",
-		key, value, expiresArg, millis(time.Now()))
+		key, value, expires, millis(time.Now()))
 }
 
 // queryRow runs a statement returning at most one single-column row into dest

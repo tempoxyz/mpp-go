@@ -37,7 +37,7 @@ func TestStoreUpdateExpiry(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, st *Store, _ *sql.DB, _ string) {
 		insertExpired(t, st, "k", "lapsed")
 		var present bool
-		require.NoError(t, st.Update(ctx, "k", func(_ string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, st, "k", func(_ string, ok bool) (store.Change, error) {
 			present = ok
 			return store.Change{Op: store.ChangeSet, Value: "fresh"}, nil
 		}))
@@ -51,7 +51,7 @@ func TestStoreUpdateExpiry(t *testing.T) {
 		ok, err = st.PutIfAbsentUntil(ctx, "live", "claim", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		require.True(t, ok)
-		require.NoError(t, st.Update(ctx, "live", func(current string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, st, "live", func(current string, ok bool) (store.Change, error) {
 			assert.True(t, ok)
 			assert.Equal(t, "claim", current)
 			return store.Change{Op: store.ChangeSet, Value: "kept"}, nil
@@ -63,7 +63,7 @@ func TestStoreUpdateExpiry(t *testing.T) {
 
 		// A delete of an expired entry deletes nothing live.
 		insertExpired(t, st, "gone", "lapsed")
-		require.NoError(t, st.Update(ctx, "gone", func(_ string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, st, "gone", func(_ string, ok bool) (store.Change, error) {
 			assert.False(t, ok)
 			return store.Change{Op: store.ChangeDelete}, nil
 		}))
@@ -79,13 +79,15 @@ func TestStoreUpdateConflict(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, st *Store, _ *sql.DB, _ string) {
 		require.NoError(t, st.Put(ctx, "k", "0"))
 		calls := 0
-		err := st.Update(ctx, "k", func(string, bool) (store.Change, error) {
+		_, err := st.Update(ctx, "k", func(string, bool) (store.Change, error) {
 			calls++
 			// Another writer changes the key before every commit.
 			require.NoError(t, st.Put(ctx, "k", strconv.Itoa(calls)))
 			return store.Change{Op: store.ChangeDelete}, nil
 		})
-		require.ErrorIs(t, err, store.ErrUpdateConflict)
+		var conflict *store.UpdateConflictError
+		require.ErrorAs(t, err, &conflict)
+		assert.EqualError(t, err, `SQL store update of "k" conflicted 32 times.`, "mppx's message")
 		assert.Equal(t, store.DefaultUpdateMaxAttempts, calls)
 		value, ok, err := st.Get(ctx, "k")
 		require.NoError(t, err)
@@ -102,7 +104,7 @@ func TestStoreUpdateMatchesTheExpiryItRead(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		calls := 0
-		require.NoError(t, st.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+		require.NoError(t, update(ctx, st, "k", func(current string, ok bool) (store.Change, error) {
 			calls++
 			if calls == 1 {
 				// Another writer replaces the entry with the same value and a
@@ -120,16 +122,67 @@ func TestStoreUpdateMatchesTheExpiryItRead(t *testing.T) {
 	})
 }
 
-func TestStorePutUntilWritesExpires(t *testing.T) {
+// update runs s.Update, dropping its result.
+func update(ctx context.Context, s store.AtomicStore, key string, fn store.UpdateFunc) error {
+	_, err := s.Update(ctx, key, fn)
+	return err
+}
+
+// expiresColumn reads key's expires column.
+func expiresColumn(t *testing.T, st *Store, key string) sql.NullFloat64 {
+	t.Helper()
+	var expires sql.NullFloat64
+	require.NoError(t, st.db.QueryRowContext(context.Background(),
+		st.prepare("SELECT expires FROM "+st.table+" WHERE key = ?"), key).Scan(&expires))
+	return expires
+}
+
+func TestStorePutWithTTLWritesExpires(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	forEachBackend(t, func(t *testing.T, st *Store, _ *sql.DB, _ string) {
 		expiresAt := time.Now().Add(time.Hour)
-		require.NoError(t, store.Put(ctx, st, "k", "v", store.PutOptions{TTL: time.Hour}))
-		var expires sql.NullFloat64
-		require.NoError(t, st.db.QueryRowContext(ctx,
-			st.prepare("SELECT expires FROM "+st.table+" WHERE key = ?"), "k").Scan(&expires))
+		require.NoError(t, st.Put(ctx, "k", "v", store.PutOptions{TTL: time.Hour}))
+		expires := expiresColumn(t, st, "k")
 		require.True(t, expires.Valid)
 		assert.InDelta(t, millis(expiresAt), expires.Float64, float64(time.Minute.Milliseconds()))
 	})
+}
+
+func TestStoreExpiresMirrorsReplayMarkers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	forEachBackend(t, func(t *testing.T, st *Store, _ *sql.DB, _ string) {
+		const marker = `{"expires":9000000000000,"type":"mppx:replay"}`
+		require.NoError(t, st.Put(ctx, "put", marker))
+		assert.Equal(t, sql.NullFloat64{Float64: 9e12, Valid: true}, expiresColumn(t, st, "put"), "Put mirrors a marker's expiry, as mppx's expiresOf")
+		require.NoError(t, update(ctx, st, "update", func(string, bool) (store.Change, error) {
+			return store.Change{Op: store.ChangeSet, Value: marker}, nil
+		}))
+		assert.Equal(t, sql.NullFloat64{Float64: 9e12, Valid: true}, expiresColumn(t, st, "update"), "so does Update")
+		require.NoError(t, st.Put(ctx, "ttl", marker, store.PutOptions{TTL: time.Hour}))
+		assert.Less(t, expiresColumn(t, st, "ttl").Float64, 9e12, "a TTL wins over the marker's expiry")
+		require.NoError(t, st.Put(ctx, "put", "plain"))
+		assert.False(t, expiresColumn(t, st, "put").Valid, "any other value never expires")
+	})
+}
+
+func TestStoreMaxAttempts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, b := range backends(t) {
+		t.Run(b.name, func(t *testing.T) {
+			db, table := b.open(t)
+			st, err := New(db, b.dialect, Options{Table: table, MaxAttempts: 3})
+			require.NoError(t, err)
+			calls := 0
+			_, err = st.Update(ctx, "k", func(string, bool) (store.Change, error) {
+				calls++
+				require.NoError(t, st.Put(ctx, "k", strconv.Itoa(calls)))
+				return store.Change{Op: store.ChangeSet, Value: "mine"}, nil
+			})
+			assert.EqualError(t, err, `SQL store update of "k" conflicted 3 times.`)
+			assert.Equal(t, 3, calls)
+		})
+	}
 }

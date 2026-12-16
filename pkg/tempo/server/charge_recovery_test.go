@@ -19,6 +19,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/zone"
 )
 
 const recoverySecret = "test-secret-key-minimum-32-byte-secret"
@@ -256,6 +257,29 @@ func TestChargeRecovery_ChallengeWithoutNonceNotRecovered(t *testing.T) {
 
 	err := s.rejected(t, http.MethodGet, "/paid", "", credential)
 	assert.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+}
+
+func TestSaveSettledExpiresWithTheRedemptionWindow(t *testing.T) {
+	ctx := context.Background()
+	recording := newRecordingStore()
+	intent, err := NewIntent(IntentConfig{Store: recording})
+	require.NoError(t, err)
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+	require.Len(t, recording.putOptions, 1)
+	require.Len(t, recording.putOptions[0], 1)
+	assert.InDelta(t, (time.Minute + zone.RedemptionGrace).Seconds(), recording.putOptions[0][0].TTL.Seconds(), 5,
+		"the record is put with a TTL ending at the redemption window, as mppx's put with ttlMs")
+
+	lapsed := *credential
+	lapsed.Challenge.ID = "lapsed"
+	lapsed.Challenge.Expires = time.Now().Add(-zone.RedemptionGrace - time.Minute).UTC().Format(time.RFC3339)
+	intent.saveSettled(ctx, &lapsed, request, mpp.Success(tempo.MethodName, testReceiptHash))
+	assert.Len(t, recording.putOptions, 1, "a record past its window is not written")
 }
 
 func TestTakeSettledPaymentChecksChallengeAndRequest(t *testing.T) {

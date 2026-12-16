@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -19,22 +20,35 @@ func TestMemoryStoreContract(t *testing.T) {
 	})
 }
 
-// atomicOnly hides every method but store.AtomicStore's, so TryClaim falls
-// back to Update, as it does for a custom store without PutIfAbsentUntil.
+// atomicOnly hides every method but store.AtomicStore's, so TryClaim and
+// ReleaseClaim fall back to Update, as they do for a custom store without
+// TryClaim and ReleaseClaim methods.
 type atomicOnly struct{ s store.AtomicStore }
 
 func (a atomicOnly) Get(ctx context.Context, key string) (string, bool, error) {
 	return a.s.Get(ctx, key)
 }
-func (a atomicOnly) Put(ctx context.Context, key, value string) error {
-	return a.s.Put(ctx, key, value)
+func (a atomicOnly) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
+	return a.s.Put(ctx, key, value, options...)
 }
 func (a atomicOnly) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
 	return a.s.PutIfAbsent(ctx, key, value)
 }
 func (a atomicOnly) Delete(ctx context.Context, key string) error { return a.s.Delete(ctx, key) }
-func (a atomicOnly) Update(ctx context.Context, key string, fn store.UpdateFunc) error {
+func (a atomicOnly) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
 	return a.s.Update(ctx, key, fn)
+}
+
+// claimOnly is a custom store with a TryClaim fast path but no ReleaseClaim,
+// which mppx rejects owned claims on.
+type claimOnly struct {
+	atomicOnly
+	calls int
+}
+
+func (c *claimOnly) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
+	c.calls++
+	return store.TryClaim(ctx, c.atomicOnly, key, expires, owner...)
 }
 
 func TestClaimsThroughUpdate(t *testing.T) {
@@ -44,38 +58,93 @@ func TestClaimsThroughUpdate(t *testing.T) {
 	})
 }
 
-func TestClaimsReadMppxMarkers(t *testing.T) {
+func TestOwnedClaimsNeedReleaseClaim(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	s := atomicOnly{store.NewMemoryStore()}
+	s := &claimOnly{atomicOnly: atomicOnly{store.NewMemoryStore()}}
 
-	// A claim an mppx server wrote through its update fallback, which keeps
-	// it after its expiry.
-	require.NoError(t, s.Put(ctx, "lapsed", `{"expires":1,"owner":"a","type":"mppx:replay"}`))
-	claimed, err := store.TryClaim(ctx, s, "lapsed", time.Now().Add(time.Hour), "")
-	require.NoError(t, err)
-	assert.True(t, claimed, "an expired marker is unclaimed")
-
-	require.NoError(t, s.Put(ctx, "live", `{"expires":9e15,"owner":"a","type":"mppx:replay"}`))
-	claimed, err = store.TryClaim(ctx, s, "live", time.Now().Add(time.Hour), "")
-	require.NoError(t, err)
-	assert.False(t, claimed)
-	require.NoError(t, store.ReleaseClaim(ctx, s, "live", "a"))
-	_, ok, err := s.Get(ctx, "live")
-	require.NoError(t, err)
-	assert.False(t, ok, "its owner releases an mppx claim")
-}
-
-func TestPutWithTTLNeedsExpiringPutStore(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s := atomicOnly{store.NewMemoryStore()}
-	require.ErrorIs(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: time.Minute}), store.ErrExpiryUnsupported)
+	_, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour), "a")
+	require.ErrorIs(t, err, store.ErrOwnedClaimUnsupported)
+	_, err = store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour), "")
+	require.ErrorIs(t, err, store.ErrOwnedClaimUnsupported, "an empty owner is still an owner")
+	assert.Zero(t, s.calls, "rejected before recording a claim")
 	_, ok, err := s.Get(ctx, "k")
 	require.NoError(t, err)
 	assert.False(t, ok)
-	require.NoError(t, store.Put(ctx, s, "k", "v", store.PutOptions{}))
+
+	claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	assert.True(t, claimed, "unowned claims use the fast path")
+	assert.Equal(t, 1, s.calls)
+	require.ErrorIs(t, store.ReleaseClaim(ctx, s, "k", "a"), store.ErrOwnedClaimUnsupported)
+}
+
+func TestReplayMarkerRoundsExpiresUp(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := atomicOnly{store.NewMemoryStore()}
+	expires := time.Now().Add(time.Hour).Truncate(time.Millisecond).Add(500 * time.Microsecond)
+	claimed, err := store.TryClaim(ctx, s, "k", expires)
+	require.NoError(t, err)
+	require.True(t, claimed)
 	value, _, err := s.Get(ctx, "k")
 	require.NoError(t, err)
-	assert.Equal(t, "v", value)
+	marker, err := store.NewReplayMarker(expires)
+	require.NoError(t, err)
+	assert.Equal(t, marker, value)
+	assert.Contains(t, value, `"expires":`+strconv.FormatInt(expires.UnixMilli()+1, 10),
+		"a claim never lapses before its deadline")
+}
+
+func TestMemoryStoreDropsReplayMarkersAtTheirExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := store.NewMemoryStore()
+	expires := time.Now().Add(50 * time.Millisecond)
+	marker, err := store.NewReplayMarker(expires)
+	require.NoError(t, err)
+	require.NoError(t, s.Put(ctx, "put", marker))
+	_, err = s.Update(ctx, "update", func(string, bool) (store.Change, error) {
+		return store.Change{Op: store.ChangeSet, Value: marker}, nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Put(ctx, "ttl", marker, store.PutOptions{TTL: time.Hour}))
+	time.Sleep(80 * time.Millisecond)
+	for _, key := range []string{"put", "update", "ttl"} {
+		_, ok, err := s.Get(ctx, key)
+		require.NoError(t, err)
+		assert.False(t, ok, "%s: a replay marker expires at its own expires, as in mppx's memory store", key)
+	}
+}
+
+func TestUpdateConflictErrorMessage(t *testing.T) {
+	t.Parallel()
+	err := &store.UpdateConflictError{Label: "SQL store", Key: "k", Attempts: 32}
+	assert.EqualError(t, err, `SQL store update of "k" conflicted 32 times.`)
+}
+
+func TestPutExpiry(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	_, ok, err := store.PutExpiry(now, nil)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	_, ok, err = store.PutExpiry(now, []store.PutOptions{{}})
+	require.NoError(t, err)
+	assert.False(t, ok, "a zero TTL never expires, like an absent ttlMs")
+	at, ok, err := store.PutExpiry(now, []store.PutOptions{{TTL: time.Minute}})
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, now.Add(time.Minute), at)
+	_, _, err = store.PutExpiry(now, []store.PutOptions{{TTL: -time.Minute}})
+	require.Error(t, err)
+	_, _, err = store.PutExpiry(now, []store.PutOptions{{}, {}})
+	require.Error(t, err)
+}
+
+func TestChangeOpString(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "noop", store.ChangeNoop.String())
+	assert.Equal(t, "set", store.ChangeSet.String())
+	assert.Equal(t, "delete", store.ChangeDelete.String())
 }
