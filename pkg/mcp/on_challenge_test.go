@@ -3,8 +3,11 @@ package mcp_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -180,4 +183,70 @@ func TestOnChallengeConvertsFromHTTPHook(t *testing.T) {
 		return nil, nil
 	}
 	_ = mcpclient.Config{OnChallenge: mcpclient.OnChallenge(hook)}
+}
+
+func TestOnChallengeConcurrentCreateRunsMethodOnce(t *testing.T) {
+	payer := &testClientMethod{token: "valid"}
+	var got [2]*mpp.Credential
+	session, _ := onChallengeSession(t, mcpclient.Config{
+		Methods: []client.Method{payer},
+		OnChallenge: func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			var wg sync.WaitGroup
+			for i := range got {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					got[i], _ = create(ctx)
+				}()
+			}
+			wg.Wait()
+			return got[0], nil
+		},
+	})
+
+	_, err := callPremium(context.Background(), session, nil)
+	require.NoError(t, err)
+	assert.Len(t, payer.credentials(), 1, "concurrent calls share one payment")
+	require.NotNil(t, got[0])
+	assert.Same(t, got[0], got[1], "a concurrent call gets the first call's Credential")
+}
+
+func TestOnChallengeErrorAfterCreateHidesDeclineAndPaymentRequired(t *testing.T) {
+	payer := &testClientMethod{token: "valid"}
+	required := &jsonrpc.Error{Code: mpp.MCPPaymentRequiredCode, Message: "Payment Required"}
+	session, _ := onChallengeSession(t, mcpclient.Config{
+		Methods: []client.Method{payer},
+		OnChallenge: func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			if _, err := create(ctx); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", mcpclient.ErrPaymentDeclined, required)
+		},
+	})
+
+	_, err := callPremium(context.Background(), session, nil)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, mcpclient.ErrPaymentDeclined, "the method may already have paid")
+	var wireErr *jsonrpc.Error
+	assert.False(t, errors.As(err, &wireErr), "an outer payment layer must not read it as a payment-required answer")
+	assert.Len(t, payer.credentials(), 1)
+}
+
+func TestInnermostPerCallHookWins(t *testing.T) {
+	payer := &testClientMethod{token: "valid"}
+	session, _ := onChallengeSession(t, mcpclient.Config{Methods: []client.Method{payer}})
+
+	ctx := mcpclient.WithOnChallenge(context.Background(), nil)
+	//lint:ignore SA1019 tests the deprecated per-call hook
+	ctx = mcpclient.WithOnPaymentRequired(ctx, func(context.Context, *mpp.Challenge) (bool, error) { //nolint:staticcheck // tests the deprecated per-call hook
+		return false, nil
+	})
+	_, err := callPremium(ctx, session, nil)
+	require.ErrorIs(t, err, mcpclient.ErrPaymentDeclined)
+	assert.Empty(t, payer.credentials())
+
+	ctx = mcpclient.WithOnChallenge(ctx, nil)
+	_, err = callPremium(ctx, session, nil)
+	require.NoError(t, err)
+	assert.Len(t, payer.credentials(), 1)
 }
