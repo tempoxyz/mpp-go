@@ -1,5 +1,7 @@
-// Package sqlstore provides a SQL-backed replay-protection store for the Tempo
-// charge verifier (tempo.Store, tempo.ExpiringStore and tempo.AtomicStore) on database/sql, for
+// Package sqlstore provides a SQL-backed store.Store (the key-value store every
+// payment method shares, and the Tempo charge verifier's replay store) with
+// every optional interface of package store (store.ExpiringStore,
+// store.ExpiringPutStore and store.AtomicStore) on database/sql, for
 // Postgres and SQLite 3.35 or later. It lives in its own package and imports no
 // driver: pass a database opened with the driver of your choice.
 //
@@ -23,8 +25,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/tempoxyz/mpp-go/pkg/tempo"
-	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/storecas"
+	"github.com/tempoxyz/mpp-go/pkg/internal/storecas"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 )
 
 // DefaultTable is the table New uses when Options.Table is empty.
@@ -71,8 +73,8 @@ type Options struct {
 // to interpolate into SQL.
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
 
-// Store implements tempo.Store, tempo.ExpiringStore and tempo.AtomicStore
-// with SQL statements.
+// Store implements store.Store, store.ExpiringStore, store.ExpiringPutStore
+// and store.AtomicStore (and so tempo.Store) with SQL statements.
 type Store struct {
 	db      DB
 	dialect Dialect
@@ -142,6 +144,24 @@ func (s *Store) Put(ctx context.Context, key, value string) error {
 	return err
 }
 
+// PutUntil stores a value, replacing any existing entry and its expiry, and
+// keeps it until expiresAt in the expires column, so Get reports it missing
+// and PurgeExpired removes it once it has expired. It returns an error,
+// storing nothing, when expiresAt is not in the future. It is mppx's put with
+// ttlMs; call it through store.Put with store.PutOptions.TTL. Expiry is
+// measured with this process's clock.
+func (s *Store) PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error {
+	if !expiresAt.After(time.Now()) {
+		return errors.New("sqlstore: PutUntil expiry must be in the future")
+	}
+	if err := s.ensureTable(ctx); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, s.prepare("INSERT INTO "+s.table+" (key, value, expires) VALUES (?, ?, ?) "+
+		"ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires"), key, value, millis(expiresAt))
+	return err
+}
+
 // PutIfAbsent stores a replay-protection value only when the key is unused or
 // its previous entry has expired. The entry never expires.
 func (s *Store) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
@@ -165,29 +185,59 @@ func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expires
 }
 
 // Update atomically applies the Change fn computes from key's current value,
-// like mppx's AtomicStore.update on Store.sql. It reads key as Get does and
-// commits with one compare-and-swap statement: an UPDATE or DELETE that
-// matches only the value it read on a live entry, or, for a key that was
-// missing or expired, the same INSERT ... ON CONFLICT statement as
-// PutIfAbsent. When another writer changed key in between, it calls fn again
-// on the new value, up to tempo.DefaultUpdateMaxAttempts times, and then
-// fails with an error wrapping tempo.ErrUpdateConflict. ChangeSet writes a
-// value that never expires, as Put does. It needs no transaction and works on
-// Postgres and SQLite alike.
-func (s *Store) Update(ctx context.Context, key string, fn tempo.UpdateFunc) error {
-	return storecas.Update(ctx, "sqlstore", key, tempo.DefaultUpdateMaxAttempts,
-		func(ctx context.Context) (string, bool, error) { return s.Get(ctx, key) },
-		func(ctx context.Context, current string, ok bool, change tempo.Change) (bool, error) {
-			return s.swap(ctx, key, current, ok, change)
+// mppx's AtomicStore.update on Store.sql. It reads key's value and expiry as
+// Get does and commits with one compare-and-swap statement: an UPDATE or
+// DELETE that matches only the row it read (the same value and the same
+// expires), or, for a key that was missing or expired, the same INSERT ...
+// ON CONFLICT statement as PutIfAbsent. Matching the expiry means a
+// statement delayed past the entry's expiry still applies only if no other
+// writer touched the row since the read, so it never overwrites a claim made
+// after the entry expired. When another writer changed key in between, it
+// calls fn again on the new value, up to store.DefaultUpdateMaxAttempts
+// times, and then fails with an error wrapping store.ErrUpdateConflict.
+// ChangeSet writes a value that never expires, as Put does. It needs no
+// transaction and works on Postgres and SQLite alike.
+func (s *Store) Update(ctx context.Context, key string, fn store.UpdateFunc) error {
+	// The expiry the last read returned; storecas calls read and swap in turn.
+	var expires sql.NullFloat64
+	return storecas.Update(ctx, "sqlstore", key, store.DefaultUpdateMaxAttempts,
+		func(ctx context.Context) (string, bool, error) {
+			value, found, readExpires, err := s.read(ctx, key)
+			expires = readExpires
+			return value, found, err
+		},
+		func(ctx context.Context, current string, ok bool, change store.Change) (bool, error) {
+			return s.swap(ctx, key, current, expires, ok, change)
 		},
 		fn)
 }
 
-// swap applies change to key only if it still holds current on a live entry
-// (or, when ok is false, has no live entry), and reports whether it did.
-func (s *Store) swap(ctx context.Context, key, current string, ok bool, change tempo.Change) (bool, error) {
+// read loads key's live value and its expiry, as Get does.
+func (s *Store) read(ctx context.Context, key string) (string, bool, sql.NullFloat64, error) {
+	var (
+		value   string
+		expires sql.NullFloat64
+	)
+	if err := s.ensureTable(ctx); err != nil {
+		return "", false, expires, err
+	}
+	err := s.db.QueryRowContext(ctx, s.prepare("SELECT value, expires FROM "+s.table+
+		" WHERE key = ? AND (expires IS NULL OR expires > ?)"), key, millis(time.Now())).Scan(&value, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, expires, nil
+	}
+	if err != nil {
+		return "", false, expires, err
+	}
+	return value, true, expires, nil
+}
+
+// swap applies change to key only if it still holds the row read returned
+// (current with expires), or, when ok is false, has no live entry, and
+// reports whether it did.
+func (s *Store) swap(ctx context.Context, key, current string, expires sql.NullFloat64, ok bool, change store.Change) (bool, error) {
 	if !ok {
-		if change.Op == tempo.ChangeDelete {
+		if change.Op == store.ChangeDelete {
 			// Nothing live to delete; an expired entry stays until it is
 			// purged or replaced.
 			return true, nil
@@ -197,17 +247,21 @@ func (s *Store) swap(ctx context.Context, key, current string, ok bool, change t
 	if err := s.ensureTable(ctx); err != nil {
 		return false, err
 	}
+	match := " WHERE key = ? AND value = ? AND expires IS NULL"
+	args := []any{key, current}
+	if expires.Valid {
+		match = " WHERE key = ? AND value = ? AND expires = ? AND expires > ?"
+		args = append(args, expires.Float64, millis(time.Now()))
+	}
 	var (
 		res sql.Result
 		err error
 	)
-	now := millis(time.Now())
-	if change.Op == tempo.ChangeDelete {
-		res, err = s.db.ExecContext(ctx, s.prepare("DELETE FROM "+s.table+
-			" WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?)"), key, current, now)
+	if change.Op == store.ChangeDelete {
+		res, err = s.db.ExecContext(ctx, s.prepare("DELETE FROM "+s.table+match), args...)
 	} else {
-		res, err = s.db.ExecContext(ctx, s.prepare("UPDATE "+s.table+" SET value = ?, expires = NULL"+
-			" WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?)"), change.Value, key, current, now)
+		res, err = s.db.ExecContext(ctx, s.prepare("UPDATE "+s.table+" SET value = ?, expires = NULL"+match),
+			append([]any{change.Value}, args...)...)
 	}
 	if err != nil {
 		return false, err

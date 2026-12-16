@@ -1,0 +1,447 @@
+// Package storetest is the contract every store.Store implementation this
+// SDK ships runs: the base Store, values that expire (store.Put with a TTL),
+// store.AtomicStore's Update and the replay claim helpers store.TryClaim and
+// store.ReleaseClaim.
+package storetest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/tempoxyz/mpp-go/pkg/store"
+)
+
+// Store is every interface of package store, which each store this SDK
+// ships implements.
+type Store interface {
+	store.AtomicStore
+	store.ExpiringStore
+	store.ExpiringPutStore
+}
+
+// Elapse lets d pass for a store's expiries: it sleeps, and fast-forwards a
+// test server's clock where the store has one.
+type Elapse func(d time.Duration)
+
+// Open returns an empty store no other test uses, and how to let time pass
+// for it.
+type Open[S store.Store] func(t *testing.T) (S, Elapse)
+
+// Sleep is the Elapse of a store that measures expiry with this process's
+// clock.
+func Sleep(d time.Duration) { time.Sleep(d) }
+
+// ttl is how long values the tests expire live, long enough for a loaded
+// database to answer the reads that expect them live; elapsed lets them
+// expire.
+const (
+	ttl     = 250 * time.Millisecond
+	elapsed = 300 * time.Millisecond
+)
+
+// Run runs the whole contract: RunStore, RunExpiring, RunAtomicStore and
+// RunClaims.
+func Run(t *testing.T, open Open[Store]) {
+	t.Helper()
+	t.Run("store", func(t *testing.T) { RunStore(t, open) })
+	t.Run("expiring", func(t *testing.T) { RunExpiring(t, open) })
+	t.Run("atomic", func(t *testing.T) {
+		RunAtomicStore(t, func(t *testing.T) store.AtomicStore { s, _ := open(t); return s })
+	})
+	t.Run("claims", func(t *testing.T) {
+		RunClaims(t, func(t *testing.T) (store.AtomicStore, Elapse) { return open(t) })
+	})
+}
+
+// RunStore tests the base store.Store methods.
+func RunStore(t *testing.T, open Open[Store]) {
+	t.Helper()
+	ctx := context.Background()
+
+	t.Run("get, put and delete", func(t *testing.T) {
+		s, _ := open(t)
+		_, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok, "a missing key")
+
+		require.NoError(t, s.Put(ctx, "k", "first"))
+		require.NoError(t, s.Put(ctx, "k", "second"))
+		value, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, "second", value, "a put replaces the value")
+
+		require.NoError(t, s.Delete(ctx, "k"))
+		_, ok, err = s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok, "a delete removes the key")
+		require.NoError(t, s.Delete(ctx, "k"), "deleting a missing key is not an error")
+	})
+
+	t.Run("put if absent inserts once", func(t *testing.T) {
+		s, _ := open(t)
+		inserted, err := s.PutIfAbsent(ctx, "k", "first")
+		require.NoError(t, err)
+		assert.True(t, inserted)
+		inserted, err = s.PutIfAbsent(ctx, "k", "second")
+		require.NoError(t, err)
+		assert.False(t, inserted)
+		value, _, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.Equal(t, "first", value)
+	})
+}
+
+// RunExpiring tests values that expire: store.Put with a TTL and PutUntil.
+func RunExpiring(t *testing.T, open Open[Store]) {
+	t.Helper()
+	ctx := context.Background()
+
+	t.Run("a value expires", func(t *testing.T) {
+		s, elapse := open(t)
+		require.NoError(t, store.Put(ctx, s, "live", "v", store.PutOptions{TTL: time.Hour}))
+		value, ok, err := s.Get(ctx, "live")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, "v", value, "a value reads back until it expires")
+
+		require.NoError(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: ttl}))
+		elapse(elapsed)
+		_, ok, err = s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok, "reads return missing once the value expires")
+		var present bool
+		require.NoError(t, s.Update(ctx, "k", func(_ string, ok bool) (store.Change, error) {
+			present = ok
+			return store.Change{}, nil
+		}))
+		assert.False(t, present, "an expired value is missing to Update")
+		inserted, err := s.PutIfAbsent(ctx, "k", "claimed")
+		require.NoError(t, err)
+		assert.True(t, inserted, "an expired value's key is unused")
+	})
+
+	t.Run("a later put replaces the expiry", func(t *testing.T) {
+		s, elapse := open(t)
+		require.NoError(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: ttl}))
+		require.NoError(t, s.Put(ctx, "k", "kept"))
+		require.NoError(t, store.Put(ctx, s, "other", "v", store.PutOptions{TTL: ttl}))
+		require.NoError(t, store.Put(ctx, s, "other", "kept", store.PutOptions{}))
+		elapse(elapsed)
+		for _, key := range []string{"k", "other"} {
+			value, ok, err := s.Get(ctx, key)
+			require.NoError(t, err)
+			assert.True(t, ok, key)
+			assert.Equal(t, "kept", value, key)
+		}
+	})
+
+	t.Run("a later update replaces the expiry", func(t *testing.T) {
+		s, elapse := open(t)
+		require.NoError(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: ttl}))
+		require.NoError(t, s.Update(ctx, "k", func(string, bool) (store.Change, error) {
+			return store.Change{Op: store.ChangeSet, Value: "kept"}, nil
+		}))
+		elapse(elapsed)
+		value, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, "kept", value)
+	})
+
+	t.Run("a put with a ttl replaces a value that never expires", func(t *testing.T) {
+		s, elapse := open(t)
+		require.NoError(t, s.Put(ctx, "k", "v"))
+		require.NoError(t, store.Put(ctx, s, "k", "short", store.PutOptions{TTL: ttl}))
+		elapse(elapsed)
+		_, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+
+	t.Run("an expiry that is not in the future stores nothing", func(t *testing.T) {
+		s, _ := open(t)
+		require.Error(t, store.Put(ctx, s, "k", "v", store.PutOptions{TTL: -time.Second}))
+		require.Error(t, s.PutUntil(ctx, "k", "v", time.Now().Add(-time.Second)))
+		_, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+}
+
+// RunAtomicStore runs the store.AtomicStore Update tests against stores open
+// returns; each call must return an empty store no other test uses.
+func RunAtomicStore(t *testing.T, open func(t *testing.T) store.AtomicStore) {
+	t.Helper()
+	ctx := context.Background()
+
+	t.Run("set, noop and delete", func(t *testing.T) {
+		s := open(t)
+		var seen []string
+		record := func(current string, ok bool) {
+			if ok {
+				seen = append(seen, current)
+			} else {
+				seen = append(seen, "<missing>")
+			}
+		}
+
+		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+			record(current, ok)
+			return store.Change{Op: store.ChangeSet, Value: "first"}, nil
+		}))
+		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+			record(current, ok)
+			return store.Change{}, nil
+		}))
+		value, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, "first", value, "a noop leaves the value")
+
+		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+			record(current, ok)
+			return store.Change{Op: store.ChangeDelete}, nil
+		}))
+		_, ok, err = s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok, "a delete removes the key")
+
+		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+			record(current, ok)
+			return store.Change{Op: store.ChangeDelete}, nil
+		}))
+		assert.Equal(t, []string{"<missing>", "first", "first", "<missing>"}, seen)
+	})
+
+	t.Run("an empty value is present", func(t *testing.T) {
+		s := open(t)
+		require.NoError(t, s.Put(ctx, "k", ""))
+		var present bool
+		require.NoError(t, s.Update(ctx, "k", func(current string, ok bool) (store.Change, error) {
+			present = ok
+			return store.Change{Op: store.ChangeSet, Value: "next"}, nil
+		}))
+		assert.True(t, present)
+		value, _, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.Equal(t, "next", value)
+	})
+
+	t.Run("a callback error writes nothing", func(t *testing.T) {
+		s := open(t)
+		require.NoError(t, s.Put(ctx, "k", "kept"))
+		refused := errors.New("refused")
+		err := s.Update(ctx, "k", func(string, bool) (store.Change, error) {
+			return store.Change{Op: store.ChangeDelete}, refused
+		})
+		require.ErrorIs(t, err, refused)
+		value, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, "kept", value)
+	})
+
+	t.Run("an unknown op is an error", func(t *testing.T) {
+		s := open(t)
+		err := s.Update(ctx, "k", func(string, bool) (store.Change, error) {
+			return store.Change{Op: store.ChangeOp(99), Value: "x"}, nil
+		})
+		require.Error(t, err)
+		_, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+
+	t.Run("concurrent updates lose no write", func(t *testing.T) {
+		s := open(t)
+		const workers, increments = 8, 10
+		var wg sync.WaitGroup
+		errs := make(chan error, workers*increments)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range increments {
+					errs <- s.Update(ctx, "counter", func(current string, ok bool) (store.Change, error) {
+						n := 0
+						if ok {
+							var err error
+							if n, err = strconv.Atoi(current); err != nil {
+								return store.Change{}, err
+							}
+						}
+						return store.Change{Op: store.ChangeSet, Value: strconv.Itoa(n + 1)}, nil
+					})
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+		value, ok, err := s.Get(ctx, "counter")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, strconv.Itoa(workers*increments), value)
+	})
+
+	t.Run("concurrent first writes have one winner", func(t *testing.T) {
+		s := open(t)
+		const workers = 8
+		var (
+			wg   sync.WaitGroup
+			mu   sync.Mutex
+			wins int
+		)
+		for i := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var won bool
+				err := s.Update(ctx, "claim", func(_ string, ok bool) (store.Change, error) {
+					won = !ok
+					if ok {
+						return store.Change{}, nil
+					}
+					return store.Change{Op: store.ChangeSet, Value: strconv.Itoa(i)}, nil
+				})
+				assert.NoError(t, err)
+				if won {
+					mu.Lock()
+					wins++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, 1, wins)
+	})
+}
+
+// RunClaims tests store.TryClaim and store.ReleaseClaim.
+func RunClaims(t *testing.T, open Open[store.AtomicStore]) {
+	t.Helper()
+	ctx := context.Background()
+
+	t.Run("first claim wins until it expires", func(t *testing.T) {
+		s, elapse := open(t)
+		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(-time.Second), "")
+		require.NoError(t, err)
+		assert.False(t, claimed, "an expiry that has passed never claims")
+		_, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, ok, "and stores nothing")
+
+		expires := time.Now().Add(time.Hour)
+		claimed, err = store.TryClaim(ctx, s, "k", expires, "")
+		require.NoError(t, err)
+		assert.True(t, claimed)
+		claimed, err = store.TryClaim(ctx, s, "k", time.Now().Add(2*time.Hour), "")
+		require.NoError(t, err)
+		assert.False(t, claimed, "an unexpired claim blocks another")
+
+		value, ok, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.JSONEq(t, `{"expires":`+strconv.FormatInt(expires.UnixMilli(), 10)+`,"type":"mppx:replay"}`, value,
+			"the claim is mppx's ReplayMarker")
+
+		claimed, err = store.TryClaim(ctx, s, "short", time.Now().Add(ttl), "")
+		require.NoError(t, err)
+		require.True(t, claimed)
+		elapse(elapsed)
+		claimed, err = store.TryClaim(ctx, s, "short", time.Now().Add(time.Hour), "")
+		require.NoError(t, err)
+		assert.True(t, claimed, "an expired claim can be claimed again")
+	})
+
+	t.Run("another value blocks a claim", func(t *testing.T) {
+		s, _ := open(t)
+		require.NoError(t, s.Put(ctx, "k", "value"))
+		claimed, err := store.TryClaim(ctx, s, "k", time.Now().Add(time.Hour), "")
+		require.NoError(t, err)
+		assert.False(t, claimed)
+		value, _, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.Equal(t, "value", value)
+	})
+
+	t.Run("concurrent first claims have one winner", func(t *testing.T) {
+		s, _ := open(t)
+		const workers = 16
+		var (
+			wg   sync.WaitGroup
+			mu   sync.Mutex
+			wins int
+		)
+		expires := time.Now().Add(time.Hour)
+		for i := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				claimed, err := store.TryClaim(ctx, s, "claim", expires, "owner-"+strconv.Itoa(i))
+				assert.NoError(t, err)
+				if claimed {
+					mu.Lock()
+					wins++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, 1, wins)
+	})
+
+	t.Run("only the owner releases a claim", func(t *testing.T) {
+		s, _ := open(t)
+		expires := time.Now().Add(time.Hour)
+		claimed, err := store.TryClaim(ctx, s, "k", expires, "a")
+		require.NoError(t, err)
+		require.True(t, claimed)
+		value, _, err := s.Get(ctx, "k")
+		require.NoError(t, err)
+		var marker store.ReplayMarker
+		require.NoError(t, json.Unmarshal([]byte(value), &marker))
+		assert.Equal(t, store.ReplayMarker{Expires: expires.UnixMilli(), Owner: "a", Type: store.ReplayMarkerType}, marker)
+
+		require.NoError(t, store.ReleaseClaim(ctx, s, "k", "b"))
+		claimed, err = store.TryClaim(ctx, s, "k", expires, "b")
+		require.NoError(t, err)
+		assert.False(t, claimed, "another owner's release leaves the claim")
+
+		require.NoError(t, store.ReleaseClaim(ctx, s, "k", "a"))
+		claimed, err = store.TryClaim(ctx, s, "k", expires, "b")
+		require.NoError(t, err)
+		assert.True(t, claimed, "the owner's release frees the key")
+	})
+
+	t.Run("release leaves unowned claims and other values", func(t *testing.T) {
+		s, _ := open(t)
+		claimed, err := store.TryClaim(ctx, s, "unowned", time.Now().Add(time.Hour), "")
+		require.NoError(t, err)
+		require.True(t, claimed)
+		require.NoError(t, store.ReleaseClaim(ctx, s, "unowned", "a"))
+		_, ok, err := s.Get(ctx, "unowned")
+		require.NoError(t, err)
+		assert.True(t, ok)
+
+		require.NoError(t, s.Put(ctx, "value", `{"owner":"a"}`))
+		require.NoError(t, store.ReleaseClaim(ctx, s, "value", "a"))
+		_, ok, err = s.Get(ctx, "value")
+		require.NoError(t, err)
+		assert.True(t, ok)
+
+		require.NoError(t, store.ReleaseClaim(ctx, s, "missing", "a"))
+		require.ErrorIs(t, store.ReleaseClaim(ctx, s, "unowned", ""), store.ErrClaimOwnerRequired)
+	})
+}

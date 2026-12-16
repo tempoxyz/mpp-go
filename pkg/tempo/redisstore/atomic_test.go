@@ -11,13 +11,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/tempoxyz/mpp-go/pkg/tempo"
-	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/storetest"
+	"github.com/tempoxyz/mpp-go/pkg/internal/storetest"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 )
 
-var _ tempo.AtomicStore = (*Store)(nil)
+var _ storetest.Store = (*Store)(nil)
 
-// newTestStore returns a store on a fresh miniredis server.
+// newTestStore returns a st on a fresh miniredis server.
 func newTestStore(t *testing.T, ttl time.Duration) (*Store, *miniredis.Miniredis) {
 	t.Helper()
 	server := miniredis.RunT(t)
@@ -26,36 +26,48 @@ func newTestStore(t *testing.T, ttl time.Duration) (*Store, *miniredis.Miniredis
 	return New(client, ttl), server
 }
 
-func TestStoreUpdate(t *testing.T) {
+func TestStoreContract(t *testing.T) {
 	t.Parallel()
-	storetest.RunAtomicStore(t, func(t *testing.T) tempo.AtomicStore {
-		store, _ := newTestStore(t, 0)
-		return store
+	storetest.Run(t, func(t *testing.T) (storetest.Store, storetest.Elapse) {
+		st, server := newTestStore(t, 0)
+		return st, func(d time.Duration) {
+			time.Sleep(d)
+			// EXAT rounds expiries up to whole seconds.
+			server.FastForward(d + time.Second)
+		}
 	})
+}
+
+func TestStorePutUntilUsesAbsoluteDeadline(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, server := newTestStore(t, time.Minute)
+	require.NoError(t, store.Put(ctx, st, "k", "v", store.PutOptions{TTL: time.Hour}))
+	assert.InDelta(t, time.Hour.Seconds(), server.TTL("k").Seconds(), 2, "PutUntil ignores the store's ttl")
 }
 
 func TestStoreUpdateExpiry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, server := newTestStore(t, 0)
+	st, server := newTestStore(t, 0)
 
-	ok, err := store.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(10*time.Second))
+	ok, err := st.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(10*time.Second))
 	require.NoError(t, err)
 	require.True(t, ok)
 	server.FastForward(11 * time.Second)
 	var present bool
-	require.NoError(t, store.Update(ctx, "k", func(_ string, ok bool) (tempo.Change, error) {
+	require.NoError(t, st.Update(ctx, "k", func(_ string, ok bool) (store.Change, error) {
 		present = ok
-		return tempo.Change{}, nil
+		return store.Change{}, nil
 	}))
 	assert.False(t, present, "an expired entry is missing to the callback")
 
 	// ChangeSet replaces a live claim's expiry, as Put does.
-	ok, err = store.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(10*time.Second))
+	ok, err = st.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(10*time.Second))
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.NoError(t, store.Update(ctx, "k", func(string, bool) (tempo.Change, error) {
-		return tempo.Change{Op: tempo.ChangeSet, Value: "kept"}, nil
+	require.NoError(t, st.Update(ctx, "k", func(string, bool) (store.Change, error) {
+		return store.Change{Op: store.ChangeSet, Value: "kept"}, nil
 	}))
 	assert.Zero(t, server.TTL("k"))
 }
@@ -63,28 +75,28 @@ func TestStoreUpdateExpiry(t *testing.T) {
 func TestStoreUpdateUsesTTL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, server := newTestStore(t, time.Minute)
+	st, server := newTestStore(t, time.Minute)
 
-	require.NoError(t, store.Update(ctx, "k", func(string, bool) (tempo.Change, error) {
-		return tempo.Change{Op: tempo.ChangeSet, Value: "v"}, nil
+	require.NoError(t, st.Update(ctx, "k", func(string, bool) (store.Change, error) {
+		return store.Change{Op: store.ChangeSet, Value: "v"}, nil
 	}))
-	assert.Equal(t, time.Minute, server.TTL("k"), "ChangeSet writes with the store's ttl, as Put does")
+	assert.Equal(t, time.Minute, server.TTL("k"), "ChangeSet writes with the st's ttl, as Put does")
 }
 
 func TestStoreUpdateConflict(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, server := newTestStore(t, 0)
+	st, server := newTestStore(t, 0)
 
 	calls := 0
-	err := store.Update(ctx, "k", func(string, bool) (tempo.Change, error) {
+	err := st.Update(ctx, "k", func(string, bool) (store.Change, error) {
 		calls++
 		// Another writer changes the key before every commit.
 		require.NoError(t, server.Set("k", strconv.Itoa(calls)))
-		return tempo.Change{Op: tempo.ChangeSet, Value: "mine"}, nil
+		return store.Change{Op: store.ChangeSet, Value: "mine"}, nil
 	})
-	require.ErrorIs(t, err, tempo.ErrUpdateConflict)
-	assert.Equal(t, tempo.DefaultUpdateMaxAttempts, calls)
+	require.ErrorIs(t, err, store.ErrUpdateConflict)
+	assert.Equal(t, store.DefaultUpdateMaxAttempts, calls)
 	value, err := server.Get("k")
 	require.NoError(t, err)
 	assert.Equal(t, strconv.Itoa(calls), value)
@@ -93,12 +105,12 @@ func TestStoreUpdateConflict(t *testing.T) {
 func TestStoreUpdateHonorsContext(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
-	store, server := newTestStore(t, 0)
+	st, server := newTestStore(t, 0)
 
-	err := store.Update(ctx, "k", func(string, bool) (tempo.Change, error) {
+	err := st.Update(ctx, "k", func(string, bool) (store.Change, error) {
 		require.NoError(t, server.Set("k", "other"))
 		cancel()
-		return tempo.Change{Op: tempo.ChangeSet, Value: "mine"}, nil
+		return store.Change{Op: store.ChangeSet, Value: "mine"}, nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
 }

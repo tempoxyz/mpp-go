@@ -1,4 +1,4 @@
-package tempo
+package store
 
 import (
 	"context"
