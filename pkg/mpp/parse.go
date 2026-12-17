@@ -427,6 +427,9 @@ func ParseChallenge(header string) (*Challenge, error) {
 		}
 	}
 	digest := params["digest"]
+	if err := validateDigest(digest); err != nil {
+		return nil, err
+	}
 	description := params["description"]
 	rawHeader, hasHeader := params["header"]
 	credentialHeader, err := parseReceivedCredentialHeader(rawHeader, hasHeader)
@@ -741,6 +744,9 @@ func ParseCredential(header string) (*Credential, error) {
 		Request: anyStr(challengeMap["request"]),
 		Expires: anyStr(challengeMap["expires"]),
 		Digest:  anyStr(challengeMap["digest"]),
+	}
+	if err := validateDigest(echo.Digest); err != nil {
+		return nil, err
 	}
 
 	// A null header is absent, as for JSON challenges.
@@ -1255,4 +1261,13 @@ func anyStr(v any) string {
 		return s
 	}
 	return fmt.Sprintf("%v", v)
+}
+
+// validateDigest rejects a digest that is not an RFC 9530 "sha-256=" value,
+// as mppx's Challenge schema does. An empty digest reads as absent.
+func validateDigest(digest string) error {
+	if digest != "" && !strings.HasPrefix(digest, "sha-256=") {
+		return fmt.Errorf("mpp: invalid digest format")
+	}
+	return nil
 }
