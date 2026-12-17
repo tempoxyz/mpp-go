@@ -439,3 +439,45 @@ func TestStoreTableCreationWaitHonorsContext(t *testing.T) {
 	require.NoError(t, <-done)
 	require.NoError(t, store.ensureTable(ctx), "a created table needs no lock")
 }
+
+var _ tempo.ExpiringPutStore = (*Store)(nil)
+
+func TestStorePutUntil(t *testing.T) {
+	t.Parallel()
+	forEachBackend(t, func(t *testing.T, store *Store, db *sql.DB, table string) {
+		ctx := context.Background()
+
+		require.Error(t, store.PutUntil(ctx, "k", "v", time.Now().Add(-time.Second)))
+		_, found, err := store.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, found)
+
+		require.NoError(t, store.Put(ctx, "k", "old"))
+		until := time.Now().Add(time.Second)
+		require.NoError(t, store.PutUntil(ctx, "k", "v", until))
+		value, found, err := store.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, "v", value)
+		var expires sql.NullFloat64
+		require.NoError(t, db.QueryRowContext(ctx, store.prepare("SELECT expires FROM "+table+" WHERE key = ?"), "k").Scan(&expires))
+		assert.True(t, expires.Valid, "the expiry is written to the expires column")
+		ok, err := store.PutIfAbsent(ctx, "k", "other")
+		require.NoError(t, err)
+		assert.False(t, ok, "PutIfAbsent must respect a live value")
+
+		time.Sleep(time.Until(until) + 50*time.Millisecond)
+		_, found, err = store.Get(ctx, "k")
+		require.NoError(t, err)
+		assert.False(t, found, "Get must report an expired value as missing")
+		ok, err = store.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		assert.True(t, ok, "a key whose value expired can be claimed")
+
+		// A later Put replaces the expiry.
+		require.NoError(t, store.PutUntil(ctx, "p", "first", time.Now().Add(time.Hour)))
+		require.NoError(t, store.Put(ctx, "p", "second"))
+		require.NoError(t, db.QueryRowContext(ctx, store.prepare("SELECT expires FROM "+table+" WHERE key = ?"), "p").Scan(&expires))
+		assert.False(t, expires.Valid)
+	})
+}

@@ -11,7 +11,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Store implements tempo.Store and tempo.ExpiringStore with Redis commands.
+// Store implements tempo.Store, tempo.ExpiringStore and tempo.ExpiringPutStore
+// with Redis commands.
 // It replaces tempo.RedisStore, which moved here.
 type Store struct {
 	client redis.Cmdable
@@ -47,6 +48,28 @@ func (s *Store) Put(ctx context.Context, key, value string) error {
 	return s.client.Set(ctx, key, value, s.ttl).Err()
 }
 
+// PutUntil stores a value, replacing any existing entry and its expiry, with
+// SET EXAT, so Redis expires it at the absolute deadline expiresAt (rounded up
+// to whole seconds) rather than after the store's ttl. It returns an error,
+// storing nothing, when expiresAt is not in the future. EXAT requires Redis
+// 6.2 or later.
+func (s *Store) PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error {
+	if !expiresAt.After(time.Now()) {
+		return errors.New("redisstore: PutUntil expiry must be in the future")
+	}
+	return s.client.SetArgs(ctx, key, value, redis.SetArgs{ExpireAt: roundUpToSecond(expiresAt)}).Err()
+}
+
+// roundUpToSecond rounds t up to EXAT's whole seconds, so a key never expires
+// before t.
+func roundUpToSecond(t time.Time) time.Time {
+	deadline := t.Truncate(time.Second)
+	if deadline.Before(t) {
+		deadline = deadline.Add(time.Second)
+	}
+	return deadline
+}
+
 // PutIfAbsent stores a replay-protection value only when the key is unused.
 func (s *Store) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
 	return s.client.SetNX(ctx, key, value, 0).Result()
@@ -61,13 +84,7 @@ func (s *Store) PutIfAbsentUntil(ctx context.Context, key, value string, expires
 	if !expiresAt.After(time.Now()) {
 		return false, nil
 	}
-	// Round up to EXAT's whole seconds so the key never expires before
-	// expiresAt.
-	deadline := expiresAt.Truncate(time.Second)
-	if deadline.Before(expiresAt) {
-		deadline = deadline.Add(time.Second)
-	}
-	err := s.client.SetArgs(ctx, key, value, redis.SetArgs{Mode: "NX", ExpireAt: deadline}).Err()
+	err := s.client.SetArgs(ctx, key, value, redis.SetArgs{Mode: "NX", ExpireAt: roundUpToSecond(expiresAt)}).Err()
 	if errors.Is(err, redis.Nil) {
 		return false, nil
 	}

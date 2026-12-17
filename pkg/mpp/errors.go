@@ -150,6 +150,10 @@ type PaymentError struct {
 	// header, when hasRetryAfter is set. It is never a problem details member.
 	retryAfter    int64
 	hasRetryAfter bool
+
+	// stage is the verification step that raised the error, set with
+	// WithPaymentStage and read with PaymentStage. It is never serialized.
+	stage string
 }
 
 func (e *PaymentError) Error() string {
