@@ -3645,12 +3645,18 @@ func (i *Intent) saveSettled(ctx context.Context, credential *mpp.Credential, re
 // recover it once. A record read after it expired is deleted and recovers
 // nothing, and so do Store errors. It implements paymentreplay.Recoverer for
 // server.Mpp.
+//
+// Releases before store.Update instead claimed the use key settledUseKey
+// before deleting the record, so the taken replay claims that key too
+// (claimSettledUse): while such a release shares the Store, whichever server
+// claims it first recovers the payment, and the other recovers nothing.
 func (i *Intent) TakeSettledPayment(ctx context.Context, credential *mpp.Credential, request paymentreplay.Request) *mpp.Receipt {
 	key, ok := settledStoreKey(credential)
 	if !ok {
 		return nil
 	}
 	digest := request.Digest()
+	var expiresAt time.Time
 	receipt, err := store.Update[*mpp.Receipt](context.WithoutCancel(ctx), i.store, key, func(value string, exists bool) (store.Change, error) {
 		if !exists {
 			return store.Change{}, nil
@@ -3669,10 +3675,28 @@ func (i *Intent) TakeSettledPayment(ctx context.Context, credential *mpp.Credent
 		if err != nil {
 			return store.Change{}, nil
 		}
+		expiresAt = time.UnixMilli(record.Expires)
 		return store.Change{Op: store.ChangeDelete, Result: receipt}, nil
 	})
-	if err != nil {
+	if err != nil || receipt == nil {
+		return nil
+	}
+	if !i.claimSettledUse(ctx, key, expiresAt) {
 		return nil
 	}
 	return receipt
+}
+
+// settledUseKey is the key releases before store.Update claimed (with
+// PutIfAbsent) to use the settled record at key once.
+func settledUseKey(key string) string {
+	return key + ":used"
+}
+
+// claimSettledUse claims the settled record's use key until the record
+// expires, reporting whether this server took the replay; one an earlier
+// release claimed (a raw value) or a Store error refuses it.
+func (i *Intent) claimSettledUse(ctx context.Context, key string, expiresAt time.Time) bool {
+	claimed, err := store.TryClaim(context.WithoutCancel(ctx), i.store, settledUseKey(key), expiresAt)
+	return err == nil && claimed
 }

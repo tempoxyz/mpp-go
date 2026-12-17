@@ -2,6 +2,8 @@ package redisstore
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,8 +169,64 @@ func TestStoreTryClaimWithoutEnd(t *testing.T) {
 	claimed, err := store.TryClaim(ctx, st, "k", never)
 	require.NoError(t, err)
 	require.True(t, claimed)
+	assert.Zero(t, server.TTL("k"), "a claim kept forever has no Redis expiry, so volatile-* policies never evict it")
 	server.FastForward(100 * 365 * 24 * time.Hour)
 	claimed, err = store.TryClaim(ctx, st, "k", never)
 	require.NoError(t, err)
 	assert.False(t, claimed)
+}
+
+// noScripts is a go-redis hook that refuses EVAL and EVALSHA, as a Redis ACL
+// without @scripting or a proxy that blocks scripts does.
+type noScripts struct{}
+
+func (noScripts) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (noScripts) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if strings.HasPrefix(strings.ToLower(cmd.Name()), "eval") {
+			err := errors.New("NOPERM scripting is not allowed")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (noScripts) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func TestStoreTryClaimUnusedKeyRunsNoScript(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { client.Close() })
+	client.AddHook(noScripts{})
+	st := New(client)
+	// A key that holds a value goes through the compare-and-swap fallback,
+	// which needs scripts.
+	scripted := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { scripted.Close() })
+	withScripts := New(scripted)
+
+	never := time.UnixMilli(8_640_000_000_000_000)
+	for key, expires := range map[string]time.Time{
+		"expiring":         time.Now().Add(time.Hour),
+		"whole-second":     time.Unix(time.Now().Add(time.Hour).Unix(), 0),
+		"never":            never,
+		"after-mppx-limit": never.Add(time.Hour),
+	} {
+		claimed, err := store.TryClaim(ctx, st, key, expires)
+		require.NoError(t, err, key)
+		assert.True(t, claimed, key)
+		claimed, err = store.TryClaim(ctx, withScripts, key, expires)
+		require.NoError(t, err, key)
+		assert.False(t, claimed, "a live claim refuses another, %s", key)
+	}
+	assert.InDelta(t, time.Hour.Seconds(), server.TTL("expiring").Seconds(), 2)
+	assert.InDelta(t, time.Hour.Seconds(), server.TTL("whole-second").Seconds(), 2)
+	assert.Zero(t, server.TTL("never"))
+	assert.Zero(t, server.TTL("after-mppx-limit"))
 }

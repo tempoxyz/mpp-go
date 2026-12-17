@@ -98,12 +98,16 @@ func ceilMillis(d time.Duration) time.Duration {
 
 // TryClaim records the store.ReplayMarker for expires and owner at key,
 // mppx's tryClaim; call it through store.TryClaim. A key that is unused is
-// claimed with one SET NX PXAT (in a script), so Redis drops the claim at expires (rounded
-// up to the millisecond). When the key holds a value, it falls back to the
-// compare-and-swap Update mppx's tryClaim uses, which replaces only a marker
-// or an "mppx:expiring" record whose expires has passed (one an mppx server or
-// Update left without a Redis expiry) and keeps the new claim until expires. PXAT requires Redis 6.2 or
-// later.
+// claimed with one plain SET NX command, no script. A claim that expires gets
+// a PXAT deadline (rounded up to the millisecond; Redis 6.2 or later), so
+// Redis drops it at expires. A claim kept forever (expires at or after mppx's
+// largest expiry, the Tempo charge's deadline for keys it never releases) gets
+// no Redis expiry, as a value Put without a TTL: volatile-* eviction policies
+// never evict it, and it works on any Redis version. When the key holds a
+// value, it falls back to the compare-and-swap Update mppx's tryClaim uses,
+// which replaces only a marker or an "mppx:expiring" record whose expires has
+// passed (one an mppx server or Update left without a Redis expiry) and keeps
+// the new claim until expires; that fallback needs EVAL, as Update does.
 func (s *Store) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
 	if !expires.After(time.Now()) {
 		return false, nil
@@ -112,13 +116,21 @@ func (s *Store) TryClaim(ctx context.Context, key string, expires time.Time, own
 	if err != nil {
 		return false, err
 	}
-	at := strconv.FormatInt(pxat(expires), 10)
-	err = claimIfAbsent.Run(ctx, s.client, []string{key}, marker, at).Err()
-	if err == nil {
-		return true, nil
-	}
-	if !errors.Is(err, redis.Nil) {
-		return false, err
+	ms, at := pxat(expires), "0"
+	if ms >= expiring.Never {
+		claimed, err := s.client.SetNX(ctx, key, marker, 0).Result()
+		if err != nil || claimed {
+			return claimed, err
+		}
+	} else {
+		at = strconv.FormatInt(ms, 10)
+		err = s.client.SetArgs(ctx, key, marker, redis.SetArgs{Mode: "NX", ExpireAt: time.UnixMilli(ms)}).Err()
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, redis.Nil) {
+			return false, err
+		}
 	}
 	result, err := s.update(ctx, key, at, store.ClaimUpdate(expires, owner...))
 	if err != nil {
@@ -135,11 +147,6 @@ func (s *Store) ReleaseClaim(ctx context.Context, key, owner string) error {
 	_, err := s.Update(ctx, key, store.ReleaseUpdate(owner))
 	return err
 }
-
-// claimIfAbsent sets KEYS[1] to ARGV[1] with SET NX PXAT ARGV[2], returning
-// nil when the key holds a value. It is a script because redis.Cmdable's
-// SetArgs only sets whole-second EXAT deadlines.
-var claimIfAbsent = redis.NewScript(`return redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PXAT', ARGV[2])`)
 
 // pxat returns t in Unix milliseconds rounded up, PXAT's unit, so a key never
 // expires before t.

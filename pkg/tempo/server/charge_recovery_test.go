@@ -303,3 +303,46 @@ func TestTakeSettledPaymentChecksChallengeAndRequest(t *testing.T) {
 	assert.Equal(t, testReceiptHash, receipt.Reference)
 	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request))
 }
+
+// A server on an earlier release, sharing the Store, recovers a settled
+// payment by claiming the record's ":used" key with PutIfAbsent and then
+// deleting the record. Taking the record claims that key too, so the
+// payment is recovered once whichever server runs first.
+func TestTakeSettledPaymentHonorsEarlierReleaseUseKey(t *testing.T) {
+	ctx := context.Background()
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	key, ok := settledStoreKey(credential)
+	require.True(t, ok)
+
+	t.Run("earlier release claimed first", func(t *testing.T) {
+		st := tempo.NewMemoryStore()
+		intent, err := NewIntent(IntentConfig{Store: st})
+		require.NoError(t, err)
+		intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+		// The earlier release's claim, before it deletes the record.
+		require.NoError(t, st.Put(ctx, key+":used", credential.Challenge.ID))
+
+		assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request))
+		_, exists, err := st.Get(ctx, key)
+		require.NoError(t, err)
+		assert.False(t, exists, "the record is used up")
+	})
+
+	t.Run("this release claims first", func(t *testing.T) {
+		st := tempo.NewMemoryStore()
+		intent, err := NewIntent(IntentConfig{Store: st})
+		require.NoError(t, err)
+		intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+
+		require.NotNil(t, intent.TakeSettledPayment(ctx, credential, request))
+		// An earlier release that read the record before it was deleted
+		// finds the use key taken, so its PutIfAbsent recovers nothing.
+		_, used, err := st.Get(ctx, key+":used")
+		require.NoError(t, err)
+		assert.True(t, used, "the use key is claimed")
+	})
+}
