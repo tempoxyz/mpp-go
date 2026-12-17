@@ -245,6 +245,14 @@ func (s *Store) TryClaim(ctx context.Context, key string, expires time.Time, own
 		return false, err
 	}
 	claimed, err := s.claim(ctx, key, marker, millis(expires))
+	if err == nil && !claimed {
+		// The expires column can outlive the value it holds: a ReplayMarker
+		// Put with a longer TTL, or a record whose own expiry is earlier.
+		// Judge the value itself, as the memory and Redis stores do.
+		var won any
+		won, err = s.Update(ctx, key, store.ClaimUpdate(expires, owner...))
+		claimed, _ = won.(bool)
+	}
 	// The claim's own expiry may have passed while the statement ran.
 	return claimed && expires.After(time.Now()), err
 }

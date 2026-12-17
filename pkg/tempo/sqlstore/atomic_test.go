@@ -258,3 +258,31 @@ func TestStoreTryClaimReplacesExpiredRecordWithoutExpires(t *testing.T) {
 		assert.Equal(t, "\"live\"", value)
 	})
 }
+
+func TestStoreTryClaimJudgesTheStoredValue(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	forEachBackend(t, func(t *testing.T, st *Store, db *sql.DB, table string) {
+		lapsedMarker, err := store.NewReplayMarker(time.Now().Add(20 * time.Millisecond))
+		require.NoError(t, err)
+		lapsedRecord, _ := expiring.Record("\"old\"", time.Now().Add(-time.Minute).UnixMilli())
+		liveMarker, err := store.NewReplayMarker(time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		require.NoError(t, st.ensureTable(ctx))
+		later := millis(time.Now().Add(time.Hour))
+		for key, value := range map[string]string{"marker": lapsedMarker, "record": lapsedRecord, "live": liveMarker} {
+			_, err := db.ExecContext(ctx, st.prepare("INSERT INTO "+table+" (key, value, expires) VALUES (?, ?, ?)"), key, value, later)
+			require.NoError(t, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+
+		for _, key := range []string{"marker", "record"} {
+			claimed, err := store.TryClaim(ctx, st, key, time.Now().Add(time.Hour))
+			require.NoError(t, err)
+			assert.True(t, claimed, "%s: a value past its own expiry frees the key although the column is later", key)
+		}
+		claimed, err := store.TryClaim(ctx, st, "live", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		assert.False(t, claimed, "a live claim keeps the key")
+	})
+}
