@@ -73,8 +73,9 @@ type Config struct {
 	// FeeToken fixes the fee token a local fee payer pays gas in; see IntentConfig.FeeToken.
 	FeeToken string
 	// Store is required to verify payments. Use a persistent store shared by all
-	// replicas, with atomic PutIfAbsent and no eviction of replay keys.
-	// An explicit tempo.NewMemoryStore() is only suitable for single-process development.
+	// replicas, implementing tempo.AtomicStore, with no eviction of replay
+	// keys; see IntentConfig.Store. An explicit tempo.NewMemoryStore() is only
+	// suitable for single-process development.
 	Store tempo.Store
 	// ExpireReplayKeys lets replay keys expire after their challenge; see
 	// IntentConfig.ExpireReplayKeys for when that is safe.

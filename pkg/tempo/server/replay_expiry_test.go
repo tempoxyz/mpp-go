@@ -10,31 +10,42 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
 
-// expiringRecordingStore records the expiry the verifier asks for replay
-// keys. Broadcast records, which always expire with their challenge and are
-// deleted once their transaction settles, are recorded separately.
+// expiringRecordingStore records the deadline of the verifier's replay
+// claims: in expiries for claims that lapse, and in forever for claims kept
+// until neverExpires. Broadcast records, which a Put with a TTL makes expire
+// with their challenge and which are deleted once their transaction settles,
+// are recorded separately.
 type expiringRecordingStore struct {
 	*tempo.MemoryStore
 	expiries          map[string]time.Time
+	forever           []string
 	broadcastExpiries map[string]time.Time
 }
 
-func (s *expiringRecordingStore) PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error) {
-	if strings.HasPrefix(key, tempo.ReplayKeyPrefix+"broadcast:") {
+func (s *expiringRecordingStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
+	if expires.Equal(neverExpires) {
+		s.forever = append(s.forever, key)
+	} else {
+		s.expiries[key] = expires
+	}
+	return s.MemoryStore.TryClaim(ctx, key, expires, owner...)
+}
+
+func (s *expiringRecordingStore) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
+	if strings.HasPrefix(key, tempo.ReplayKeyPrefix+"broadcast:") && len(options) == 1 {
 		if s.broadcastExpiries == nil {
 			s.broadcastExpiries = map[string]time.Time{}
 		}
-		s.broadcastExpiries[key] = expiresAt
-	} else {
-		s.expiries[key] = expiresAt
+		s.broadcastExpiries[key] = time.Now().Add(options[0].TTL)
 	}
-	return s.MemoryStore.PutIfAbsentUntil(ctx, key, value, expiresAt)
+	return s.MemoryStore.Put(ctx, key, value, options...)
 }
 
-func TestReplayClaimsExpireAfterChallengeWithExpiringStore(t *testing.T) {
+func TestReplayClaimsExpireAfterChallenge(t *testing.T) {
 	for _, feePayer := range []bool{false, true} {
 		t.Run(map[bool]string{false: "transaction", true: "sponsored"}[feePayer], func(t *testing.T) {
 			ctx := context.Background()
@@ -74,7 +85,7 @@ func TestReplayClaimsExpireAfterChallengeWithExpiringStore(t *testing.T) {
 				assert.Len(t, store.broadcastExpiries, 1)
 			}
 			for key, expiresAt := range store.broadcastExpiries {
-				assert.Truef(t, expiresAt.Equal(want), "%s expires at %s, want %s", key, expiresAt, want)
+				assert.WithinDurationf(t, want, expiresAt, 2*time.Second, "%s expires at %s, want %s", key, expiresAt, want)
 				_, exists, err := store.Get(ctx, key)
 				require.NoError(t, err)
 				assert.Falsef(t, exists, "%s is kept after settlement", key)
@@ -86,7 +97,7 @@ func TestReplayClaimsExpireAfterChallengeWithExpiringStore(t *testing.T) {
 	}
 }
 
-func TestReplayClaimsPersistByDefaultWithExpiringStore(t *testing.T) {
+func TestReplayClaimsPersistByDefault(t *testing.T) {
 	ctx := context.Background()
 	request := buildRequest(t, false, nil)
 	rpc := newMockRPC(request)
@@ -99,24 +110,75 @@ func TestReplayClaimsPersistByDefaultWithExpiringStore(t *testing.T) {
 	receipt, err := method.intent.Verify(ctx, credential, request.Map())
 	require.NoError(t, err)
 
-	// Without ExpireReplayKeys the verifier never asks for an expiry, even
-	// though the store supports one: Verify called directly trusts the
-	// credential's echoed expiry, so its keys must outlive any expiry.
+	// Without ExpireReplayKeys the verifier never lets a claim lapse: Verify
+	// called directly trusts the credential's echoed expiry, so its keys must
+	// outlive any expiry.
 	assert.Empty(t, store.expiries)
+	assert.Equal(t, []string{tempo.ChargeStoreKey(receipt.Reference)}, store.forever)
+	assert.Empty(t, store.broadcastExpiries)
 	_, exists, err := store.Get(ctx, tempo.ChargeStoreKey(receipt.Reference))
 	require.NoError(t, err)
 	assert.True(t, exists)
 }
 
-func TestExpireReplayKeysRequiresExpiringStore(t *testing.T) {
-	_, err := NewIntent(IntentConfig{Store: newRecordingStore(), ExpireReplayKeys: true})
-	require.ErrorContains(t, err, "ExpireReplayKeys requires a Store that implements tempo.ExpiringStore")
-	_, err = New(Config{Store: newRecordingStore(), Recipient: testRecipient, Currencies: []string{testCurrency}, ExpireReplayKeys: true})
-	require.ErrorContains(t, err, "ExpireReplayKeys requires")
+func TestTempoChargeRequiresReleaseClaimWithTryClaim(t *testing.T) {
+	_, err := NewIntent(IntentConfig{Store: claimOnlyStore{newRecordingStore()}})
+	require.ErrorContains(t, err, "atomic ReleaseClaim support")
+	_, err = New(Config{Store: claimOnlyStore{newRecordingStore()}, Recipient: testRecipient, Currencies: []string{testCurrency}})
+	require.ErrorContains(t, err, "atomic ReleaseClaim support")
 
-	intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), ExpireReplayKeys: true})
+	// A store without Update cannot claim replay keys.
+	_, err = NewIntent(IntentConfig{Store: baseOnlyStore{tempo.NewMemoryStore()}})
+	require.ErrorContains(t, err, "must implement tempo.AtomicStore")
+	_, err = New(Config{Store: baseOnlyStore{tempo.NewMemoryStore()}, Recipient: testRecipient, Currencies: []string{testCurrency}})
+	require.ErrorContains(t, err, "must implement tempo.AtomicStore")
+
+	// A store with only Update claims and releases through it.
+	intent, err := NewIntent(IntentConfig{Store: updateOnlyStore{tempo.NewMemoryStore()}, ExpireReplayKeys: true})
 	require.NoError(t, err)
 	assert.True(t, intent.expireReplayKeys)
+}
+
+// claimOnlyStore has a TryClaim fast path but no ReleaseClaim.
+type claimOnlyStore struct{ s *recordingStore }
+
+func (c claimOnlyStore) Get(ctx context.Context, key string) (string, bool, error) {
+	return c.s.Get(ctx, key)
+}
+func (c claimOnlyStore) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
+	return c.s.Put(ctx, key, value, options...)
+}
+func (c claimOnlyStore) Delete(ctx context.Context, key string) error { return c.s.Delete(ctx, key) }
+func (c claimOnlyStore) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
+	return c.s.Update(ctx, key, fn)
+}
+func (c claimOnlyStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
+	return c.s.TryClaim(ctx, key, expires, owner...)
+}
+
+// baseOnlyStore is a custom store with only store.Store's methods.
+type baseOnlyStore struct{ s *tempo.MemoryStore }
+
+func (b baseOnlyStore) Get(ctx context.Context, key string) (string, bool, error) {
+	return b.s.Get(ctx, key)
+}
+func (b baseOnlyStore) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
+	return b.s.Put(ctx, key, value, options...)
+}
+func (b baseOnlyStore) Delete(ctx context.Context, key string) error { return b.s.Delete(ctx, key) }
+
+// updateOnlyStore is a custom store with only store.AtomicStore's methods.
+type updateOnlyStore struct{ s *tempo.MemoryStore }
+
+func (u updateOnlyStore) Get(ctx context.Context, key string) (string, bool, error) {
+	return u.s.Get(ctx, key)
+}
+func (u updateOnlyStore) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
+	return u.s.Put(ctx, key, value, options...)
+}
+func (u updateOnlyStore) Delete(ctx context.Context, key string) error { return u.s.Delete(ctx, key) }
+func (u updateOnlyStore) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
+	return u.s.Update(ctx, key, fn)
 }
 
 func TestReplayClaimExpiryRequiresChallengeExpiry(t *testing.T) {
