@@ -748,9 +748,6 @@ func ParseCredential(header string) (*Credential, error) {
 		Expires: anyStr(challengeMap["expires"]),
 		Digest:  anyStr(challengeMap["digest"]),
 	}
-	if err := validateDigest(echo.Digest); err != nil {
-		return nil, err
-	}
 
 	// A null header is absent, as for JSON challenges.
 	rawHeader, hasHeader := challengeMap["header"]
@@ -823,6 +820,11 @@ func ParseCredential(header string) (*Credential, error) {
 			return nil, fmt.Errorf("mpp: credential source must be a string")
 		}
 		source = s
+	}
+	// The digest is checked last, so a refusal for it means every other
+	// field of the credential is valid.
+	if err := validateDigest(echo.Digest); err != nil {
+		return nil, err
 	}
 
 	return &Credential{

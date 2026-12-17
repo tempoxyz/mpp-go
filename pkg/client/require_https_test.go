@@ -263,6 +263,17 @@ func TestCallerCredentialWithoutRealmAtSizeLimit(t *testing.T) {
 	assert.False(t, dispatched)
 }
 
+func TestInvalidDigestMetadataIsNotUnreadable(t *testing.T) {
+	// A Payment-shaped value in another header that is not otherwise a valid
+	// credential stays metadata, even when its digest is invalid.
+	value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(`{"challenge":{"digest":"sha-512=:AAAA:"},"payload":{}}`))
+	header := http.Header{}
+	header.Set("X-Status", value)
+	_, unreadable, _, cred := callerCredential(header)
+	assert.False(t, unreadable)
+	assert.Nil(t, cred)
+}
+
 func TestCallerCredentialWithInvalidDigestIsUnreadable(t *testing.T) {
 	// A caller's credential refused only for its digest names a payment the
 	// caller may have made: it is unreadable, never metadata.

@@ -724,7 +724,7 @@ func isOverSizeLimit(err error) bool {
 
 // isInvalidDigest reports whether err is ParseCredential's refusal of a
 // challenge echo whose digest is not a sha-256= value. That check runs after
-// the size and encoding checks, so the value is a credential that names a
+// every other check, so the value is a well-formed credential that names a
 // payment the caller may already have made.
 func isInvalidDigest(err error) bool {
 	return err != nil && strings.HasSuffix(err.Error(), "invalid digest format")
