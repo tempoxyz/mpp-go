@@ -663,7 +663,8 @@ func callerCredential(header http.Header) (sent, unreadable bool, challenge *mpp
 		}
 		// A value that passed every check but realm or header is a
 		// credential, not metadata, even when its compatibility read fails.
-		unreadable = unreadable || errors.Is(err, errCallerCredentialUnreadable)
+		// So is one refused only for its digest.
+		unreadable = unreadable || errors.Is(err, errCallerCredentialUnreadable) || isInvalidDigest(err)
 	}
 	return true, unreadable, nil, nil
 }
@@ -719,6 +720,14 @@ func parseCallerCredential(value string) (cred *mpp.Credential, realmless bool, 
 // value over the size limit.
 func isOverSizeLimit(err error) bool {
 	return err != nil && strings.HasSuffix(err.Error(), "Authorization header exceeds maximum size")
+}
+
+// isInvalidDigest reports whether err is ParseCredential's refusal of a
+// challenge echo whose digest is not a sha-256= value. That check runs after
+// the size and encoding checks, so the value is a credential that names a
+// payment the caller may already have made.
+func isInvalidDigest(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "invalid digest format")
 }
 
 // isMissingRealm reports whether err is ParseCredential's refusal of a

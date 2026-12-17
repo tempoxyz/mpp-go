@@ -499,6 +499,9 @@ func formatAuthenticateStrict(c *Challenge, realm string) (string, error) {
 	if _, err := parseAdvertisedCredentialHeader(c.Header); err != nil {
 		return "", err
 	}
+	if err := validateDigest(c.Digest); err != nil {
+		return "", err
+	}
 	return formatAuthenticate(c, realm, true)
 }
 
@@ -872,6 +875,9 @@ func validateCredential(c *Credential) error {
 		return fmt.Errorf("mpp: credential challenge missing required field: request")
 	}
 	if _, err := parseAdvertisedCredentialHeader(c.Challenge.Header); err != nil {
+		return err
+	}
+	if err := validateDigest(c.Challenge.Digest); err != nil {
 		return err
 	}
 	if c.Payload == nil {

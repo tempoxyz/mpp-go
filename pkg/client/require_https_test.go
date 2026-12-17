@@ -262,3 +262,20 @@ func TestCallerCredentialWithoutRealmAtSizeLimit(t *testing.T) {
 	assert.ErrorIs(t, err, ErrHTTPSRequired)
 	assert.False(t, dispatched)
 }
+
+func TestCallerCredentialWithInvalidDigestIsUnreadable(t *testing.T) {
+	// A caller's credential refused only for its digest names a payment the
+	// caller may have made: it is unreadable, never metadata.
+	raw := `{"challenge":{"id":"abc","realm":"api.example.com","method":"tempo","intent":"charge","request":"e30","digest":"sha-512=:AAAA:"},"payload":{}}`
+	value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(raw))
+	_, err := mpp.ParseCredential(value)
+	require.ErrorContains(t, err, "invalid digest format")
+	for _, name := range []string{mpp.HeaderAuthorization, "X-Payment-Credential"} {
+		header := http.Header{}
+		header.Set(name, value)
+		sent, unreadable, _, cred := callerCredential(header)
+		assert.True(t, sent, name)
+		assert.True(t, unreadable, name)
+		assert.Nil(t, cred, name)
+	}
+}
