@@ -1,6 +1,7 @@
 package chargeserver
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"time"
@@ -86,6 +87,14 @@ type Config struct {
 	//
 	// Deprecated: Use CredentialGrace, which also covers hash credentials.
 	ZoneCredentialGrace time.Duration
+	// PrepareBroadcast receives a transaction credential's exact final bytes
+	// before broadcast; see IntentConfig.PrepareBroadcast. It can't be
+	// combined with Relay.
+	PrepareBroadcast func(ctx context.Context, serializedTransaction string) error
+	// SimulateBeforeBroadcast set to false skips the pre-broadcast
+	// simulations of payer-funded transactions; see
+	// IntentConfig.SimulateBeforeBroadcast. It can't be combined with Relay.
+	SimulateBeforeBroadcast *bool
 	// Relay delegates credential validation and finalization to Tempo API or
 	// a compatible MPP relay. It cannot be combined with Intent.
 	Relay *RelayConfig
@@ -93,9 +102,11 @@ type Config struct {
 
 // New constructs a Tempo charge method from one config struct. It returns an
 // error when the configuration is invalid: a missing replay Store (without
-// Relay), an invalid currency or fee-payer configuration, or Intent combined
-// with Relay. Without Recipient it logs a warning, since only routes that set
-// ChargeParams.Recipient can then be paid.
+// Relay), an invalid currency or fee-payer configuration, Intent combined
+// with Relay, or local broadcast options (PrepareBroadcast,
+// SimulateBeforeBroadcast) combined with Relay or Intent. Without Recipient
+// it logs a warning, since only routes that set ChargeParams.Recipient can
+// then be paid.
 //
 // Without Currencies, the method accepts
 // tempo.DefaultCurrenciesForChain for the configured chain, or for the chain
@@ -109,6 +120,11 @@ func New(config Config) (*Method, error) {
 	// hash or zone credential settled before its challenge expired.
 	if config.Relay != nil && resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace) != 0 {
 		return nil, fmt.Errorf("tempo server: CredentialGrace is not supported with Relay")
+	}
+	// A relay broadcasts credentials itself, so the local broadcast that
+	// runs these never does.
+	if config.Relay != nil && (config.PrepareBroadcast != nil || (config.SimulateBeforeBroadcast != nil && !*config.SimulateBeforeBroadcast)) {
+		return nil, fmt.Errorf("tempo server: PrepareBroadcast and SimulateBeforeBroadcast false are not supported with Relay")
 	}
 	if _, err := resolveCurrencies(config.Currencies, config.ChainID); err != nil {
 		return nil, err
@@ -125,6 +141,9 @@ func New(config Config) (*Method, error) {
 	}
 	if config.Intent != nil && (config.FeePayerURL != "" || config.HostedFeePayer != nil) {
 		return nil, fmt.Errorf("tempo server: configure FeePayerURL or HostedFeePayer on the IntentConfig of Config.Intent")
+	}
+	if config.Intent != nil && (config.PrepareBroadcast != nil || config.SimulateBeforeBroadcast != nil) {
+		return nil, fmt.Errorf("tempo server: configure PrepareBroadcast and SimulateBeforeBroadcast on the IntentConfig of Config.Intent")
 	}
 	if methodConfig.Intent == nil {
 		buildIntent := NewIntent
@@ -144,6 +163,9 @@ func New(config Config) (*Method, error) {
 			Store:              config.Store,
 			ExpireReplayKeys:   config.ExpireReplayKeys,
 			CredentialGrace:    resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace),
+
+			PrepareBroadcast:        config.PrepareBroadcast,
+			SimulateBeforeBroadcast: config.SimulateBeforeBroadcast,
 		})
 		if err != nil {
 			return nil, err

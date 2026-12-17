@@ -1,5 +1,19 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.10`
+
+### Patch Changes
+
+- `ParseChallenge` read auth-param names as tokens (RFC 9110 `1*tchar`), so a Payment Challenge with an extension auth-param whose name contains a tchar such as `.` or `~` parsed instead of failing, as in mppx. (by @brendanjryan, [#423](https://github.com/tempoxyz/mpp-go/pull/423))
+- Added `Challenge.IsSamePayment`, which reports whether a freshly issued Challenge asks for the payment a payer approved, ignoring the ID, expiry, issuance-only opaque metadata (such as `_mpp_nonce`) and Tempo session snapshots, as mppx's `Challenge.isSamePayment` does. (by @brendanjryan, [#402](https://github.com/tempoxyz/mpp-go/pull/402))
+- Added `PrepareBroadcast` and `SimulateBeforeBroadcast` to the Tempo charge server, to receive a transaction's exact final bytes before broadcast and to skip pre-broadcast simulations of payer-funded transactions (sponsored transactions always simulate). A reverted receipt for the final transaction now fails with `Details["revertedTransaction"]` set to its hash. (by @brendanjryan, [#411](https://github.com/tempoxyz/mpp-go/pull/411))
+- Added prices, payment methods and retry instructions to HTTP 402 problem hints, covering every offered Challenge, as mppx does. Other 402 problems without a hint now say how to recover without paying twice. (by @brendanjryan, [#405](https://github.com/tempoxyz/mpp-go/pull/405))
+- Challenges and Credentials rejected a digest that did not start with `sha-256=` when parsed, decoded from JSON, created or formatted, as mppx does. (by @brendanjryan, [#428](https://github.com/tempoxyz/mpp-go/pull/428))
+- Raised the sponsored gas limit to 8 million for fee-payer transactions that carry an inline key authorization. Other transactions keep the 2 million limit. (by @brendanjryan, [#407](https://github.com/tempoxyz/mpp-go/pull/407))
+- Added `mpp.PaymentStage` and `mpp.WithPaymentStage`: the error a `PaymentFailed` hook receives now names the verification step that raised it (such as `simulateTempoTransaction` or `sendRawTransaction` for Tempo charges), like the `stage` of mppx's `payment.failed`. (by @brendanjryan, [#409](https://github.com/tempoxyz/mpp-go/pull/409))
+- Added `server.ChallengeRebuilder`: a method that opts in gets a retry Challenge built from its requests again without the Credential after it rejects one, as mppx's `rebuildChallengeOnFailure` does. A rebuild that fails or takes longer than 2 seconds falls back to the original Challenge. (by @brendanjryan, [#403](https://github.com/tempoxyz/mpp-go/pull/403))
+- Added `tempo.ExpiringPutStore`, an optional `PutUntil` that stores a value with an expiry, implemented by `MemoryStore`, `redisstore.Store` and `sqlstore.Store`. With `ExpireReplayKeys`, the Tempo charge now writes the Receipt it keeps for recovering a lost response with its recovery window as that expiry. (by @brendanjryan, [#419](https://github.com/tempoxyz/mpp-go/pull/419))
+
 ## `github.com/tempoxyz/mpp-go@0.13.9`
 
 ### Patch Changes

@@ -2,6 +2,7 @@ package tempo
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,25 @@ type ExpiringStore interface {
 	PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error)
 }
 
+// ExpiringPutStore is an optional extension of Store whose values can expire,
+// like mppx's Store.put with a ttlMs.
+//
+// With ExpireReplayKeys, the Tempo charge verifier writes the Receipt it keeps
+// for recovering a lost response with PutUntil when the store implements it,
+// so the store reclaims the record once it can no longer be used; otherwise,
+// or when PutUntil fails, it falls back to Put.
+// A store that embeds MemoryStore, redisstore.Store or sqlstore.Store and
+// overrides Put must also override PutUntil.
+type ExpiringPutStore interface {
+	Store
+	// PutUntil stores value, replacing any existing entry and its expiry, and
+	// keeps it until expiresAt: Get must report it as missing, and
+	// PutIfAbsent and PutIfAbsentUntil must treat the key as unused, once it
+	// has expired. It returns an error, storing nothing, when expiresAt is
+	// not in the future. A later Put replaces the expiry.
+	PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error
+}
+
 // memoryStoreSweepInterval bounds how often MemoryStore scans for expired
 // entries that were never read again.
 const memoryStoreSweepInterval = time.Minute
@@ -59,7 +79,10 @@ type MemoryStore struct {
 	lastSweep time.Time
 }
 
-var _ ExpiringStore = (*MemoryStore)(nil)
+var (
+	_ ExpiringStore    = (*MemoryStore)(nil)
+	_ ExpiringPutStore = (*MemoryStore)(nil)
+)
 
 // NewMemoryStore constructs an in-memory replay-protection store.
 func NewMemoryStore() *MemoryStore {
@@ -83,6 +106,29 @@ func (s *MemoryStore) Put(_ context.Context, key, value string) error {
 	delete(s.expiries, key)
 	return nil
 }
+
+// PutUntil stores a value, replacing any existing entry and its expiry, and
+// keeps it until expiresAt. It returns an error, storing nothing, when
+// expiresAt is not in the future.
+func (s *MemoryStore) PutUntil(_ context.Context, key, value string, expiresAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if !expiresAt.After(now) {
+		return errPutUntilPast
+	}
+	s.sweepExpiredLocked(now)
+	if s.expiries == nil {
+		s.expiries = map[string]time.Time{}
+	}
+	s.values[key] = value
+	s.expiries[key] = expiresAt
+	return nil
+}
+
+// errPutUntilPast reports a PutUntil whose expiry is not in the future, as
+// mppx rejects a ttlMs that is not positive.
+var errPutUntilPast = errors.New("tempo: PutUntil expiry must be in the future")
 
 // PutIfAbsent stores a replay-protection value only when the key is unused.
 func (s *MemoryStore) PutIfAbsent(_ context.Context, key, value string) (bool, error) {
