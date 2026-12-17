@@ -427,6 +427,9 @@ func ParseChallenge(header string) (*Challenge, error) {
 		}
 	}
 	digest := params["digest"]
+	if err := validateDigest(digest); err != nil {
+		return nil, err
+	}
 	description := params["description"]
 	rawHeader, hasHeader := params["header"]
 	credentialHeader, err := parseReceivedCredentialHeader(rawHeader, hasHeader)
@@ -494,6 +497,9 @@ func FormatChallenge(c *Challenge) (string, error) {
 
 func formatAuthenticateStrict(c *Challenge, realm string) (string, error) {
 	if _, err := parseAdvertisedCredentialHeader(c.Header); err != nil {
+		return "", err
+	}
+	if err := validateDigest(c.Digest); err != nil {
 		return "", err
 	}
 	return formatAuthenticate(c, realm, true)
@@ -815,6 +821,11 @@ func ParseCredential(header string) (*Credential, error) {
 		}
 		source = s
 	}
+	// The digest is checked last, so a refusal for it means every other
+	// field of the credential is valid.
+	if err := validateDigest(echo.Digest); err != nil {
+		return nil, err
+	}
 
 	return &Credential{
 		Challenge: echo,
@@ -866,6 +877,9 @@ func validateCredential(c *Credential) error {
 		return fmt.Errorf("mpp: credential challenge missing required field: request")
 	}
 	if _, err := parseAdvertisedCredentialHeader(c.Challenge.Header); err != nil {
+		return err
+	}
+	if err := validateDigest(c.Challenge.Digest); err != nil {
 		return err
 	}
 	if c.Payload == nil {
@@ -1255,4 +1269,13 @@ func anyStr(v any) string {
 		return s
 	}
 	return fmt.Sprintf("%v", v)
+}
+
+// validateDigest rejects a digest that is not an RFC 9530 "sha-256=" value,
+// as mppx's Challenge schema does. An empty digest reads as absent.
+func validateDigest(digest string) error {
+	if digest != "" && !strings.HasPrefix(digest, "sha-256=") {
+		return fmt.Errorf("mpp: invalid digest format")
+	}
+	return nil
 }
