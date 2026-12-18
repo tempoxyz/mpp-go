@@ -225,8 +225,28 @@ func TestStoreTryClaimUnusedKeyRunsNoScript(t *testing.T) {
 		require.NoError(t, err, key)
 		assert.False(t, claimed, "a live claim refuses another, %s", key)
 	}
-	assert.InDelta(t, time.Hour.Seconds(), server.TTL("expiring").Seconds(), 2)
-	assert.InDelta(t, time.Hour.Seconds(), server.TTL("whole-second").Seconds(), 2)
+	assert.InDelta(t, time.Hour.Seconds(), server.TTL("expiring").Seconds(), 1.1)
+	assert.InDelta(t, time.Hour.Seconds(), server.TTL("whole-second").Seconds(), 1.1)
 	assert.Zero(t, server.TTL("never"))
 	assert.Zero(t, server.TTL("after-mppx-limit"))
+}
+
+func TestStoreTryClaimNeverExpiresEarly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { client.Close() })
+	st := New(client)
+
+	// A deadline 900 ms into a second: a whole-second EXAT truncated down
+	// would drop the claim 900 ms early.
+	now := time.Now()
+	server.SetTime(now)
+	expires := time.Unix(now.Unix()+60, 900*int64(time.Millisecond))
+	claimed, err := store.TryClaim(ctx, st, "k", expires)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	assert.GreaterOrEqual(t, server.TTL("k"), expires.Sub(now), "Redis keeps the claim at least until expires")
+	assert.Less(t, server.TTL("k"), expires.Sub(now)+time.Second)
 }

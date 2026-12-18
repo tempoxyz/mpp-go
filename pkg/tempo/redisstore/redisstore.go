@@ -99,8 +99,8 @@ func ceilMillis(d time.Duration) time.Duration {
 // TryClaim records the store.ReplayMarker for expires and owner at key,
 // mppx's tryClaim; call it through store.TryClaim. A key that is unused is
 // claimed with one plain SET NX command, no script. A claim that expires gets
-// a PXAT deadline (rounded up to the millisecond; Redis 6.2 or later), so
-// Redis drops it at expires. A claim kept forever (expires at or after mppx's
+// an EXAT deadline (rounded up to the second; Redis 6.2 or later), so
+// Redis never drops it before expires. A claim kept forever (expires at or after mppx's
 // largest expiry, the Tempo charge's deadline for keys it never releases) gets
 // no Redis expiry, as a value Put without a TTL: volatile-* eviction policies
 // never evict it, and it works on any Redis version. When the key holds a
@@ -124,7 +124,11 @@ func (s *Store) TryClaim(ctx context.Context, key string, expires time.Time, own
 		}
 	} else {
 		at = strconv.FormatInt(ms, 10)
-		err = s.client.SetArgs(ctx, key, marker, redis.SetArgs{Mode: "NX", ExpireAt: time.UnixMilli(ms)}).Err()
+		// go-redis's SetArgs ExpireAt sends EXAT in whole seconds, so the
+		// deadline is rounded up to the next second: Redis never drops the
+		// claim before expires, and a marker that lapsed but is still held
+		// for the rest of that second is replaced by the fallback below.
+		err = s.client.SetArgs(ctx, key, marker, redis.SetArgs{Mode: "NX", ExpireAt: exat(ms)}).Err()
 		if err == nil {
 			return true, nil
 		}
@@ -156,6 +160,16 @@ func pxat(t time.Time) int64 {
 		ms++
 	}
 	return ms
+}
+
+// exat returns ms (Unix milliseconds) rounded up to a whole second, EXAT's
+// unit, so a key never expires before ms.
+func exat(ms int64) time.Time {
+	sec := ms / 1000
+	if ms%1000 != 0 {
+		sec++
+	}
+	return time.Unix(sec, 0)
 }
 
 // compareAndSwap applies a change to KEYS[1] only if it still holds the value

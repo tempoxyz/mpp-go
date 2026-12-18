@@ -3643,7 +3643,8 @@ func (i *Intent) saveSettled(ctx context.Context, credential *mpp.Credential, re
 // for request, and uses its one replay: the record is deleted, in one
 // store.Update, as mppx's takeSettled, so concurrent copies of the Credential
 // recover it once. A record read after it expired is deleted and recovers
-// nothing, and so do Store errors. It implements paymentreplay.Recoverer for
+// nothing, and so do Store errors; a record taken before the use-key claim
+// below fails with an error is put back for a later retry. It implements paymentreplay.Recoverer for
 // server.Mpp.
 //
 // Releases before store.Update instead claimed the use key settledUseKey
@@ -3656,7 +3657,10 @@ func (i *Intent) TakeSettledPayment(ctx context.Context, credential *mpp.Credent
 		return nil
 	}
 	digest := request.Digest()
-	var expiresAt time.Time
+	var (
+		expiresAt time.Time
+		taken     string
+	)
 	receipt, err := store.Update[*mpp.Receipt](context.WithoutCancel(ctx), i.store, key, func(value string, exists bool) (store.Change, error) {
 		if !exists {
 			return store.Change{}, nil
@@ -3675,16 +3679,35 @@ func (i *Intent) TakeSettledPayment(ctx context.Context, credential *mpp.Credent
 		if err != nil {
 			return store.Change{}, nil
 		}
-		expiresAt = time.UnixMilli(record.Expires)
+		expiresAt, taken = time.UnixMilli(record.Expires), value
 		return store.Change{Op: store.ChangeDelete, Result: receipt}, nil
 	})
 	if err != nil || receipt == nil {
 		return nil
 	}
-	if !i.claimSettledUse(ctx, key, expiresAt) {
+	claimed, err := i.claimSettledUse(ctx, key, expiresAt)
+	if err != nil {
+		// The claim failed, so whether an earlier release took the replay is
+		// unknown: put the record back for a later retry instead of losing
+		// the Receipt. A retry that then finds the use key taken recovers
+		// nothing, so the payment is still recovered at most once.
+		i.restoreSettled(ctx, key, taken, expiresAt)
+		return nil
+	}
+	if !claimed {
 		return nil
 	}
 	return receipt
+}
+
+// restoreSettled puts back a settled record TakeSettledPayment deleted, as
+// saveSettled wrote it, until the record expires.
+func (i *Intent) restoreSettled(ctx context.Context, key, value string, expiresAt time.Time) {
+	ttl := time.Until(expiresAt)
+	if ttl <= 0 {
+		return
+	}
+	_ = i.store.Put(expiring.WithOwnExpiry(context.WithoutCancel(ctx)), key, value, store.PutOptions{TTL: ttl})
 }
 
 // settledUseKey is the key releases before store.Update claimed (with
@@ -3693,10 +3716,16 @@ func settledUseKey(key string) string {
 	return key + ":used"
 }
 
-// claimSettledUse claims the settled record's use key until the record
-// expires, reporting whether this server took the replay; one an earlier
-// release claimed (a raw value) or a Store error refuses it.
-func (i *Intent) claimSettledUse(ctx context.Context, key string, expiresAt time.Time) bool {
-	claimed, err := store.TryClaim(context.WithoutCancel(ctx), i.store, settledUseKey(key), expiresAt)
-	return err == nil && claimed
+// claimSettledUse claims the settled record's use key, reporting whether
+// this server took the replay; one an earlier release claimed (a raw value)
+// refuses it. As in earlier releases, the claim expires with the record only
+// with ExpireReplayKeys and is otherwise kept forever (neverExpires), so
+// without ExpireReplayKeys it needs no expiring Store command, such as SET
+// PXAT, which needs Redis 6.2.
+func (i *Intent) claimSettledUse(ctx context.Context, key string, expiresAt time.Time) (bool, error) {
+	deadline := neverExpires
+	if i.expireReplayKeys {
+		deadline = expiresAt
+	}
+	return store.TryClaim(context.WithoutCancel(ctx), i.store, settledUseKey(key), deadline)
 }

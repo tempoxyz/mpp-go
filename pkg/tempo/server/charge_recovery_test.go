@@ -346,3 +346,61 @@ func TestTakeSettledPaymentHonorsEarlierReleaseUseKey(t *testing.T) {
 		assert.True(t, used, "the use key is claimed")
 	})
 }
+
+// A Store error on the use-key claim puts the taken record back, so a later
+// retry of the same Credential still recovers its Receipt.
+func TestTakeSettledPaymentKeepsRecordWhenUseClaimFails(t *testing.T) {
+	ctx := context.Background()
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	key, ok := settledStoreKey(credential)
+	require.True(t, ok)
+	st := &failNthClaimStore{MemoryStore: tempo.NewMemoryStore(), failOn: 1}
+	intent, err := NewIntent(IntentConfig{Store: st})
+	require.NoError(t, err)
+	intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+	saved, exists, err := st.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request), "a failed claim recovers nothing")
+	restored, exists, err := st.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, exists, "the record is put back")
+	assert.Equal(t, saved, restored)
+
+	receipt := intent.TakeSettledPayment(ctx, credential, request)
+	require.NotNil(t, receipt, "a retry recovers the Receipt")
+	assert.Equal(t, testReceiptHash, receipt.Reference)
+	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request), "the replay is used once")
+}
+
+// Without ExpireReplayKeys the use key is claimed forever, as earlier
+// releases did, so the claim needs no expiring Store command (SET PXAT needs
+// Redis 6.2); with it, the claim expires with the record.
+func TestTakeSettledPaymentUseKeyExpiry(t *testing.T) {
+	ctx := context.Background()
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	key, ok := settledStoreKey(credential)
+	require.True(t, ok)
+	for _, expire := range []bool{false, true} {
+		st := &expiringRecordingStore{MemoryStore: tempo.NewMemoryStore(), expiries: map[string]time.Time{}}
+		intent, err := NewIntent(IntentConfig{Store: st, ExpireReplayKeys: expire})
+		require.NoError(t, err)
+		intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+		require.NotNil(t, intent.TakeSettledPayment(ctx, credential, request))
+		if expire {
+			assert.Empty(t, st.forever)
+			assert.WithinDuration(t, time.Now().Add(time.Minute+zone.RedemptionGrace), st.expiries[key+":used"], 5*time.Second)
+		} else {
+			assert.Equal(t, []string{key + ":used"}, st.forever)
+		}
+	}
+}
