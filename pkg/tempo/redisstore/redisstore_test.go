@@ -2,6 +2,8 @@ package redisstore
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,18 +12,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
 
 // Store must satisfy the stores the Tempo charge verifier accepts.
-var _ tempo.ExpiringStore = (*Store)(nil)
+var _ tempo.AtomicStore = (*Store)(nil)
 
 func TestStoreOperations(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name string
-		ttl  time.Duration
 		run  func(*testing.T, *Store, *miniredis.Miniredis)
 	}{
 		{
@@ -63,42 +65,6 @@ func TestStoreOperations(t *testing.T) {
 			},
 		},
 		{
-			name: "put if absent only inserts once",
-			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
-				t.Helper()
-				inserted, err := store.PutIfAbsent(context.Background(), "k", "first")
-				if !assert.NoErrorf(t, err,
-					"first PutIfAbsent() error = %v", err) {
-					return
-				}
-				if !assert.True(t, inserted,
-					"first PutIfAbsent() = false, want true") {
-					return
-				}
-
-				inserted, err = store.PutIfAbsent(context.Background(), "k", "second")
-				if !assert.NoErrorf(t, err,
-					"second PutIfAbsent() error = %v", err) {
-					return
-				}
-				if !assert.False(t, inserted,
-					"second PutIfAbsent() = true, want false") {
-					return
-				}
-
-				value, ok, err := store.Get(context.Background(), "k")
-				if !assert.NoErrorf(t, err,
-					"Get() error = %v", err) {
-					return
-				}
-				if !assert.Falsef(t, !ok || value != "first",
-					"Get() = (%q, %t), want (\"first\", true)", value, ok) {
-					return
-				}
-
-			},
-		},
-		{
 			name: "delete removes key",
 			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
 				t.Helper()
@@ -129,55 +95,15 @@ func TestStoreOperations(t *testing.T) {
 			},
 		},
 		{
-			name: "ttl expires key",
-			ttl:  time.Minute,
+			name: "put without a ttl never expires",
 			run: func(t *testing.T, store *Store, server *miniredis.Miniredis) {
 				t.Helper()
-				{
-					err := store.Put(context.Background(), "k", "v")
-					if !assert.NoErrorf(t, err,
-						"Put() error = %v", err) {
-						return
-					}
-				}
-
-				server.FastForward(time.Minute + time.Second)
-				{
-					value, ok, err := store.Get(context.Background(), "k")
-					if !assert.Falsef(t, err != nil || ok || value != "",
-						"Get() after expiry = (%q, %t, %v), want (\"\", false, nil)", value, ok, err) {
-						return
-					}
-				}
-
-			},
-		},
-		{
-			name: "put if absent stays persistent with ttl",
-			ttl:  time.Minute,
-			run: func(t *testing.T, store *Store, server *miniredis.Miniredis) {
-				t.Helper()
-				inserted, err := store.PutIfAbsent(context.Background(), "k", "v")
-				if !assert.NoErrorf(t, err,
-					"PutIfAbsent() error = %v", err) {
-					return
-				}
-				if !assert.True(t, inserted,
-					"PutIfAbsent() = false, want true") {
-					return
-				}
-
+				require.NoError(t, store.Put(context.Background(), "k", "v"))
 				server.FastForward(time.Minute + time.Second)
 				value, ok, err := store.Get(context.Background(), "k")
-				if !assert.NoErrorf(t, err,
-					"Get() error = %v", err) {
-					return
-				}
-				if !assert.Falsef(t, !ok || value != "v",
-					"Get() = (%q, %t), want (\"v\", true)", value, ok) {
-					return
-				}
-
+				require.NoError(t, err)
+				assert.True(t, ok, "a Put without a TTL never expires, as in mppx")
+				assert.Equal(t, "v", value)
 			},
 		},
 	}
@@ -198,12 +124,12 @@ func TestStoreOperations(t *testing.T) {
 			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 			defer client.Close()
 
-			tt.run(t, New(client, tt.ttl), server)
+			tt.run(t, New(client), server)
 		})
 	}
 }
 
-func TestStorePutIfAbsentUntil(t *testing.T) {
+func TestStoreTryClaimUsesAbsoluteDeadline(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	server, err := miniredis.Run()
@@ -211,98 +137,116 @@ func TestStorePutIfAbsentUntil(t *testing.T) {
 	defer server.Close()
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	defer client.Close()
-	store := New(client, 0)
-
-	ok, err := store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(-time.Second))
-	require.NoError(t, err)
-	assert.False(t, ok, "an expiry in the past must not claim")
-	assert.False(t, server.Exists("k"))
-
-	ok, err = store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(time.Minute))
-	require.NoError(t, err)
-	require.True(t, ok)
-	ttl := server.TTL("k")
-	assert.Greater(t, ttl, 59*time.Second)
-	assert.LessOrEqual(t, ttl, time.Minute+time.Second)
-
-	ok, err = store.PutIfAbsentUntil(ctx, "k", "other", time.Now().Add(time.Hour))
-	require.NoError(t, err)
-	assert.False(t, ok)
-	ok, err = store.PutIfAbsent(ctx, "k", "other")
-	require.NoError(t, err)
-	assert.False(t, ok)
-
-	server.FastForward(time.Minute + time.Second)
-	_, found, err := store.Get(ctx, "k")
-	require.NoError(t, err)
-	assert.False(t, found)
-	ok, err = store.PutIfAbsentUntil(ctx, "k", "again", time.Now().Add(time.Minute))
-	require.NoError(t, err)
-	assert.True(t, ok)
-}
-
-func TestStorePutIfAbsentUntilUsesAbsoluteDeadline(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	server, err := miniredis.Run()
-	require.NoError(t, err)
-	defer server.Close()
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer client.Close()
-	store := New(client, 0)
+	st := New(client)
 
 	// The Redis server's clock is an hour behind the verifier's. A TTL
 	// derived from the verifier's clock would expire the key an hour before
-	// expiresAt by the server's clock; an absolute deadline does not.
+	// expires by the server's clock; an absolute deadline does not.
 	now := time.Now()
 	server.SetTime(now.Add(-time.Hour))
-	expiresAt := now.Add(time.Minute)
-	ok, err := store.PutIfAbsentUntil(ctx, "k", "v", expiresAt)
+	claimed, err := store.TryClaim(ctx, st, "k", now.Add(time.Minute))
 	require.NoError(t, err)
-	require.True(t, ok)
+	require.True(t, claimed)
 	assert.Greater(t, server.TTL("k"), time.Hour)
 
 	server.FastForward(time.Hour)
-	_, found, err := store.Get(ctx, "k")
+	_, found, err := st.Get(ctx, "k")
 	require.NoError(t, err)
 	assert.True(t, found, "the key must outlive the verifier's TTL estimate")
 }
 
-var _ tempo.ExpiringPutStore = (*Store)(nil)
-
-func TestStorePutUntil(t *testing.T) {
+func TestStoreTryClaimWithoutEnd(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	server, err := miniredis.Run()
-	require.NoError(t, err)
-	defer server.Close()
+	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer client.Close()
-	store := New(client, 0)
+	t.Cleanup(func() { client.Close() })
+	st := New(client)
 
-	require.Error(t, store.PutUntil(ctx, "k", "v", time.Now().Add(-time.Second)))
-	assert.False(t, server.Exists("k"))
-
-	require.NoError(t, store.Put(ctx, "k", "old"))
-	require.NoError(t, store.PutUntil(ctx, "k", "v", time.Now().Add(time.Minute)))
-	ttl := server.TTL("k")
-	assert.Greater(t, ttl, 59*time.Second)
-	assert.LessOrEqual(t, ttl, time.Minute+time.Second)
-	value, found, err := store.Get(ctx, "k")
+	// The Tempo charge verifier claims keys it keeps forever until mppx's
+	// largest expiry, the largest JavaScript Date.
+	never := time.UnixMilli(8_640_000_000_000_000)
+	claimed, err := store.TryClaim(ctx, st, "k", never)
 	require.NoError(t, err)
-	assert.True(t, found)
-	assert.Equal(t, "v", value)
-	ok, err := store.PutIfAbsent(ctx, "k", "other")
+	require.True(t, claimed)
+	assert.Zero(t, server.TTL("k"), "a claim kept forever has no Redis expiry, so volatile-* policies never evict it")
+	server.FastForward(100 * 365 * 24 * time.Hour)
+	claimed, err = store.TryClaim(ctx, st, "k", never)
 	require.NoError(t, err)
-	assert.False(t, ok)
+	assert.False(t, claimed)
+}
 
-	server.FastForward(time.Minute + time.Second)
-	_, found, err = store.Get(ctx, "k")
+// noScripts is a go-redis hook that refuses EVAL and EVALSHA, as a Redis ACL
+// without @scripting or a proxy that blocks scripts does.
+type noScripts struct{}
+
+func (noScripts) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (noScripts) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if strings.HasPrefix(strings.ToLower(cmd.Name()), "eval") {
+			err := errors.New("NOPERM scripting is not allowed")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (noScripts) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func TestStoreTryClaimUnusedKeyRunsNoScript(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { client.Close() })
+	client.AddHook(noScripts{})
+	st := New(client)
+	// A key that holds a value goes through the compare-and-swap fallback,
+	// which needs scripts.
+	scripted := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { scripted.Close() })
+	withScripts := New(scripted)
+
+	never := time.UnixMilli(8_640_000_000_000_000)
+	for key, expires := range map[string]time.Time{
+		"expiring":         time.Now().Add(time.Hour),
+		"whole-second":     time.Unix(time.Now().Add(time.Hour).Unix(), 0),
+		"never":            never,
+		"after-mppx-limit": never.Add(time.Hour),
+	} {
+		claimed, err := store.TryClaim(ctx, st, key, expires)
+		require.NoError(t, err, key)
+		assert.True(t, claimed, key)
+		claimed, err = store.TryClaim(ctx, withScripts, key, expires)
+		require.NoError(t, err, key)
+		assert.False(t, claimed, "a live claim refuses another, %s", key)
+	}
+	assert.InDelta(t, time.Hour.Seconds(), server.TTL("expiring").Seconds(), 1.1)
+	assert.InDelta(t, time.Hour.Seconds(), server.TTL("whole-second").Seconds(), 1.1)
+	assert.Zero(t, server.TTL("never"))
+	assert.Zero(t, server.TTL("after-mppx-limit"))
+}
+
+func TestStoreTryClaimNeverExpiresEarly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { client.Close() })
+	st := New(client)
+
+	// A deadline 900 ms into a second: a whole-second EXAT truncated down
+	// would drop the claim 900 ms early.
+	now := time.Now()
+	server.SetTime(now)
+	expires := time.Unix(now.Unix()+60, 900*int64(time.Millisecond))
+	claimed, err := store.TryClaim(ctx, st, "k", expires)
 	require.NoError(t, err)
-	assert.False(t, found)
-
-	// A later Put replaces the expiry.
-	require.NoError(t, store.PutUntil(ctx, "p", "first", time.Now().Add(time.Minute)))
-	require.NoError(t, store.Put(ctx, "p", "second"))
-	assert.Zero(t, server.TTL("p"))
+	require.True(t, claimed)
+	assert.GreaterOrEqual(t, server.TTL("k"), expires.Sub(now), "Redis keeps the claim at least until expires")
+	assert.Less(t, server.TTL("k"), expires.Sub(now)+time.Second)
 }

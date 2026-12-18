@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 	chargeclient "github.com/tempoxyz/mpp-go/pkg/tempo/client"
 )
@@ -98,12 +100,20 @@ type mockRPC struct {
 	balanceErrors map[common.Address]bool
 }
 
+// recordingStore counts the verifier's store calls: replay claims
+// (TryClaim), their releases (ReleaseClaim), Updates (broadcast records and
+// settled records), Puts and Deletes.
 type recordingStore struct {
-	inner            tempo.Store
-	deleteErr        error
-	deleteCalls      int
-	putCalls         int
-	putIfAbsentCalls int
+	inner        *tempo.MemoryStore
+	deleteErr    error
+	releaseErr   error
+	deleteCalls  int
+	putCalls     int
+	putOptions   [][]store.PutOptions
+	putOwnExpiry []bool
+	claimCalls   int
+	releaseCalls int
+	updateCalls  int
 }
 
 func newRecordingStore() *recordingStore {
@@ -114,14 +124,29 @@ func (s *recordingStore) Get(ctx context.Context, key string) (string, bool, err
 	return s.inner.Get(ctx, key)
 }
 
-func (s *recordingStore) Put(ctx context.Context, key, value string) error {
+func (s *recordingStore) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
 	s.putCalls++
-	return s.inner.Put(ctx, key, value)
+	s.putOptions = append(s.putOptions, options)
+	s.putOwnExpiry = append(s.putOwnExpiry, expiring.OwnExpiry(ctx))
+	return s.inner.Put(ctx, key, value, options...)
 }
 
-func (s *recordingStore) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
-	s.putIfAbsentCalls++
-	return s.inner.PutIfAbsent(ctx, key, value)
+func (s *recordingStore) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
+	s.updateCalls++
+	return s.inner.Update(ctx, key, fn)
+}
+
+func (s *recordingStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
+	s.claimCalls++
+	return s.inner.TryClaim(ctx, key, expires, owner...)
+}
+
+func (s *recordingStore) ReleaseClaim(ctx context.Context, key, owner string) error {
+	s.releaseCalls++
+	if s.releaseErr != nil {
+		return s.releaseErr
+	}
+	return s.inner.ReleaseClaim(ctx, key, owner)
 }
 
 func (s *recordingStore) Delete(ctx context.Context, key string) error {
@@ -249,7 +274,8 @@ func TestIntentTransactionCredentialLifecycle(t *testing.T) {
 	assert.Empty(t, rpc.sentRawTxs)
 	assert.Len(t, rpc.callRequests, 1)
 	assert.Zero(t, store.putCalls)
-	assert.Zero(t, store.putIfAbsentCalls)
+	assert.Zero(t, store.claimCalls)
+	assert.Zero(t, store.updateCalls)
 	assert.Zero(t, store.deleteCalls)
 
 	receipt, err := payment.BroadcastCredential(ctx, credential)
@@ -258,7 +284,8 @@ func TestIntentTransactionCredentialLifecycle(t *testing.T) {
 	assert.Equal(t, mustTxHash(rpc.sentRawTxs[0]), receipt.Reference)
 	assert.Len(t, rpc.callRequests, 3)
 	// The replay claim and the broadcast record, deleted after settlement.
-	assert.Equal(t, 2, store.putIfAbsentCalls)
+	assert.Equal(t, 1, store.claimCalls)
+	assert.Equal(t, 1, store.updateCalls)
 	assert.Equal(t, 1, store.deleteCalls)
 }
 
@@ -316,7 +343,7 @@ func TestIntentValidateTransactionRejectsFailedSimulationWithoutMutation(t *test
 	require.ErrorContains(t, err, "transaction preflight failed")
 	assert.Empty(t, rpc.sentRawTxs)
 	assert.Len(t, rpc.callRequests, 1)
-	assert.Zero(t, store.putIfAbsentCalls)
+	assert.Zero(t, store.claimCalls)
 	assert.Zero(t, store.deleteCalls)
 }
 
@@ -339,7 +366,7 @@ func TestIntentBroadcastRejectsCredentialExpiringDuringValidation(t *testing.T) 
 	require.ErrorContains(t, err, "expired")
 	assert.Len(t, rpc.callRequests, 1)
 	assert.Empty(t, rpc.sentRawTxs)
-	assert.Zero(t, store.putIfAbsentCalls)
+	assert.Zero(t, store.claimCalls)
 	assert.Zero(t, store.deleteCalls)
 }
 
@@ -359,7 +386,7 @@ func TestIntentBroadcastSurfacesSponsoredReplayReleaseFailure(t *testing.T) {
 		return &temporpc.JSONRPCResponse{Result: rpc.callResult}, nil
 	}
 	store := newRecordingStore()
-	store.deleteErr = errors.New("delete unavailable")
+	store.releaseErr = errors.New("release unavailable")
 	intent, err := NewIntent(IntentConfig{
 		RPC:                rpc,
 		Store:              store,
@@ -369,11 +396,11 @@ func TestIntentBroadcastSurfacesSponsoredReplayReleaseFailure(t *testing.T) {
 
 	_, err = intent.Broadcast(ctx, credential, request.Map())
 	require.ErrorContains(t, err, "expired")
-	require.ErrorContains(t, err, "failed to release replay claim: delete unavailable")
+	require.ErrorContains(t, err, "failed to release replay claim: release unavailable")
 	assert.Len(t, rpc.callRequests, 2)
 	assert.Empty(t, rpc.sentRawTxs)
-	assert.Equal(t, 1, store.putIfAbsentCalls)
-	assert.Equal(t, 1, store.deleteCalls)
+	assert.Equal(t, 1, store.claimCalls)
+	assert.Equal(t, 1, store.releaseCalls)
 }
 
 func TestIntentValidatePushAndProofCredentialsDoesNotConsumeReplayState(t *testing.T) {
@@ -418,11 +445,11 @@ func TestIntentValidatePushAndProofCredentialsDoesNotConsumeReplayState(t *testi
 				require.NoError(t, err)
 				assert.Equal(t, tt.wantMode, validation.Details["mode"])
 			}
-			assert.Zero(t, store.putIfAbsentCalls)
+			assert.Zero(t, store.claimCalls)
 
 			_, err = intent.Broadcast(ctx, credential, request.Map())
 			require.NoError(t, err)
-			assert.Equal(t, 1, store.putIfAbsentCalls)
+			assert.Equal(t, 1, store.claimCalls)
 
 			// Replays are rejected before verification, by Validate too.
 			for _, call := range []func(context.Context, *mpp.Credential, map[string]any) error{
@@ -442,7 +469,7 @@ func TestIntentValidatePushAndProofCredentialsDoesNotConsumeReplayState(t *testi
 				assert.Equal(t, http.StatusPaymentRequired, replayed.Status)
 				assert.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
 			}
-			assert.Equal(t, 1, store.putIfAbsentCalls)
+			assert.Equal(t, 1, store.claimCalls)
 		})
 	}
 }
@@ -1522,19 +1549,19 @@ func TestChargeFlow_FeePayerRetryAfterDeadline(t *testing.T) {
 	assert.Empty(t, unsentRPC.sentRawTxs)
 }
 
-// failNthPutIfAbsentStore fails its failOn-th PutIfAbsent call.
-type failNthPutIfAbsentStore struct {
-	tempo.Store
+// failNthClaimStore fails its failOn-th replay claim.
+type failNthClaimStore struct {
+	*tempo.MemoryStore
 	failOn int
 	calls  int
 }
 
-func (s *failNthPutIfAbsentStore) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
+func (s *failNthClaimStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
 	s.calls++
 	if s.calls == s.failOn {
 		return false, errors.New("store unavailable")
 	}
-	return s.Store.PutIfAbsent(ctx, key, value)
+	return s.MemoryStore.TryClaim(ctx, key, expires, owner...)
 }
 
 // A sponsored payment whose final replay claim fails after the transaction is
@@ -1547,9 +1574,9 @@ func TestChargeFlow_FeePayerRetryAfterFinalClaimStoreFailure(t *testing.T) {
 	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
 	require.NoError(t, err)
 
-	// Call 1 claims the sponsored transaction, calls 2 and 3 record the
-	// broadcast, call 4 claims the included transaction hash.
-	store := &failNthPutIfAbsentStore{Store: tempo.NewMemoryStore(), failOn: 4}
+	// Claim 1 is the sponsored transaction, claim 2 the included
+	// transaction hash.
+	store := &failNthClaimStore{MemoryStore: tempo.NewMemoryStore(), failOn: 2}
 	intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc, FeePayerPrivateKey: feePayerKey})
 	require.NoError(t, err)
 
@@ -1929,8 +1956,8 @@ func TestChargeFlow_FeePayerTransactionFailsPreflightBeforeBroadcast(t *testing.
 		"expected sender and final-envelope simulations, got %d", len(rpc.callRequests)) {
 		return
 	}
-	assert.Equal(t, 1, store.putIfAbsentCalls)
-	assert.Equal(t, 1, store.deleteCalls)
+	assert.Equal(t, 1, store.claimCalls)
+	assert.Equal(t, 1, store.releaseCalls)
 
 }
 
@@ -2303,11 +2330,25 @@ func TestChargeFlow_FeePayerRetrySettlesReceiptForEarlierFeeToken(t *testing.T) 
 // ctxStore fails store calls whose context has ended, like a network store.
 type ctxStore struct{ *tempo.MemoryStore }
 
-func (s ctxStore) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
+func (s ctxStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return s.MemoryStore.PutIfAbsent(ctx, key, value)
+	return s.MemoryStore.TryClaim(ctx, key, expires, owner...)
+}
+
+func (s ctxStore) ReleaseClaim(ctx context.Context, key, owner string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.MemoryStore.ReleaseClaim(ctx, key, owner)
+}
+
+func (s ctxStore) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.MemoryStore.Update(ctx, key, fn)
 }
 
 func (s ctxStore) Delete(ctx context.Context, key string) error {

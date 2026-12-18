@@ -181,8 +181,7 @@ func TestRecoveredRevertedReceiptReportsRevertedTransaction(t *testing.T) {
 	hash := mustTxHash(serialized)
 	rpc.receipts[hash] = map[string]any{"status": "0x0", "logs": []any{}}
 	store := tempo.NewMemoryStore()
-	_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash), credential.Challenge.ID)
-	require.NoError(t, err)
+	require.NoError(t, store.Put(ctx, broadcastStoreKey(hash), credential.Challenge.ID))
 	intent, err := NewIntent(IntentConfig{RPC: rpc, Store: store})
 	require.NoError(t, err)
 
