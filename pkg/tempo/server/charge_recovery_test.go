@@ -3,6 +3,7 @@ package chargeserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -327,9 +328,10 @@ func TestTakeSettledPaymentHonorsEarlierReleaseUseKey(t *testing.T) {
 		require.NoError(t, st.Put(ctx, key+":used", credential.Challenge.ID))
 
 		assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request))
+		// The earlier release that claimed the use key deletes the record.
 		_, exists, err := st.Get(ctx, key)
 		require.NoError(t, err)
-		assert.False(t, exists, "the record is used up")
+		assert.True(t, exists, "the record is left to the earlier release")
 	})
 
 	t.Run("this release claims first", func(t *testing.T) {
@@ -347,7 +349,7 @@ func TestTakeSettledPaymentHonorsEarlierReleaseUseKey(t *testing.T) {
 	})
 }
 
-// A Store error on the use-key claim puts the taken record back, so a later
+// A Store error on the use-key claim leaves the record in place, so a later
 // retry of the same Credential still recovers its Receipt.
 func TestTakeSettledPaymentKeepsRecordWhenUseClaimFails(t *testing.T) {
 	ctx := context.Background()
@@ -369,13 +371,55 @@ func TestTakeSettledPaymentKeepsRecordWhenUseClaimFails(t *testing.T) {
 	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request), "a failed claim recovers nothing")
 	restored, exists, err := st.Get(ctx, key)
 	require.NoError(t, err)
-	require.True(t, exists, "the record is put back")
+	require.True(t, exists, "the record is kept")
 	assert.Equal(t, saved, restored)
 
 	receipt := intent.TakeSettledPayment(ctx, credential, request)
 	require.NotNil(t, receipt, "a retry recovers the Receipt")
 	assert.Equal(t, testReceiptHash, receipt.Reference)
 	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request), "the replay is used once")
+}
+
+// A use-key claim that commits but reports an error is told apart from a
+// failed one by reading the use key back: it holds this release's marker, so
+// the Receipt is still recovered, once.
+func TestTakeSettledPaymentRecoversAfterClaimCommittedWithError(t *testing.T) {
+	ctx := context.Background()
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	key, ok := settledStoreKey(credential)
+	require.True(t, ok)
+	st := &committedClaimErrorStore{MemoryStore: tempo.NewMemoryStore()}
+	intent, err := NewIntent(IntentConfig{Store: st})
+	require.NoError(t, err)
+	intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+
+	receipt := intent.TakeSettledPayment(ctx, credential, request)
+	require.NotNil(t, receipt, "the committed claim recovers the Receipt")
+	assert.Equal(t, testReceiptHash, receipt.Reference)
+	_, used, err := st.Get(ctx, key+":used")
+	require.NoError(t, err)
+	assert.True(t, used, "the use key is claimed")
+	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request), "the replay is used once")
+}
+
+// committedClaimErrorStore commits its first replay claim and then reports
+// an error, as when a store's reply is lost after the write.
+type committedClaimErrorStore struct {
+	*tempo.MemoryStore
+	calls int
+}
+
+func (s *committedClaimErrorStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
+	s.calls++
+	claimed, err := s.MemoryStore.TryClaim(ctx, key, expires, owner...)
+	if s.calls == 1 && err == nil && claimed {
+		return false, errors.New("store reply lost")
+	}
+	return claimed, err
 }
 
 // Without ExpireReplayKeys the use key is claimed forever, as earlier
