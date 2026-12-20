@@ -77,6 +77,16 @@ type Config struct {
 	// HTTPClient sends PaymentIntent requests. It defaults to a client with
 	// a 30-second timeout.
 	HTTPClient *http.Client
+	// Store records each Credential's charge. A charge is reserved before it
+	// is sent to Stripe, so a copy of the Credential sent meanwhile is
+	// refused; if that write fails, Verify fails and Stripe is not called. A
+	// charge whose outcome is unknown is recorded as pending and answered
+	// with payment-outcome-unknown and Retry-After, and the same Credential
+	// sent again gets Stripe's stored result for the first request and, once
+	// the PaymentIntent succeeded, pays for that request once. Share one
+	// Store across server instances so a retry can land on any of them. It
+	// defaults to an in-memory store for this Method.
+	Store Store
 }
 
 // ConnectSettlement are the server-side Stripe Connect parameters of a
@@ -173,6 +183,10 @@ func New(config Config) (*Method, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: defaultTimeout}
 	}
+	store := config.Store
+	if store == nil {
+		store = newMemoryStore()
+	}
 	var metadata map[string]string
 	if config.Metadata != nil {
 		metadata = make(map[string]string, len(config.Metadata))
@@ -187,6 +201,7 @@ func New(config Config) (*Method, error) {
 			httpClient:     httpClient,
 			resolveConnect: config.ResolveConnect,
 			secretKey:      config.SecretKey,
+			store:          store,
 		},
 		currency:           config.Currency,
 		decimals:           config.Decimals,
@@ -248,6 +263,7 @@ type Intent struct {
 	httpClient     *http.Client
 	resolveConnect func(ctx context.Context, credential *mpp.Credential, request stripe.ChargeRequest) (*ConnectSettlement, error)
 	secretKey      string
+	store          Store
 }
 
 // Name returns "charge".
@@ -268,7 +284,9 @@ func (i *Intent) Name() string { return stripe.IntentCharge }
 // message or decline code. When the request may have charged
 // (OutcomeUnknown: no response, a status other than a 4xx, or a PaymentIntent
 // still processing), it fails with payment-outcome-unknown, so the client
-// reconciles instead of paying again.
+// reconciles instead of paying again, and records the charge as pending in
+// Config.Store: sending the same Credential again recovers Stripe's result
+// and, once the PaymentIntent succeeded, pays for that request once.
 func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
 	payload, err := stripe.ParseCredentialPayload(credential.Payload)
 	if err != nil {
@@ -307,32 +325,138 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	for key, value := range charge.MethodDetails.Metadata {
 		metadata[key] = value
 	}
-	intent, err := i.createPaymentIntent(ctx, credential.Challenge.ID, payload.SPT, charge, metadata, settlement)
+	var stripeAccount string
+	if settlement != nil {
+		stripeAccount = settlement.StripeAccount
+	}
+	// The same Credential always sends the same idempotency key, so sending it
+	// again after an unknown outcome gets Stripe's stored result for the first
+	// request instead of a new charge.
+	challenge := credential.Challenge
+	key := chargeKey(challenge.ID, payload.SPT)
+	reserved, err := i.reserve(ctx, key, recordExpiry(challenge.Expires, time.Now()), stripeAccount, metadata["mpp_sdk"])
 	if err != nil {
 		return nil, err
 	}
-	// A replayed response means this Challenge and SPT were already charged,
-	// so a Credential pays for one response only. As in mppx, it is a replayed
-	// Credential (invalid-challenge), which tells a client to stop rather than
-	// pay the fresh Challenge it is answered with.
-	if intent.replayed {
+	// Once the charge may reach Stripe, its record is written even if the
+	// request is canceled.
+	storeCtx := context.WithoutCancel(ctx)
+	// The reservation's owner, or none when recovering a charge an earlier
+	// request left pending.
+	owner := reserved.owner
+	// A retry must send the create's parameters unchanged for Stripe to
+	// replay its result, so a recovered charge sends the SDK identifier its
+	// record holds, the one its create was first sent with.
+	sentSDK := reserved.sdk
+	if owner == "" && reserved.sdk != nil {
+		metadata["mpp_sdk"] = *reserved.sdk
+	}
+	pending := func(err *ChargeError) error {
+		return i.unsettled(storeCtx, key, reserved, stripeAccount, sentSDK, challenge, err)
+	}
+	release := func() { i.release(storeCtx, key, owner) }
+
+	// Stripe keeps idempotency keys per account: on another account, sending
+	// the charge again would make a new charge instead of returning the first
+	// one's result. A pending charge stays pending until its Credential is
+	// sent to the account it was first sent to.
+	if owner == "" && reserved.paymentIntent == "" && reserved.stripeAccount != stripeAccount {
+		return nil, pending(newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, nil))
+	}
+	var intent *paymentIntent
+	if reserved.paymentIntent != "" {
+		// A pending charge whose PaymentIntent is known is read from Stripe
+		// directly, on the account recorded with it.
+		status, err := i.retrievePaymentIntent(ctx, reserved.paymentIntent, reserved.stripeAccount)
+		if err != nil {
+			return nil, pending(statusError(reserved.paymentIntent, "processing", err))
+		}
+		intent = &paymentIntent{ID: reserved.paymentIntent, Status: status, replayed: true}
+	} else {
+		intent, err = i.createPaymentIntent(ctx, challenge.ID, payload.SPT, charge, metadata, settlement)
+		if err != nil {
+			var chargeErr *ChargeError
+			if !errors.As(err, &chargeErr) {
+				// Nothing was sent to Stripe.
+				if owner != "" {
+					release()
+					return nil, err
+				}
+				return nil, pending(newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, err))
+			}
+			switch {
+			case chargeErr.Stripe.Replayed && chargeErr.Stripe.StatusCode >= 500:
+				// Stripe stored a 5xx for this idempotency key: sending the
+				// Credential again replays it, so it is answered without
+				// Retry-After, and a pending charge stays pending.
+				if owner != "" {
+					release()
+				}
+				return nil, chargeFailure(challenge.ID, chargeErr)
+			case owner != "" && chargeErr.Stripe.Replayed:
+				// An error Stripe replayed answered an earlier request that
+				// this server did not leave pending: the Credential is being
+				// used again.
+				release()
+				return nil, mpp.ErrCredentialReplayed("Payment has already been processed")
+			case chargeErr.Outcome == OutcomeUnknown:
+				return nil, pending(chargeErr)
+			case owner != "":
+				release()
+				return nil, chargeFailure(challenge.ID, chargeErr)
+			case reserved.stripeAccount == stripeAccount && settles(chargeErr):
+				// Recovering: this refusal settles the earlier request's
+				// charge as not made.
+				release()
+				return nil, chargeFailure(challenge.ID, chargeErr)
+			default:
+				// Any other answer, such as a 429, says nothing about the
+				// earlier request's charge, which stays pending.
+				return nil, pending(newChargeError(CodeOutcomeUnknown, chargeErr.Stripe, chargeErr))
+			}
+		}
+	}
+	// Stripe's stored result for an earlier request that this server did not
+	// leave pending: the Credential is being used again. As in mppx, it is a
+	// replayed Credential (invalid-challenge), which tells a client to stop
+	// rather than pay the fresh Challenge it is answered with.
+	if intent.replayed && owner != "" {
+		release()
 		return nil, mpp.ErrCredentialReplayed("Payment has already been processed")
 	}
-	switch intent.Status {
+	// When recovering, a replayed status that may still change is read again
+	// from Stripe, since a replay keeps returning the first response.
+	status := intent.Status
+	if intent.replayed && reserved.paymentIntent == "" && status != "succeeded" && !notChargedStatuses[status] {
+		status, err = i.retrievePaymentIntent(ctx, intent.ID, stripeAccount)
+		if err != nil {
+			return nil, pending(statusError(intent.ID, intent.Status, err))
+		}
+	}
+	switch status {
 	case "succeeded":
 	case "requires_action":
+		release()
 		return nil, mpp.ErrPaymentActionRequired("Stripe PaymentIntent requires action")
 	default:
 		code := CodeOutcomeUnknown
-		if notChargedStatuses[intent.Status] {
+		if notChargedStatuses[status] {
 			code = CodePaymentFailed
 		}
-		return nil, chargeFailure(credential.Challenge.ID, newChargeError(code, ChargeErrorDetails{
+		chargeErr := newChargeError(code, ChargeErrorDetails{
 			StatusCode:    intent.statusCode,
 			RequestID:     intent.requestID,
 			PaymentIntent: intent.ID,
-			Status:        intent.Status,
-		}, nil))
+			Status:        status,
+		}, nil)
+		if chargeErr.Outcome == OutcomeUnknown {
+			return nil, pending(chargeErr)
+		}
+		release()
+		return nil, chargeFailure(challenge.ID, chargeErr)
+	}
+	if err := i.claim(storeCtx, key, reserved, intent.ID, challenge); err != nil {
+		return nil, err
 	}
 	var options []mpp.ReceiptOption
 	if charge.ExternalID != nil && *charge.ExternalID != "" {
@@ -353,7 +477,8 @@ type paymentIntent struct {
 
 // createPaymentIntent creates and confirms a PaymentIntent with spt. The
 // idempotency key binds the Challenge ID and spt, so retrying a Credential
-// replays Stripe's first response instead of charging again.
+// replays Stripe's first response instead of charging again. Once the request
+// is sent, it fails with a *ChargeError; before, with a *mpp.PaymentError.
 func (i *Intent) createPaymentIntent(
 	ctx context.Context,
 	challengeID string,
@@ -409,29 +534,34 @@ func (i *Intent) createPaymentIntent(
 	// again, as for an unconfirmed Tempo broadcast.
 	resp, err := i.httpClient.Do(req)
 	if err != nil {
-		return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, err))
+		return nil, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, err)
 	}
 	defer resp.Body.Close()
 	requestID := resp.Header.Get("Request-Id")
+	// https://docs.stripe.com/error-low-level#idempotency
+	replayed := resp.Header.Get("Idempotent-Replayed") == "true"
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{
+		return nil, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{
 			StatusCode: resp.StatusCode,
 			RequestID:  requestID,
-		}, err))
+			Replayed:   replayed,
+		}, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, chargeFailure(challengeID, classifyStripeError(resp.StatusCode, requestID, body))
+		chargeErr := classifyStripeError(resp.StatusCode, requestID, body)
+		chargeErr.Stripe.Replayed = replayed
+		return nil, chargeErr
 	}
 	var intent paymentIntent
 	if err := json.Unmarshal(body, &intent); err != nil || intent.ID == "" || intent.Status == "" {
-		return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{
+		return nil, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{
 			StatusCode: resp.StatusCode,
 			RequestID:  requestID,
-		}, errors.New("malformed Stripe PaymentIntent response")))
+			Replayed:   replayed,
+		}, errors.New("malformed Stripe PaymentIntent response"))
 	}
-	// https://docs.stripe.com/error-low-level#idempotency
-	intent.replayed = resp.Header.Get("Idempotent-Replayed") == "true"
+	intent.replayed = replayed
 	intent.statusCode = resp.StatusCode
 	intent.requestID = requestID
 	return &intent, nil
@@ -504,6 +634,9 @@ type ChargeErrorDetails struct {
 	StatusCode int
 	// RequestID is Stripe's request ID (the Request-Id header).
 	RequestID string
+	// Replayed is whether Stripe replayed its stored answer to an earlier
+	// request with the same idempotency key.
+	Replayed bool
 	// PaymentIntent is the ID of the PaymentIntent the request created or
 	// replayed, when known.
 	PaymentIntent string
