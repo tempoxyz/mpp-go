@@ -102,9 +102,12 @@ func parseRecord(value string, now time.Time) (chargeRecord, bool) {
 	_ = json.Unmarshal(raw["type"], &record.Type)
 	_ = json.Unmarshal(raw["paymentIntent"], &record.PaymentIntent)
 	_ = json.Unmarshal(raw["stripeAccount"], &record.StripeAccount)
-	var sdk string
-	if json.Unmarshal(raw["sdk"], &sdk) == nil {
-		record.SDK = &sdk
+	// Only a JSON string is an SDK identifier: null, as mppx reads it, is none.
+	if value := raw["sdk"]; len(value) > 0 && value[0] == '"' {
+		var sdk string
+		if json.Unmarshal(value, &sdk) == nil {
+			record.SDK = &sdk
+		}
 	}
 	switch record.Type {
 	case recordPending, recordServed:
@@ -166,16 +169,25 @@ func newOwner() (string, error) {
 	return hex.EncodeToString(id[:]), nil
 }
 
+// put stores a record until expires when the Store can, and otherwise, or
+// when that write fails (redisstore's SET EXAT needs Redis 6.2), with Put, as
+// the Tempo server writes its records.
 func (i *Intent) put(ctx context.Context, key, value string, expires time.Time) error {
 	if s, ok := i.store.(expiringPutStore); ok {
-		return s.PutUntil(ctx, key, value, expires)
+		if err := s.PutUntil(ctx, key, value, expires); err == nil {
+			return nil
+		}
 	}
 	return i.store.Put(ctx, key, value)
 }
 
+// putIfAbsent is put's PutIfAbsent. A failed expiring write that landed
+// anyway makes the fallback report false, so callers read the key back.
 func (i *Intent) putIfAbsent(ctx context.Context, key, value string, expires time.Time) (bool, error) {
 	if s, ok := i.store.(expiringStore); ok {
-		return s.PutIfAbsentUntil(ctx, key, value, expires)
+		if stored, err := s.PutIfAbsentUntil(ctx, key, value, expires); err == nil {
+			return stored, nil
+		}
 	}
 	return i.store.PutIfAbsent(ctx, key, value)
 }
@@ -184,9 +196,11 @@ func (i *Intent) putIfAbsent(ctx context.Context, key, value string, expires tim
 // mppx's reserve. It returns this request's reservation, or the pending
 // charge an earlier request left: the only case in which Stripe's replayed
 // result can pay for this request. A reservation whose lease ran out counts
-// as pending. A Credential already served is a replay, one reserved by a
-// request still in flight is already being processed, and a Store error
-// stops the charge before Stripe sees it.
+// as pending; it is left as stored rather than rewritten from a snapshot,
+// which could erase a PaymentIntent its request records meanwhile. A
+// Credential already served is a replay, one reserved by a request still in
+// flight is already being processed, and a Store error stops the charge
+// before Stripe sees it.
 func (i *Intent) reserve(ctx context.Context, key string, expires time.Time, stripeAccount, sdk string) (*reservation, error) {
 	owner, err := newOwner()
 	if err != nil {
@@ -230,12 +244,12 @@ func (i *Intent) reserve(ctx context.Context, key string, expires time.Time, str
 		case recordServed:
 			return nil, mpp.ErrCredentialReplayed("Payment has already been processed")
 		case recordReserved:
+			if record.Owner == owner {
+				// The write reported an error but stored this reservation.
+				return &reservation{expires: expires, owner: owner, lease: lease, sdk: &sdk, stripeAccount: stripeAccount}, nil
+			}
 			if now.Before(time.UnixMilli(record.Lease)) {
 				return nil, mpp.ErrCredentialReplayed("Payment is already being processed")
-			}
-			pending := chargeRecord{Expires: record.Expires, SDK: record.SDK, StripeAccount: record.StripeAccount, Type: recordPending}
-			if err := i.put(ctx, key, pending.encode(), recordExpires); err != nil {
-				return nil, mpp.ErrInternalPayment().WithCause(err)
 			}
 			return &reservation{expires: recordExpires, sdk: record.SDK, stripeAccount: record.StripeAccount}, nil
 		default:
@@ -247,20 +261,22 @@ func (i *Intent) reserve(ctx context.Context, key string, expires time.Time, str
 
 // release deletes a Credential's record once Stripe has definitively not
 // charged for it: this request's own reservation (owner set) or, when
-// recovering, the pending record.
+// recovering, the pending record or a reservation whose lease ran out.
 func (i *Intent) release(ctx context.Context, key, owner string) {
 	current, exists, err := i.store.Get(ctx, key)
 	if err != nil || !exists {
 		return
 	}
-	record, live := parseRecord(current, time.Now())
+	now := time.Now()
+	record, live := parseRecord(current, now)
 	if !live {
 		return
 	}
 	if owner != "" && (record.Type != recordReserved || record.Owner != owner) {
 		return
 	}
-	if owner == "" && record.Type != recordPending {
+	lapsed := record.Type == recordReserved && !now.Before(time.UnixMilli(record.Lease))
+	if owner == "" && record.Type != recordPending && !lapsed {
 		return
 	}
 	_ = i.store.Delete(ctx, key)
@@ -272,14 +288,16 @@ func (i *Intent) release(ctx context.Context, key, owner string) {
 // recovers Stripe's result. The answer carries Retry-After when the record
 // was written and a retry can land before the Challenge or the record
 // expires. A pending record keeps its expiry, Connect account, SDK
-// identifier and PaymentIntent; a lost record is rebuilt from this request's.
-func (i *Intent) unsettled(ctx context.Context, key string, r *reservation, stripeAccount string, sentSDK *string, challenge mpp.ChallengeEcho, err *ChargeError) error {
+// identifier and PaymentIntent, and takes this request's PaymentIntent only
+// when it names the account the charge was sent to (r.stripeAccount); a lost
+// record is rebuilt from this request's, on that account.
+func (i *Intent) unsettled(ctx context.Context, key string, r *reservation, sentSDK *string, challenge mpp.ChallengeEcho, err *ChargeError) error {
 	answer := chargeFailure(challenge.ID, err)
 	record := chargeRecord{
 		Expires:       r.expires.UnixMilli(),
 		PaymentIntent: err.Stripe.PaymentIntent,
 		SDK:           sentSDK,
-		StripeAccount: stripeAccount,
+		StripeAccount: r.stripeAccount,
 		Type:          recordPending,
 	}
 	current, exists, getErr := i.store.Get(ctx, key)
@@ -290,6 +308,9 @@ func (i *Intent) unsettled(ctx context.Context, key string, r *reservation, stri
 		if live, ok := parseRecord(current, time.Now()); ok {
 			if live.Type == recordServed {
 				return answer
+			}
+			if live.StripeAccount != r.stripeAccount {
+				record.PaymentIntent = ""
 			}
 			record.Expires, record.SDK, record.StripeAccount = live.Expires, live.SDK, live.StripeAccount
 			if live.Type == recordPending && live.PaymentIntent != "" {
@@ -306,17 +327,25 @@ func (i *Intent) unsettled(ctx context.Context, key string, r *reservation, stri
 
 // claim claims a success for its request, once, as mppx's claim: the first
 // PutIfAbsent of the Credential's served key wins, and any later one makes
-// the request a replay. A claim that reports an error but stored this
-// request's owner is still won. Otherwise the request gets
-// payment-outcome-unknown, with Retry-After for when its record can be
-// recovered: after its reservation's lease, or at once when it was pending.
+// the request a replay. A claim whose write did not report success but
+// stored this request's owner is still won. A success that arrives after its
+// record expired is still claimed, with a marker kept for recordGrace, as
+// mppx's claim writes it. When the claim can't be written, the charge is
+// recorded as pending with its PaymentIntent and the request gets
+// payment-outcome-unknown with Retry-After, so a resend reads the
+// PaymentIntent and is served once; if that write fails too, Retry-After
+// waits for the reservation's lease.
 func (i *Intent) claim(ctx context.Context, key string, r *reservation, paymentIntentID string, challenge mpp.ChallengeEcho) error {
 	owner, err := newOwner()
 	if err == nil {
-		served := chargeRecord{Expires: r.expires.UnixMilli(), Owner: owner, Type: recordServed}.encode()
+		expires := r.expires
+		if floor := time.Now().Add(recordGrace); expires.Before(floor) {
+			expires = floor
+		}
+		served := chargeRecord{Expires: expires.UnixMilli(), Owner: owner, Type: recordServed}.encode()
 		var claimed bool
-		claimed, err = i.putIfAbsent(ctx, servedKey(key), served, r.expires)
-		if err != nil {
+		claimed, err = i.putIfAbsent(ctx, servedKey(key), served, expires)
+		if err != nil || !claimed {
 			if current, exists, getErr := i.store.Get(ctx, servedKey(key)); getErr == nil && exists {
 				if record, ok := parseRecord(current, time.Now()); ok && record.Owner == owner {
 					claimed, err = true, nil
@@ -329,7 +358,7 @@ func (i *Intent) claim(ctx context.Context, key string, r *reservation, paymentI
 			}
 			// The record refuses later copies of the Credential before they
 			// reach Stripe. The served key already decided the claim.
-			_ = i.put(ctx, key, chargeRecord{Expires: r.expires.UnixMilli(), Type: recordServed}.encode(), r.expires)
+			_ = i.put(ctx, key, chargeRecord{Expires: expires.UnixMilli(), Type: recordServed}.encode(), expires)
 			return nil
 		}
 	}
@@ -338,7 +367,14 @@ func (i *Intent) claim(ctx context.Context, key string, r *reservation, paymentI
 		Status:        "succeeded",
 	}, err))
 	wait := retryAfter
-	if r.owner != "" {
+	pending := chargeRecord{
+		Expires:       r.expires.UnixMilli(),
+		PaymentIntent: paymentIntentID,
+		SDK:           r.sdk,
+		StripeAccount: r.stripeAccount,
+		Type:          recordPending,
+	}
+	if i.put(ctx, key, pending.encode(), r.expires) != nil && r.owner != "" {
 		wait = time.Until(r.lease)
 	}
 	return withRetryAfter(answer, wait, challenge.Expires, r.expires)

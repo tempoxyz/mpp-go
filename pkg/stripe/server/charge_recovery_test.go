@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -401,6 +402,7 @@ func TestChargeKeepsPendingWhenRetryIsRefusedForItsOwnReasons(t *testing.T) {
 	_, err := submit(payments, params, header)
 	requireUnknown(t, err)
 	_, err = submit(payments, params, header)
+	assert.False(t, errors.Is(err, mpp.ErrVerification), "an unknown outcome is no refusal: %v", err)
 	requireUnknown(t, err)
 	result, err := submit(payments, params, header)
 	requireReceipt(t, result, err)
@@ -599,11 +601,13 @@ func TestChargeRecoversSuccessWhoseClaimFails(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			fake := newScriptedStripe(t)
-			var failed bool
+			// The claim's expiring write fails, and so does its PutIfAbsent
+			// fallback unless the first write landed.
+			var failures int
 			store := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
 			store.failClaim = func(key string) (bool, bool) {
-				if strings.HasSuffix(key, ":served") && !failed {
-					failed = true
+				if strings.HasSuffix(key, ":served") && failures < 2 && !(test.commit && failures == 1) {
+					failures++
 					return true, test.commit
 				}
 				return false, false
@@ -612,7 +616,7 @@ func TestChargeRecoversSuccessWhoseClaimFails(t *testing.T) {
 			params := server.ChargeParams{Amount: "1.00"}
 			header, _ := credentialFor(t, payments, params, "spt_123")
 
-			fake.script(reply{drop: true}, succeeded(true), succeeded(true))
+			fake.script(reply{drop: true}, succeeded(true))
 			_, err := submit(payments, params, header)
 			requireUnknown(t, err)
 			result, err := submit(payments, params, header)
@@ -620,7 +624,10 @@ func TestChargeRecoversSuccessWhoseClaimFails(t *testing.T) {
 				// Reading the claim back shows this request won it.
 				requireReceipt(t, result, err)
 			} else {
+				// The charge is left pending with its PaymentIntent, which
+				// the next copy reads.
 				assert.Equal(t, int64(2), requireUnknown(t, err))
+				fake.scriptRetrieve(succeeded(false))
 				result, err = submit(payments, params, header)
 				requireReceipt(t, result, err)
 			}
@@ -702,6 +709,11 @@ func TestChargeRecoversWithRecordedSDKIdentifier(t *testing.T) {
 			record: fmt.Sprintf(`{"expires":%d,"sdk":7,"type":"mppx:stripe:pending"}`, expires),
 			own:    true,
 		},
+		{
+			name:   "null identifier",
+			record: fmt.Sprintf(`{"expires":%d,"sdk":null,"type":"mppx:stripe:pending"}`, expires),
+			own:    true,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -758,4 +770,128 @@ func TestChargeRecordsSDKIdentifierItSends(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, value, `"sdk":"custom/1.0"`)
 	assert.Contains(t, value, `"type":"mppx:stripe:pending"`)
+}
+
+func TestChargeRefusesIdempotencyConflictAsInFlight(t *testing.T) {
+	t.Parallel()
+	for _, conflict := range []reply{
+		{status: http.StatusConflict, body: `{"error":{"type":"idempotency_error","message":"There is currently another in-progress request using this Stripe-Idempotency-Key"}}`},
+		{status: http.StatusBadRequest, body: `{"error":{"type":"invalid_request_error","code":"idempotency_key_in_use","message":"Key in use"}}`},
+	} {
+		t.Run(strconv.Itoa(conflict.status), func(t *testing.T) {
+			t.Parallel()
+			fake := newScriptedStripe(t)
+			payments := recoveryServer(t, fake, nil)
+			params := server.ChargeParams{Amount: "1.00"}
+			header, _ := credentialFor(t, payments, params, "spt_123")
+
+			// Another request with the same idempotency key is in flight at
+			// Stripe: this one made no charge and leaves no pending record.
+			fake.script(conflict, succeeded(false))
+			_, err := submit(payments, params, header)
+			assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+			assert.Contains(t, err.Error(), "Payment is already being processed")
+			result, err := submit(payments, params, header)
+			requireReceipt(t, result, err)
+			assert.Len(t, fake.recorded(http.MethodPost), 2)
+		})
+	}
+}
+
+func TestChargeKeepsPendingOnIdempotencyConflictWhenRecovering(t *testing.T) {
+	t.Parallel()
+	fake := newScriptedStripe(t)
+	payments := recoveryServer(t, fake, nil)
+	params := server.ChargeParams{Amount: "1.00"}
+	header, _ := credentialFor(t, payments, params, "spt_123")
+	fake.script(
+		reply{drop: true},
+		reply{status: http.StatusConflict, body: `{"error":{"type":"idempotency_error"}}`},
+		succeeded(true),
+	)
+	_, err := submit(payments, params, header)
+	requireUnknown(t, err)
+	_, err = submit(payments, params, header)
+	requireUnknown(t, err)
+	result, err := submit(payments, params, header)
+	requireReceipt(t, result, err)
+}
+
+// noExpiryStore is a Store whose expiring writes fail, as redisstore's do on
+// Redis before 6.2.
+type noExpiryStore struct {
+	*tempo.MemoryStore
+}
+
+func (s *noExpiryStore) PutUntil(context.Context, string, string, time.Time) error {
+	return errors.New("ERR syntax error")
+}
+
+func (s *noExpiryStore) PutIfAbsentUntil(context.Context, string, string, time.Time) (bool, error) {
+	return false, errors.New("ERR syntax error")
+}
+
+func TestChargeFallsBackWhenExpiringWritesFail(t *testing.T) {
+	t.Parallel()
+	fake := newScriptedStripe(t)
+	store := &noExpiryStore{MemoryStore: tempo.NewMemoryStore()}
+	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
+	params := server.ChargeParams{Amount: "1.00"}
+	header, challengeID := credentialFor(t, payments, params, "spt_123")
+
+	fake.script(reply{drop: true}, succeeded(true))
+	_, err := submit(payments, params, header)
+	assert.Equal(t, int64(2), requireUnknown(t, err), "Retry-After")
+	value, exists, err := store.Get(context.Background(), recordKey(challengeID, "spt_123"))
+	require.NoError(t, err)
+	require.True(t, exists)
+	assert.Contains(t, value, `"type":"mppx:stripe:pending"`)
+	result, err := submit(payments, params, header)
+	requireReceipt(t, result, err)
+	_, err = submit(payments, params, header)
+	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+}
+
+func TestChargeRecordsPendingWhenFreshClaimFails(t *testing.T) {
+	t.Parallel()
+	fake := newScriptedStripe(t)
+	var failures int
+	store := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
+	store.failClaim = func(key string) (bool, bool) {
+		if strings.HasSuffix(key, ":served") && failures < 2 {
+			failures++
+			return true, false
+		}
+		return false, false
+	}
+	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
+	params := server.ChargeParams{Amount: "1.00"}
+	header, _ := credentialFor(t, payments, params, "spt_123")
+
+	// The charge succeeded but its claim could not be written: it is left
+	// pending with its PaymentIntent, so a resend is served at once instead
+	// of after the reservation's lease.
+	fake.script(succeeded(false))
+	_, err := submit(payments, params, header)
+	assert.Equal(t, int64(2), requireUnknown(t, err), "Retry-After")
+	fake.scriptRetrieve(succeeded(false))
+	result, err := submit(payments, params, header)
+	requireReceipt(t, result, err)
+	assert.Len(t, fake.recorded(http.MethodPost), 1)
+	assert.Len(t, fake.recorded(http.MethodGet), 1)
+}
+
+func TestChargeRefusesSPTThatCannotBeSent(t *testing.T) {
+	t.Parallel()
+	fake := newScriptedStripe(t)
+	store := tempo.NewMemoryStore()
+	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
+	params := server.ChargeParams{Amount: "1.00"}
+	header, challengeID := credentialFor(t, payments, params, "spt_\x01")
+	_, err := submit(payments, params, header)
+	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidPayload), "err = %v", err)
+	assert.Empty(t, fake.recorded(http.MethodPost))
+	_, exists, err := store.Get(context.Background(), recordKey(challengeID, "spt_\x01"))
+	require.NoError(t, err)
+	assert.False(t, exists)
 }

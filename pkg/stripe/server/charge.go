@@ -302,6 +302,11 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	if err != nil {
 		return nil, mpp.ErrVerificationFailed("invalid Stripe charge request").WithCause(err)
 	}
+	// The SPT is sent in the Idempotency-Key header: one net/http would refuse
+	// to send must not reserve a record.
+	if !validHeaderValue(payload.SPT) {
+		return nil, mpp.ErrInvalidPayload("Invalid credential payload: missing or malformed spt")
+	}
 	if charge.ExternalID != nil && (payload.ExternalID == nil || *payload.ExternalID != *charge.ExternalID) {
 		return nil, mpp.ErrInvalidChallenge(credential.Challenge.ID, "credential externalId does not match this route request")
 	}
@@ -352,7 +357,7 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 		metadata["mpp_sdk"] = *reserved.sdk
 	}
 	pending := func(err *ChargeError) error {
-		return i.unsettled(storeCtx, key, reserved, stripeAccount, sentSDK, challenge, err)
+		return i.unsettled(storeCtx, key, reserved, sentSDK, challenge, err)
 	}
 	release := func() { i.release(storeCtx, key, owner) }
 
@@ -399,6 +404,12 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 				// used again.
 				release()
 				return nil, mpp.ErrCredentialReplayed("Payment has already been processed")
+			case owner != "" && idempotencyConflict(chargeErr.Stripe):
+				// As in mppx, a 409 or idempotency error means another request
+				// with this Credential's idempotency key is still in flight at
+				// Stripe, so this one made no charge of its own.
+				release()
+				return nil, mpp.ErrCredentialReplayed("Payment is already being processed")
 			case chargeErr.Outcome == OutcomeUnknown:
 				return nil, pending(chargeErr)
 			case owner != "":
@@ -411,8 +422,10 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 				return nil, chargeFailure(challenge.ID, chargeErr)
 			default:
 				// Any other answer, such as a 429, says nothing about the
-				// earlier request's charge, which stays pending.
-				return nil, pending(newChargeError(CodeOutcomeUnknown, chargeErr.Stripe, chargeErr))
+				// earlier request's charge, which stays pending. The refusal
+				// is kept as text, not as a cause, so the answer never matches
+				// mpp.ErrVerification.
+				return nil, pending(newChargeError(CodeOutcomeUnknown, chargeErr.Stripe, errors.New(chargeErr.Error())))
 			}
 		}
 	}
@@ -515,6 +528,10 @@ func (i *Intent) createPaymentIntent(
 		}
 	}
 
+	if settlement != nil && !validHeaderValue(settlement.StripeAccount) {
+		// net/http would refuse to send it, so nothing is charged.
+		return nil, mpp.ErrVerificationFailed("Stripe Connect stripeAccount is malformed.")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.apiBase+"/v1/payment_intents", strings.NewReader(form.Encode()))
 	if err != nil {
 		// Nothing was sent, so nothing was charged.
@@ -743,10 +760,7 @@ func classifyStripeError(status int, requestID string, body []byte) *ChargeError
 	// An idempotency conflict means an earlier request with this
 	// Credential's idempotency key may still be charging it, so it is no
 	// refusal.
-	conflict := status == http.StatusConflict ||
-		details.Type == "idempotency_error" ||
-		details.Code == "idempotency_key_in_use"
-	refused := status >= 400 && status < 500 && !conflict &&
+	refused := status >= 400 && status < 500 && !idempotencyConflict(details) &&
 		details.Type != "api_error" &&
 		(details.Status == "" || notChargedStatuses[details.Status])
 	var code ChargeErrorCode
@@ -763,6 +777,25 @@ func classifyStripeError(status int, requestID string, body []byte) *ChargeError
 		code = CodeRequestRejected
 	}
 	return newChargeError(code, details, nil)
+}
+
+// idempotencyConflict reports whether Stripe answered with an idempotency
+// conflict: a 409, an idempotency_error or idempotency_key_in_use.
+func idempotencyConflict(details ChargeErrorDetails) bool {
+	return details.StatusCode == http.StatusConflict ||
+		details.Type == "idempotency_error" ||
+		details.Code == "idempotency_key_in_use"
+}
+
+// validHeaderValue reports whether net/http sends value in a header: no
+// control character other than a tab.
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // chargeFailure is the error Verify returns for a failed charge: a

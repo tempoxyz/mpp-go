@@ -307,20 +307,6 @@ func TestChargeClassifiesStripeErrors(t *testing.T) {
 			code:   stripecharge.CodeOutcomeUnknown,
 		},
 		{
-			name:    "idempotency conflict",
-			status:  http.StatusConflict,
-			body:    `{"error":{"type":"idempotency_error","message":"There is currently another in-progress request using this Stripe-Idempotency-Key"}}`,
-			code:    stripecharge.CodeOutcomeUnknown,
-			details: stripecharge.ChargeErrorDetails{Type: "idempotency_error"},
-		},
-		{
-			name:    "idempotency key in use",
-			status:  http.StatusBadRequest,
-			body:    `{"error":{"type":"invalid_request_error","code":"idempotency_key_in_use","message":"Key in use"}}`,
-			code:    stripecharge.CodeOutcomeUnknown,
-			details: stripecharge.ChargeErrorDetails{Type: "invalid_request_error", Code: "idempotency_key_in_use"},
-		},
-		{
 			name:    "server error",
 			status:  http.StatusInternalServerError,
 			body:    `{"error":{"type":"api_error","message":"An unknown error occurred"}}`,
