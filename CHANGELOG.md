@@ -1,5 +1,23 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.11`
+
+### Patch Changes
+
+- Refused a pull credential whose Challenge has a body digest and a `methodDetails.memo` other than the Challenge's attribution memo, matching mppx. A route that sets `Memo` and receives a request body no longer accepts pull credentials. (by @brendanjryan, [#406](https://github.com/tempoxyz/mpp-go/pull/406))
+- The HTTP `Transport` now refuses a Challenge whose `digest` is not the SHA-256 digest of the request body it would pay for, before any approval or Credential, and pays a later offer that matches instead. (by @brendanjryan, [#437](https://github.com/tempoxyz/mpp-go/pull/437))
+- Stopped automatic retries after a sent Stripe Credential received a payment-expired response. (by @brendanjryan, [#389](https://github.com/tempoxyz/mpp-go/pull/389))
+- Added `OnChallenge` to the MCP client's `Config` and a per-call `WithOnChallenge`, matching the HTTP client's `OnChallengeFunc`: return a Credential to send it, `(nil, nil)` to pay with the method's Credential, or an error wrapping `ErrPaymentDeclined` to decline. Deprecated `OnPaymentRequired` and `WithOnPaymentRequired`, which still work. (by @brendanjryan, [#420](https://github.com/tempoxyz/mpp-go/pull/420))
+- Stopped the MCP client from paying a new Challenge after a sent Credential received a payment-outcome-unknown answer. The call now returns a `*mcpclient.ReconciliationError` holding the sent Credential, as the HTTP Transport returns a `*client.PaymentOutcomeUnknownError`. (by @brendanjryan, [#435](https://github.com/tempoxyz/mpp-go/pull/435))
+- Added a stable `Code` to `mpp.PaymentError`, derived from its problem type by `ErrorType.Code` and sent as the problem details `code` member, with `credential_replayed` for a replayed Credential. Added `mpp.ErrorCode(err)` to read the code of the first `PaymentError` in an error chain. (by @brendanjryan, [#421](https://github.com/tempoxyz/mpp-go/pull/421))
+- Fixed Tempo charge server verification of zero-amount proof Credentials signed by an access key that the chain has not registered yet (TIP-1165 pre-authorized signatures). (by @brendanjryan, [#404](https://github.com/tempoxyz/mpp-go/pull/404))
+- A payment `Transport` now refuses to send through another payment `Transport`, directly (an error from `NewHTTPTransport`, `NewHTTPClient` or `Client.Do` with `WithHTTPClient` of a payment client) or through a wrapping `http.RoundTripper` (an error from `RoundTrip` before the request is sent). Previously the inner Transport paid with its own options before the outer one applied its spending limits and hooks. (by @brendanjryan, [#440](https://github.com/tempoxyz/mpp-go/pull/440))
+- Split the Tempo charge server into smaller files by responsibility. There is no API or behavior change. (by @brendanjryan, [#439](https://github.com/tempoxyz/mpp-go/pull/439))
+- A failed Stripe charge became caused by a `*chargeserver.ChargeError` with a `Code`, an `Outcome` and Stripe's fields, and a refusal was answered as verification-failed with that code and a fixed detail instead of Stripe's message. Only a 4xx with a readable Stripe error counted as a refusal; any other failure or a PaymentIntent that may still charge became payment-outcome-unknown. (by @brendanjryan, [#422](https://github.com/tempoxyz/mpp-go/pull/422))
+- Changed the Stripe charge server to reject a Credential whose PaymentIntent request is still in flight for the same idempotency key (a Stripe idempotency conflict) as an invalid Challenge instead of a verification failure, so clients stop retrying it, as mppx does. (by @brendanjryan, [#408](https://github.com/tempoxyz/mpp-go/pull/408))
+- The Tempo charge client now pays a charge only when its `currency` is a TIP-20 token address, as the Tempo charge spec requires. It refuses any other before the payment policy runs or anything is signed, and `CanHandleChallenge` skips it so a transport can pay another offer. (by @brendanjryan, [#438](https://github.com/tempoxyz/mpp-go/pull/438))
+- The module no longer requires `github.com/jackc/pgx/v5`, `modernc.org/sqlite` or `github.com/alicebob/miniredis/v2`, which only its tests used. (by @brendanjryan, [#433](https://github.com/tempoxyz/mpp-go/pull/433))
+
 ## `github.com/tempoxyz/mpp-go@0.13.10`
 
 ### Patch Changes
