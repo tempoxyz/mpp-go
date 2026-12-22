@@ -606,7 +606,7 @@ func TestChargeRecoversSuccessWhoseClaimFails(t *testing.T) {
 			var failures int
 			store := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
 			store.failClaim = func(key string) (bool, bool) {
-				if strings.HasSuffix(key, ":served") && failures < 2 && !(test.commit && failures == 1) {
+				if strings.HasSuffix(key, ":served") && failures < 2 && (!test.commit || failures != 1) {
 					failures++
 					return true, test.commit
 				}
