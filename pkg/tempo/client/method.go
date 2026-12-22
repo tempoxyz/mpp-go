@@ -498,6 +498,12 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 			Source: tempo.ProofSource(chainID, m.account()),
 		}, nil
 	}
+	// A paid charge calls its currency to transfer it, at the payer's gas
+	// cost unless sponsored: only a TIP-20 token, whose transfer cost the
+	// protocol fixes, may be that call target.
+	if !isTIP20Address(request.Currency) {
+		return nil, fmt.Errorf("%w: %s", errNonTIP20Currency, request.Currency)
+	}
 	origin := zoneOrigin(paymentctx.Origin(ctx))
 	fromZone, err := m.paysFromZoneFrom(challenge, request, chainID, origin, true)
 	if err != nil {
@@ -802,6 +808,19 @@ func (m *Method) buildTransfer(
 	return serialized, nil
 }
 
+// tip20AddressPrefix starts every TIP-20 token address (hex, without 0x).
+const tip20AddressPrefix = "20c000000000000000000000"
+
+// errNonTIP20Currency refuses a paid charge whose currency is not a TIP-20
+// token address, which the Tempo charge spec requires it to be.
+var errNonTIP20Currency = errors.New("tempo client: charge currency is not a TIP-20 token address")
+
+// isTIP20Address reports whether address, a 0x-prefixed hex address, has the
+// TIP-20 token address prefix.
+func isTIP20Address(address string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(strings.ToLower(address), "0x"), tip20AddressPrefix)
+}
+
 // ErrSponsoredChallengeExpiresTooSoon reports a sponsored (fee-payer) charge
 // challenge that expires less than tempo.FeePayerMinRemainingValidity from
 // now. The client refuses it before signing or broadcasting anything, since a
@@ -841,13 +860,19 @@ func checkSponsoredSignable(expires string, validBefore uint64, now time.Time) e
 	return nil
 }
 
-// CanHandleChallenge skips a sponsored charge challenge that expires too soon
-// to sign, so a transport offered other challenges can pay with one of those
-// instead of failing on this one.
+// CanHandleChallenge skips a paid charge challenge whose currency is not a
+// TIP-20 token address, and a sponsored one that expires too soon to sign,
+// so a transport offered other challenges can pay with one of those instead
+// of failing on this one.
 func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	request, err := tempo.ParseChargeRequest(challenge.Request)
 	if err != nil {
 		return true
+	}
+	// createCredential pays only a TIP-20 currency: leave any other for
+	// another offer.
+	if request.Amount != "0" && !isTIP20Address(request.Currency) {
+		return false
 	}
 	// A challenge with a server memo can't be paid by push, so one that takes
 	// only push can't be paid at all: leave it for another offer, as mppx.
