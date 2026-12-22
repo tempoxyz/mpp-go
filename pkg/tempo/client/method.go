@@ -633,8 +633,8 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 // withdrawal is not approved again. A challenge that only a withdrawal for
 // other terms holds back resumes nothing: one the Zone would pay leaves its
 // approval to the method through AddsFee, with the fee, and any other, such
-// as a pull-only one, is approved up front, where a refusal moves on to the
-// next offer.
+// as a pull-only one, is approved up front, where a refusal fails the
+// request rather than paying a later offer.
 func (m *Method) ResumesPayment(_ paymentctx.Marker, challenge *mpp.Challenge) bool {
 	if m.zone == nil || challenge == nil {
 		return false

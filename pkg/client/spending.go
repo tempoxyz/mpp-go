@@ -107,11 +107,13 @@ func (e *PaymentLimitExceededError) Is(target error) bool { return target == Err
 // limits: a payment in a network and asset no limit names is refused, and
 // one over its limit too. Setting it or WithAuthorize limits payments to
 // charge Challenges, since sessions and subscriptions keep paying after one
-// check. The Transport checks each offer, on its request only, while it
-// selects one, so a refused offer is skipped for the next, and before any
-// Credential is created. A fee a payment adds on top of the amount (a Tempo
-// Zone withdrawal's fee) is read only just before it is paid, so the amount
-// plus that fee is checked then, and a refusal fails the request.
+// check. The Transport checks the offer it selects, on its request only,
+// before any Credential is created: as in mppx, a refused offer fails the
+// request with a *ChallengesRejectedError that unwraps to a
+// *PaymentLimitExceededError, and no later offer is paid. A fee a payment
+// adds on top of the amount (a Tempo Zone withdrawal's fee) is read only just
+// before it is paid, so the amount plus that fee is checked then, and a
+// refusal fails the request.
 func WithMaxPayment(limits ...AssetLimit) Option {
 	return func(c *Client) {
 		c.spending.maxPayment = append([]AssetLimit(nil), limits...)
@@ -122,10 +124,10 @@ func WithMaxPayment(limits ...AssetLimit) Option {
 
 // WithAuthorize sets a hook that approves each payment, after WithMaxPayment
 // and before a Credential is created. See AuthorizeFunc. The Transport runs it
-// while it selects an offer, so a refused offer is skipped for the next,
-// except for a payment that adds a fee (a Tempo Zone withdrawal): the method
-// runs it with the fee just before paying, and a refusal then fails the
-// request, as mppx's authorize does for the selected offer.
+// for the offer it selects, and a refusal fails the request without paying a
+// later offer, as mppx's authorize does for the selected offer. For a payment
+// that adds a fee (a Tempo Zone withdrawal), the method runs it with the fee
+// just before paying.
 func WithAuthorize(fn AuthorizeFunc) Option {
 	return func(c *Client) {
 		c.spending.authorize = fn
