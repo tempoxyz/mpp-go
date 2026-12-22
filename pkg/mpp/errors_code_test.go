@@ -132,23 +132,28 @@ func TestPaymentErrorDecodesCode(t *testing.T) {
 	}
 }
 
-func TestPaymentErrorDecodeIgnoresNonStringCode(t *testing.T) {
-	var pe PaymentError
-	body := `{"type":"https://paymentauth.org/problems/payment-outcome-unknown","title":"t","status":402,"detail":"d","code":1007,"details":{"k":"v"}}`
-	if err := json.Unmarshal([]byte(body), &pe); err != nil {
+func TestEmbeddedPaymentErrorDecodesEnclosingObject(t *testing.T) {
+	body := []byte(`{"type":"https://paymentauth.org/problems/invalid-challenge","code":"credential_replayed","requestId":"req_1"}`)
+
+	var byValue struct {
+		PaymentError
+		RequestID string `json:"requestId"`
+	}
+	if err := json.Unmarshal(body, &byValue); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if pe.Type != ErrorTypePaymentOutcomeUnknown || pe.Status != 402 || pe.Detail != "d" || pe.Details["k"] != "v" {
-		t.Errorf("decoded %+v, want every member but code", pe)
+	if byValue.RequestID != "req_1" || byValue.Code != "credential_replayed" || byValue.Type != ErrorTypeInvalidChallenge {
+		t.Errorf("decoded %+v, want the enclosing and embedded members", byValue)
 	}
-	if pe.Code != "" {
-		t.Errorf("Code = %q, want a code that is not a string ignored", pe.Code)
+
+	var byPointer struct {
+		*PaymentError
+		RequestID string `json:"requestId"`
 	}
-	body = `{"type":"https://paymentauth.org/problems/invalid-challenge","code":"credential_replayed"}`
-	if err := json.Unmarshal([]byte(body), &pe); err != nil {
+	if err := json.Unmarshal([]byte(`{"requestId":"req_2"}`), &byPointer); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if pe.Code != "credential_replayed" || pe.Type != ErrorTypeInvalidChallenge {
-		t.Errorf("decoded %+v, want the string code kept", pe)
+	if byPointer.RequestID != "req_2" {
+		t.Errorf("RequestID = %q, want req_2", byPointer.RequestID)
 	}
 }
