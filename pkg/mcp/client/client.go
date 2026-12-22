@@ -575,8 +575,10 @@ func createCredential(ctx context.Context, hook OnChallenge, selected mppclient.
 		switch {
 		case errors.As(err, &approval):
 			return nil, approval.err
-		case created && createdErr != nil && errors.Is(err, createdErr):
-			// A payment-method failure the hook forwarded.
+		case created && createdErr != nil && err == createdErr: //nolint:errorlint // identity: the hook returned the method's error unchanged
+			// A payment-method failure the hook forwarded unchanged. A hook
+			// error that only wraps it may add a decline or a payment-required
+			// answer, so it is hidden below like any other.
 			return nil, err
 		case created && createdErr != nil:
 			return nil, fmt.Errorf("mpp: onChallenge after creating credential failed: %w", errors.Join(afterCreateError{err: err}, createdErr))

@@ -232,6 +232,62 @@ func TestOnChallengeErrorAfterCreateHidesDeclineAndPaymentRequired(t *testing.T)
 	assert.Len(t, payer.credentials(), 1)
 }
 
+// failingClientMethod fails every payment with err, after which the payment
+// may still have been made.
+type failingClientMethod struct {
+	err   error
+	mu    sync.Mutex
+	calls int
+}
+
+func (m *failingClientMethod) Name() string   { return "test" }
+func (m *failingClientMethod) Intent() string { return "charge" }
+
+func (m *failingClientMethod) CreateCredential(context.Context, *mpp.Challenge) (*mpp.Credential, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	return nil, m.err
+}
+
+func TestOnChallengeForwardedMethodFailure(t *testing.T) {
+	methodErr := errors.New("payment failed after broadcast")
+	required := &jsonrpc.Error{Code: mpp.MCPPaymentRequiredCode, Message: "Payment Required"}
+	for _, test := range []struct {
+		name string
+		wrap func(error) error
+	}{
+		{name: "unchanged", wrap: func(err error) error { return err }},
+		{name: "wrapped with a decline", wrap: func(err error) error {
+			return fmt.Errorf("%w: %w", mcpclient.ErrPaymentDeclined, err)
+		}},
+		{name: "wrapped with a payment-required answer", wrap: func(err error) error {
+			return fmt.Errorf("%w: %w: %w", mcpclient.ErrPaymentDeclined, required, err)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			payer := &failingClientMethod{err: methodErr}
+			session, _ := onChallengeSession(t, mcpclient.Config{
+				Methods: []client.Method{payer},
+				OnChallenge: func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+					_, err := create(ctx)
+					require.Error(t, err)
+					return nil, test.wrap(err)
+				},
+			})
+
+			_, err := callPremium(context.Background(), session, nil)
+			require.ErrorIs(t, err, methodErr)
+			assert.NotErrorIs(t, err, mcpclient.ErrPaymentDeclined, "the method may already have paid")
+			var wireErr *jsonrpc.Error
+			assert.False(t, errors.As(err, &wireErr), "an outer payment layer must not read it as a payment-required answer")
+			payer.mu.Lock()
+			defer payer.mu.Unlock()
+			assert.Equal(t, 1, payer.calls)
+		})
+	}
+}
+
 func TestInnermostPerCallHookWins(t *testing.T) {
 	payer := &testClientMethod{token: "valid"}
 	session, _ := onChallengeSession(t, mcpclient.Config{Methods: []client.Method{payer}})
