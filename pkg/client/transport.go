@@ -1012,7 +1012,13 @@ func responseProblem(resp *http.Response) *mpp.PaymentError {
 	if readErr != nil {
 		return nil
 	}
-	var problem mpp.PaymentError
+	var problem struct {
+		mpp.PaymentError
+		// Code shadows PaymentError.Code, so a "code" member that is not a
+		// string (an extension other producers may give another meaning)
+		// does not fail the decode of the other members.
+		Code json.RawMessage `json:"code"`
+	}
 	if err := json.NewDecoder(bytes.NewReader(prefix)).Decode(&problem); err != nil {
 		// Optional peer fields must not hide the terminal payment outcome.
 		var kind struct {
@@ -1023,7 +1029,10 @@ func responseProblem(resp *http.Response) *mpp.PaymentError {
 		}
 		return &mpp.PaymentError{Type: kind.Type}
 	}
-	return &problem
+	if len(problem.Code) > 0 && problem.Code[0] == '"' {
+		_ = json.Unmarshal(problem.Code, &problem.PaymentError.Code)
+	}
+	return &problem.PaymentError
 }
 
 // peekedBody replays a response body prefix that was read for inspection.
