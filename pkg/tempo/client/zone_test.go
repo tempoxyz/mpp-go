@@ -1614,7 +1614,7 @@ func TestZoneOtherTermsExpiringSoonFromAnotherOriginPaysOnTempo(t *testing.T) {
 // terms from every origin. A held-back challenge resumes nothing: one the
 // Zone would pay leaves the client's spending approval, with the fee, to the
 // method (AddsFee), and a pull-only one is approved up front, so a refusal
-// moves on to the next offer.
+// fails the request rather than paying a later offer.
 func TestZoneOriginlessWithdrawalHoldsBackOtherTermsForEveryOrigin(t *testing.T) {
 	t.Parallel()
 	method, zoneRPC, _, first := zonePendingFirst(t, "")
