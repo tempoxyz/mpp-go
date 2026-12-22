@@ -134,7 +134,10 @@ type Client struct {
 // NewHTTPClient and NewHTTPTransport build.
 type Option func(*Client)
 
-// WithHTTPClient sets a custom http.Client.
+// WithHTTPClient sets a custom http.Client. Its Transport must not be, or
+// send through, a payment Transport (such as an http.Client from
+// NewHTTPClient): requests then fail without paying, since the inner
+// Transport would pay before this Client's options apply.
 func WithHTTPClient(c *http.Client) Option {
 	return func(cl *Client) {
 		cl.httpClient = c
@@ -339,6 +342,11 @@ func NewHTTPClient(methods []Method, opts ...Option) (*http.Client, error) {
 // A bare Transport refuses to pay after a redirect, since it cannot tell
 // whether the caller chose that origin: use NewHTTPClient or Client for
 // redirect-safe payments.
+//
+// inner must not be another payment Transport, which fails here, or reach
+// one through a RoundTripper that wraps it, which fails each request before
+// it is sent: the inner Transport would pay a 402 with its own methods,
+// spending options and hooks before this one could apply its own.
 func NewHTTPTransport(methods []Method, inner http.RoundTripper, opts ...Option) (*Transport, error) {
 	return New(methods, opts...).newHTTPTransport(inner)
 }
