@@ -293,6 +293,19 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if errors.As(err, &reconciliation) {
 				return result, err
 			}
+			if last != nil && answerProblemType(result, err) == string(mpp.ErrorTypePaymentOutcomeUnknown) {
+				// payment-outcome-unknown answering a sent Credential means it
+				// may have settled: paying any Challenge, or sending the
+				// Credential again, could pay twice, so the answer is final,
+				// as in the HTTP Transport. It is checked before the answer
+				// is read as payment-required, which needs a Challenge: this
+				// SDK's server sends it with none.
+				cause := err
+				if cause == nil {
+					cause = errors.New("mpp: tool result answered the sent credential with payment-outcome-unknown")
+				}
+				return result, &ReconciliationError{Credential: last, Cause: cause}
+			}
 			data, invalidPayload, ok := paymentRequired(result, err)
 			if !ok {
 				if sentPush != nil && err != nil {
@@ -743,6 +756,40 @@ func paymentRequired(result mcp.Result, err error) (data *mpp.MCPPaymentRequired
 // server rejected the Credential's payload.
 func isInvalidPayload(data *mpp.MCPPaymentRequiredData) bool {
 	return data.Problem["type"] == string(mpp.ErrorTypeInvalidPayload)
+}
+
+// answerProblemType returns the problem type of a tool call's answer: the
+// problem in a JSON-RPC error's data, or in a tool result's
+// payment-required metadata, with or without Challenges. It returns "" when
+// the answer has none.
+func answerProblemType(result mcp.Result, err error) string {
+	var raw json.RawMessage
+	if err != nil {
+		var wireErr *jsonrpc.Error
+		if !errors.As(err, &wireErr) {
+			return ""
+		}
+		raw = wireErr.Data
+	} else if toolResult, ok := result.(*mcp.CallToolResult); ok && toolResult != nil {
+		value, present := toolResult.Meta[mpp.MCPPaymentRequiredMetaKey]
+		if !present {
+			return ""
+		}
+		encoded, marshalErr := json.Marshal(value)
+		if marshalErr != nil {
+			return ""
+		}
+		raw = encoded
+	}
+	var answer struct {
+		Problem struct {
+			Type string `json:"type"`
+		} `json:"problem"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &answer) != nil {
+		return ""
+	}
+	return answer.Problem.Type
 }
 
 func decodePaymentRequired(raw json.RawMessage) (*mpp.MCPPaymentRequiredData, bool) {
