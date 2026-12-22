@@ -1202,7 +1202,9 @@ func (d *requestDigest) check(req *http.Request, challenge *mpp.Challenge) error
 
 // bodyDigest returns the SHA-256 digest of req's body, without colons, read
 // through GetBody. The read stops when req's context ends: the body is
-// closed, so a stalled reader does not hold RoundTrip past its deadline.
+// closed, so a stalled reader does not hold RoundTrip past its deadline. The
+// body is closed exactly once, whether the context or the finished read
+// closes it.
 func bodyDigest(req *http.Request) (string, error) {
 	hash := sha256.New()
 	if req.Body != nil && req.Body != http.NoBody {
@@ -1210,10 +1212,11 @@ func bodyDigest(req *http.Request) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("mpp: reading request body to check challenge digest: %w", err)
 		}
-		stop := context.AfterFunc(req.Context(), func() { _ = body.Close() })
+		closeBody := sync.OnceFunc(func() { _ = body.Close() })
+		stop := context.AfterFunc(req.Context(), closeBody)
 		_, err = io.Copy(hash, body)
 		stop()
-		_ = body.Close()
+		closeBody()
 		if ctxErr := req.Context().Err(); ctxErr != nil {
 			return "", fmt.Errorf("mpp: reading request body to check challenge digest: %w", ctxErr)
 		}

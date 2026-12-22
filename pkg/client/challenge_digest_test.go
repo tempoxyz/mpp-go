@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,4 +165,36 @@ func TestTransport_ChallengeDigestReadStopsWithContext(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("RoundTrip did not return after the request's deadline")
 	}
+}
+
+// countingCloser counts the calls to Close of the reader it wraps.
+type countingCloser struct {
+	io.ReadCloser
+	closes atomic.Int32
+}
+
+func (c *countingCloser) Close() error {
+	c.closes.Add(1)
+	return c.ReadCloser.Close()
+}
+
+func TestTransport_ChallengeDigestReadClosesBodyOnce(t *testing.T) {
+	calls := 0
+	transport, err := NewHTTPTransport([]Method{&spendingTestMethod{intent: "charge"}},
+		digestServer(&calls, digestChallenge(t, "a", mpp.ComputeBodyDigest([]byte("body")))))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.test/paid", strings.NewReader("body"))
+	require.NoError(t, err)
+	var replay *countingCloser
+	req.GetBody = func() (io.ReadCloser, error) {
+		stalled, _ := io.Pipe()
+		replay = &countingCloser{ReadCloser: stalled}
+		return replay, nil
+	}
+	_, err = transport.RoundTrip(req)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotNil(t, replay)
+	assert.Equal(t, int32(1), replay.closes.Load())
 }
