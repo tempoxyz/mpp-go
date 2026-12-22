@@ -329,3 +329,52 @@ func TestTransport_InnerResponseRequestIsKept(t *testing.T) {
 	_ = resp.Body.Close()
 	assert.Same(t, final, resp.Request)
 }
+
+// A Transport below another Transport's inner RoundTripper, for another
+// target, gives its hooks a context without the enclosing Transport's mark:
+// a request a hook sends to the enclosing Transport's target is its own
+// request, and is paid.
+func TestTransport_HookBelowEnclosingTransportIsNotNested(t *testing.T) {
+	server := paidChallengeServer(spendingChallenge(t))
+	hookMethod := &countingMethod{}
+	hookClient, err := NewHTTPClient([]Method{hookMethod}, WithHTTPClient(&http.Client{Transport: server}))
+	require.NoError(t, err)
+	var hookErr error
+	upstream, err := NewHTTPTransport([]Method{&countingMethod{}}, server,
+		WithOnChallenge(func(ctx context.Context, _ *mpp.Challenge, pay func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test/paid", nil)
+			if err != nil {
+				return nil, err
+			}
+			resp, err := hookClient.Do(req)
+			if err != nil {
+				hookErr = err
+				return nil, err
+			}
+			_ = resp.Body.Close()
+			return pay(ctx)
+		}))
+	require.NoError(t, err)
+	wrapper := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		sub, err := http.NewRequestWithContext(req.Context(), http.MethodGet, "https://example.test/upstream", nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := upstream.RoundTrip(sub)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		return server(req)
+	})
+	outer, err := NewHTTPTransport([]Method{&countingMethod{}}, wrapper)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := outer.RoundTrip(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.NoError(t, hookErr)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Positive(t, hookMethod.calls.Load(), "the hook's request was not paid")
+}

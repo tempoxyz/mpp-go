@@ -205,6 +205,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		return nil, errNestedTransport
 	}
 
+	req = withoutEnclosingMark(req)
 	req, final := withFinalPayments(req)
 	baseRequest, preferences := t.prepareRequest(req)
 	request := baseRequest
@@ -1226,6 +1227,17 @@ func enclosingTarget(u *url.URL) string {
 func enclosedBy(req *http.Request) bool {
 	target, ok := req.Context().Value(enclosingTransportContextKey{}).(string)
 	return ok && target == enclosingTarget(req.URL)
+}
+
+// withoutEnclosingMark returns req without the mark of an enclosing
+// Transport for another target, so the contexts this Transport gives its
+// hooks and methods, and the response's request, do not carry it: a request
+// they send to that other target is their own, not a nested one.
+func withoutEnclosingMark(req *http.Request) *http.Request {
+	if req.Context().Value(enclosingTransportContextKey{}) == nil {
+		return req
+	}
+	return req.WithContext(context.WithValue(req.Context(), enclosingTransportContextKey{}, nil))
 }
 
 // errNestedTransport is returned by a Transport whose inner RoundTripper is,
