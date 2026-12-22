@@ -1,7 +1,6 @@
 package mpp
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -213,26 +212,6 @@ func newPaymentError(kind ErrorType, detail string) *PaymentError {
 		Detail: detail,
 		Code:   kind.Code(),
 	}
-}
-
-// UnmarshalJSON decodes problem details into e, ignoring a "code" member that
-// is not a string (an extension other producers may give another meaning), so
-// the other members still decode.
-func (e *PaymentError) UnmarshalJSON(data []byte) error {
-	type fields PaymentError
-	var decoded struct {
-		*fields
-		Code json.RawMessage `json:"code,omitempty"`
-	}
-	decoded.fields = (*fields)(e)
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	e.Code = ""
-	if len(decoded.Code) > 0 && decoded.Code[0] == '"' {
-		_ = json.Unmarshal(decoded.Code, &e.Code)
-	}
-	return nil
 }
 
 // code returns e's code: Code, or the code of its Type when Code is empty.
