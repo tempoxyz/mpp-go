@@ -725,10 +725,10 @@ var notChargedStatuses = map[string]bool{
 
 // classifyStripeError classifies a non-2xx Stripe response from its
 // structured error fields, never its message. Only a 4xx is a definitive
-// refusal, and only when it is not an api_error or an idempotency conflict
-// and any PaymentIntent it carries holds no charge; a response without a
-// readable error, any other status or a PaymentIntent that may still charge is
-// CodeOutcomeUnknown.
+// refusal, and only when it is not an api_error and any PaymentIntent it
+// carries holds no charge; a response without a readable error, any other
+// status or a PaymentIntent that may still charge is CodeOutcomeUnknown.
+// createPaymentIntent answers a 4xx idempotency conflict before classifying.
 //
 // See https://docs.stripe.com/error-low-level.
 func classifyStripeError(status int, requestID string, body []byte) *ChargeError {
@@ -780,11 +780,13 @@ func classifyStripeError(status int, requestID string, body []byte) *ChargeError
 }
 
 // idempotencyConflict reports whether Stripe answered with an idempotency
-// conflict: a 409, an idempotency_error or idempotency_key_in_use.
+// conflict: a 409, an idempotency_error or idempotency_key_in_use. A 5xx may
+// come after Stripe confirmed the PaymentIntent, so it is never one.
 func idempotencyConflict(details ChargeErrorDetails) bool {
-	return details.StatusCode == http.StatusConflict ||
-		details.Type == "idempotency_error" ||
-		details.Code == "idempotency_key_in_use"
+	return details.StatusCode < 500 &&
+		(details.StatusCode == http.StatusConflict ||
+			details.Type == "idempotency_error" ||
+			details.Code == "idempotency_key_in_use")
 }
 
 // validHeaderValue reports whether net/http sends value in a header: no

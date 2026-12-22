@@ -346,14 +346,17 @@ func TestMCPNewChallengeRound_NewRoundIsChecked(t *testing.T) {
 		assert.Len(t, server.received(), 2)
 	})
 
-	t.Run("OnPaymentRequired is asked again and can decline", func(t *testing.T) {
+	t.Run("OnChallenge is asked again and can decline", func(t *testing.T) {
 		server := &roundServer{}
 		payer := &roundPayer{}
 		var asked []string
 		config := roundConfig(payer)
-		config.OnPaymentRequired = func(_ context.Context, challenge *mpp.Challenge) (bool, error) {
+		config.OnChallenge = func(_ context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
 			asked = append(asked, challenge.ID)
-			return challenge.Request["amount"] == "0", nil
+			if challenge.Request["amount"] != "0" {
+				return nil, mcpclient.ErrPaymentDeclined
+			}
+			return nil, nil
 		}
 		session := connect(t, serve(t, server, next), mcpclient.Wrap(newClient(), config))
 		_, err := callPremium(context.Background(), session, nil)
@@ -512,9 +515,9 @@ func TestMCPNewChallengeRound_ExpiredCredentialIsNotReplaced(t *testing.T) {
 				})
 				var approved []string
 				config := roundConfig(payer)
-				config.OnPaymentRequired = func(_ context.Context, challenge *mpp.Challenge) (bool, error) {
+				config.OnChallenge = func(_ context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
 					approved = append(approved, challenge.ID)
-					return true, nil
+					return nil, nil
 				}
 				session := connect(t, srv, mcpclient.Wrap(newClient(), config))
 

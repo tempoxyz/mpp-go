@@ -914,6 +914,21 @@ func (i *Intent) validateProof(
 	if err != nil {
 		return mpp.ErrVerificationFailed("failed to construct proof payload")
 	}
+	// A TIP-1165 pre-authorized signature bundles the root key's
+	// authorization of an access key the chain may not have registered yet,
+	// as mppx verifies it (viem's verifyHash in allowAccessKey mode).
+	if raw, err := hexutil.Decode(validated.payload.Signature); err == nil && isPreAuthorizedSignature(raw) {
+		valid, err := verifyPreAuthorizedProof(ctx, validated.rpc, chainID, common.HexToAddress(source.address), proofHash, raw)
+		if err != nil {
+			return mpp.ErrVerificationFailed("failed to verify proof signature")
+		}
+		if !valid {
+			return mpp.ErrInvalidPayload("proof signature does not match source")
+		}
+		validated.challengeBound = true
+		validated.sender = common.HexToAddress(source.address)
+		return nil
+	}
 	proofSigner, err := recoverProofSigner(proofHash, validated.payload.Signature, common.HexToAddress(source.address))
 	if err != nil {
 		return mpp.ErrInvalidPayload("proof signature is invalid")
@@ -990,6 +1005,19 @@ func (i *Intent) validateTransaction(
 		}
 		if err := i.rejectUsedCredential(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), "sponsored transaction already used"); err != nil {
 			return err
+		}
+		// Unless it already settled (answered above as a replay) or this
+		// server already broadcast it for this challenge, whose outcome was
+		// unknown and which broadcastTransaction recovers under the rules it
+		// was first sent with, its memo must name the challenge now.
+		if serverMemoUnbound(request, credential.Challenge.Digest, credential.Challenge.Realm, credential.Challenge.ID) {
+			own, err := i.isOwnSponsoredBroadcast(ctx, clientTxHash, credential.Challenge.ID)
+			if err != nil {
+				return err
+			}
+			if !own {
+				return errMemoNotBound()
+			}
 		}
 		var policy FeePayerPolicy
 		if i.usesHostedFeePayer() {
@@ -1094,8 +1122,10 @@ func (i *Intent) validateTransaction(
 		// in broadcastTransaction that refuses a transaction someone else
 		// submitted first. A transaction this server already broadcast for
 		// this challenge, whose outcome was unknown, is recovered under the
-		// rules it was first sent with.
-		if included == nil && !validated.challengeBound && request.MethodDetails.Memo == "" {
+		// rules it was first sent with. A methodDetails.memo on a challenge
+		// with a body digest must be that attribution memo itself.
+		unbound := !validated.challengeBound && request.MethodDetails.Memo == ""
+		if included == nil && (unbound || serverMemoUnbound(request, credential.Challenge.Digest, credential.Challenge.Realm, credential.Challenge.ID)) {
 			own, err := i.isOwnBroadcast(ctx, hash.Hex(), credential.Challenge.ID)
 			if err != nil {
 				return err
@@ -2017,6 +2047,18 @@ func (i *Intent) isOwnBroadcast(ctx context.Context, hash, challengeID string) (
 	return exists && recorded == challengeID, nil
 }
 
+// isOwnSponsoredBroadcast reports whether this server recorded broadcasting
+// the sponsored transaction with sender-signed hash clientHash for
+// challengeID (recordBroadcast).
+func (i *Intent) isOwnSponsoredBroadcast(ctx context.Context, clientHash, challengeID string) (bool, error) {
+	recorded, exists, err := i.store.Get(ctx, broadcastSponsoredStoreKey(clientHash))
+	if err != nil {
+		return false, err
+	}
+	recordedChallenge, hash, ok := strings.Cut(recorded, " ")
+	return exists && ok && recordedChallenge == challengeID && hash != "", nil
+}
+
 func (i *Intent) rejectIncludedTransaction(ctx context.Context, rpc tempo.RPCClient, hash, challengeID string) (map[string]any, error) {
 	response, err := rpc.SendRequest(ctx, "eth_getTransactionReceipt", hash)
 	if err != nil || response.CheckError() != nil {
@@ -2320,8 +2362,8 @@ func expectedPushTransfers(request tempo.ChargeRequest) []expectedTransfer {
 // credential answering a challenge with the given body digest. A challenge
 // with a body digest binds the body only through a transaction that names it,
 // so its primary transfer must carry the challenge's attribution memo, as
-// mppx requires. A configured methodDetails.memo, which clients pay in place
-// of the attribution memo, is still matched exactly.
+// mppx requires. A configured methodDetails.memo is still matched exactly;
+// serverMemoUnbound refuses one that is not this attribution memo.
 func expectedTransactionTransfers(request tempo.ChargeRequest, digest string) []expectedTransfer {
 	transfers := expectedTransfers(request)
 	if digest != "" && request.MethodDetails.Memo == "" {
@@ -2492,6 +2534,18 @@ func hasChallengeNonce(challenge mpp.ChallengeEcho) bool {
 		_, ok = challenge.Opaque[challengemeta.LegacyNonceKey]
 	}
 	return ok
+}
+
+// serverMemoUnbound reports whether a challenge with a body digest sets a
+// methodDetails.memo other than its own attribution memo. Such a challenge
+// binds its body only through a transaction that names it, so a memo shared
+// by the route cannot stand in for the attribution memo, as in mppx.
+func serverMemoUnbound(request tempo.ChargeRequest, digest, realm, challengeID string) bool {
+	memo := request.MethodDetails.Memo
+	if digest == "" || memo == "" {
+		return false
+	}
+	return !tempo.VerifyAttributionServer(memo, realm) || !tempo.VerifyAttributionChallenge(memo, challengeID)
 }
 
 // errMemoNotBound rejects a payment whose transfer carries an attribution
@@ -2717,28 +2771,11 @@ func isActiveAccessKey(ctx context.Context, rpc tempo.RPCClient, account, access
 	if err != nil {
 		return false, err
 	}
-	if len(resultBytes) < 160 {
-		return false, fmt.Errorf("getKey result too short")
+	key, err := parseAccessKeyInfo(resultBytes)
+	if err != nil {
+		return false, err
 	}
-	// A key is active only when the keychain stores it under its own,
-	// non-zero key ID.
-	keyID := common.BytesToAddress(resultBytes[44:64])
-	if keyID == (common.Address{}) || keyID != accessKey {
-		return false, nil
-	}
-	// As mppx (Actions.accessKey.getMetadata): a key is active while it is
-	// not revoked and its expiry is in the future, so a stored expiry of 0
-	// (an unknown key) is inactive.
-	expiry := new(big.Int).SetBytes(resultBytes[64:96])
-	if expiry.Cmp(big.NewInt(time.Now().Unix())) <= 0 {
-		return false, nil
-	}
-	for _, value := range resultBytes[128:160] {
-		if value != 0 {
-			return false, nil
-		}
-	}
-	return true, nil
+	return key.active(accessKey), nil
 }
 
 // configurableAccountAddress is the TIP-1107 configurable account precompile.

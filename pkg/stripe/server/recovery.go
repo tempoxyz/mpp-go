@@ -24,8 +24,9 @@ import (
 // those of tempo.Store, so tempo.MemoryStore, redisstore.Store and
 // sqlstore.Store satisfy it. A Store that also has tempo.ExpiringStore's
 // PutIfAbsentUntil and tempo.ExpiringPutStore's PutUntil keeps each record
-// only until it expires; otherwise records stay until the key is written
-// again or the Store's own cleanup runs.
+// only until it expires; otherwise, or when those writes fail (redisstore's
+// need Redis 6.2), records stay until the key is written again or the
+// Store's own cleanup runs.
 type Store interface {
 	// Get loads a value.
 	Get(ctx context.Context, key string) (value string, ok bool, err error)

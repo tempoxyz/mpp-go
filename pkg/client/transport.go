@@ -288,9 +288,13 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			return resp, nil
 		}
 
-		// An expired caller credential may already have settled. Let the caller
-		// reconcile it instead of automatically authorizing a replacement.
-		if callerPaid && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired {
+		// An expired caller or Stripe credential may already have settled: the
+		// Transport cannot tell whether the server checked expiry before it
+		// charged (this SDK's server does; another server may answer
+		// payment-expired after a slow charge settled). Let the caller
+		// reconcile it instead of automatically authorizing a replacement, as
+		// mppx's fetch client does for any Credential it sent.
+		if (callerPaid || (sent && sentChallenge != nil && sentChallenge.Method == "stripe")) && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired {
 			return resp, nil
 		}
 
@@ -1012,7 +1016,13 @@ func responseProblem(resp *http.Response) *mpp.PaymentError {
 	if readErr != nil {
 		return nil
 	}
-	var problem mpp.PaymentError
+	var problem struct {
+		mpp.PaymentError
+		// Code shadows PaymentError.Code, so a "code" member that is not a
+		// string (an extension other producers may give another meaning)
+		// does not fail the decode of the other members.
+		Code json.RawMessage `json:"code"`
+	}
 	if err := json.NewDecoder(bytes.NewReader(prefix)).Decode(&problem); err != nil {
 		// Optional peer fields must not hide the terminal payment outcome.
 		var kind struct {
@@ -1023,7 +1033,10 @@ func responseProblem(resp *http.Response) *mpp.PaymentError {
 		}
 		return &mpp.PaymentError{Type: kind.Type}
 	}
-	return &problem
+	if len(problem.Code) > 0 && problem.Code[0] == '"' {
+		_ = json.Unmarshal(problem.Code, &problem.PaymentError.Code)
+	}
+	return &problem.PaymentError
 }
 
 // peekedBody replays a response body prefix that was read for inspection.

@@ -70,6 +70,19 @@ jobs:
           else
             golangci-lint run --new-from-rev=HEAD~1 ./...
           fi
+      - name: golangci-lint tests module (new issues only)
+        working-directory: tests
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ -n "$BASE_REF" ]]; then
+            golangci-lint run --new-from-merge-base="origin/$BASE_REF" ./redisstore/... ./sqlstore/...
+          elif [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            golangci-lint run --new-from-rev="$BEFORE" ./redisstore/... ./sqlstore/...
+          else
+            golangci-lint run --new-from-rev=HEAD~1 ./redisstore/... ./sqlstore/...
+          fi
       - name: Save Go cache
         if: github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -119,6 +132,11 @@ jobs:
             ${{ runner.os }}-go-${{ steps.setup-go.outputs.go-version }}-
       - run: go build ./examples/...
       - run: go test -race -shuffle=on -count=1 ./...
+      # The Store tests that need miniredis or SQL drivers live in the nested
+      # tests module; ./... above does not reach it.
+      - name: Test redisstore and sqlstore
+        working-directory: tests
+        run: go test -race -shuffle=on -count=1 ./redisstore/... ./sqlstore/...
       - name: Save Go cache
         if: github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -368,6 +368,69 @@ func TestChargeErrorFromLegacyStripeBody(t *testing.T) {
 	assert.NotContains(t, pe.Detail, "Your card was declined.")
 }
 
+func TestChargeRejectsStripeIdempotencyConflict(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{name: "in flight", status: http.StatusConflict, body: `{"error":{"code":"idempotency_key_in_use"}}`, want: "Payment is already being processed"},
+		{name: "idempotency error type", status: http.StatusBadRequest, body: `{"error":{"type":"idempotency_error"}}`, want: "Payment is already being processed"},
+		{name: "idempotency key in use", status: http.StatusBadRequest, body: `{"error":{"code":"idempotency_key_in_use"}}`, want: "Payment is already being processed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			stripeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			t.Cleanup(stripeServer.Close)
+			method, err := stripecharge.New(stripecharge.Config{
+				APIBase:   stripeServer.URL,
+				Currency:  "usd",
+				Decimals:  2,
+				NetworkID: "profile_123",
+				SecretKey: stripeKey,
+			})
+			require.NoError(t, err)
+			payments := newServer(t, method, realm, hmacSecret)
+			_, _, err = pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+			assert.Contains(t, err.Error(), test.want)
+		})
+	}
+}
+
+func TestChargeRejectsReplayedRefusal(t *testing.T) {
+	t.Parallel()
+	// Stripe replays the stored refusal of an earlier request this server did
+	// not leave pending: the Credential is being used again, as in mppx.
+	stripeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Idempotent-Replayed", "true")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":{"type":"card_error","code":"card_declined","message":"Your card was declined."}}`))
+	}))
+	t.Cleanup(stripeServer.Close)
+	method, err := stripecharge.New(stripecharge.Config{
+		APIBase:   stripeServer.URL,
+		Currency:  "usd",
+		Decimals:  2,
+		NetworkID: "profile_123",
+		SecretKey: stripeKey,
+	})
+	require.NoError(t, err)
+	payments := newServer(t, method, realm, hmacSecret)
+	_, _, err = pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+	assert.Contains(t, err.Error(), "Payment has already been processed")
+}
+
 func TestChargeBindsCredentialExternalID(t *testing.T) {
 	t.Parallel()
 	fake := newFakeStripe(t, "succeeded")
@@ -563,6 +626,25 @@ func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":{"message":"An unknown error occurred"}}`))
+		}},
+		{name: "replayed server error", handler: func(w http.ResponseWriter, r *http.Request) {
+			// Stripe stored a 5xx for this idempotency key: the first
+			// request's outcome stays unknown.
+			w.Header().Set("Idempotent-Replayed", "true")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{}`))
+		}},
+		{name: "server error with idempotency error", handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Idempotent-Replayed", "true")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"type":"idempotency_error"}}`))
+		}},
+		{name: "server error with idempotency key in use", handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"idempotency_key_in_use"}}`))
 		}},
 		{name: "malformed body", handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

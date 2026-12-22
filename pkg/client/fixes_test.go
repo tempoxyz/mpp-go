@@ -509,6 +509,49 @@ func TestTransport_ExpiredCallerCredentialDoesNotAuthorizeReplacement(t *testing
 	assert.Zero(t, method.calls)
 }
 
+func TestTransport_ExpiredStripePaymentReturnsResponse(t *testing.T) {
+	first := challengeForURL(t, "http://api.example.com", "stripe", nil)
+	fresh := *first
+	fresh.ID = "replacement"
+	for _, test := range []struct {
+		name string
+		// offered is the Challenge the payment-expired answer offers.
+		offered *mpp.Challenge
+	}{
+		{name: "replacement Challenge", offered: &fresh},
+		// The Transport would otherwise send the same Credential again for
+		// the Challenge it answers.
+		{name: "original Challenge offered again", offered: first},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rounds := 0
+			inner := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rounds++
+				require.LessOrEqual(t, rounds, 2, "the expired Stripe Credential was sent again")
+				h := http.Header{}
+				h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(first))
+				body := ""
+				if rounds == 2 {
+					require.NotEmpty(t, req.Header.Get(mpp.HeaderAuthorization))
+					h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(test.offered))
+					h.Set("Content-Type", "application/problem+json")
+					body = `{"type":"https://paymentauth.org/problems/payment-expired","status":402}`
+				}
+				return &http.Response{StatusCode: http.StatusPaymentRequired, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			method := &mockMethod{name: "stripe", cred: newTestCredential("stripe")}
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+			require.NoError(t, err)
+			resp, err := newTestTransport([]Method{method}, inner).RoundTrip(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
+			assert.Equal(t, 1, method.calls)
+			assert.Equal(t, 2, rounds)
+		})
+	}
+}
+
 func TestTransport_ExpiredTransportCredentialAfterCallerCredentialDoesNotAuthorizeReplacement(t *testing.T) {
 	original := challengeForURL(t, "http://api.example.com", "tempo", nil)
 	_, authorization := callerAuthorization(t, original)

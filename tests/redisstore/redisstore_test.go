@@ -1,4 +1,4 @@
-package redisstore
+package redisstore_test
 
 import (
 	"context"
@@ -11,10 +11,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/redisstore"
 )
 
 // Store must satisfy the stores the Tempo charge verifier accepts.
-var _ tempo.ExpiringStore = (*Store)(nil)
+var _ tempo.ExpiringStore = (*redisstore.Store)(nil)
 
 func TestStoreOperations(t *testing.T) {
 	t.Parallel()
@@ -22,11 +23,11 @@ func TestStoreOperations(t *testing.T) {
 	tests := []struct {
 		name string
 		ttl  time.Duration
-		run  func(*testing.T, *Store, *miniredis.Miniredis)
+		run  func(*testing.T, *redisstore.Store, *miniredis.Miniredis)
 	}{
 		{
 			name: "missing key",
-			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, _ *miniredis.Miniredis) {
 				t.Helper()
 				{
 					value, ok, err := store.Get(context.Background(), "missing")
@@ -40,7 +41,7 @@ func TestStoreOperations(t *testing.T) {
 		},
 		{
 			name: "put and get",
-			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, _ *miniredis.Miniredis) {
 				t.Helper()
 				{
 					err := store.Put(context.Background(), "k", "v")
@@ -64,7 +65,7 @@ func TestStoreOperations(t *testing.T) {
 		},
 		{
 			name: "put if absent only inserts once",
-			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, _ *miniredis.Miniredis) {
 				t.Helper()
 				inserted, err := store.PutIfAbsent(context.Background(), "k", "first")
 				if !assert.NoErrorf(t, err,
@@ -100,7 +101,7 @@ func TestStoreOperations(t *testing.T) {
 		},
 		{
 			name: "delete removes key",
-			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, _ *miniredis.Miniredis) {
 				t.Helper()
 				{
 					err := store.Put(context.Background(), "k", "v")
@@ -131,7 +132,7 @@ func TestStoreOperations(t *testing.T) {
 		{
 			name: "ttl expires key",
 			ttl:  time.Minute,
-			run: func(t *testing.T, store *Store, server *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, server *miniredis.Miniredis) {
 				t.Helper()
 				{
 					err := store.Put(context.Background(), "k", "v")
@@ -155,7 +156,7 @@ func TestStoreOperations(t *testing.T) {
 		{
 			name: "put if absent stays persistent with ttl",
 			ttl:  time.Minute,
-			run: func(t *testing.T, store *Store, server *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, server *miniredis.Miniredis) {
 				t.Helper()
 				inserted, err := store.PutIfAbsent(context.Background(), "k", "v")
 				if !assert.NoErrorf(t, err,
@@ -183,7 +184,6 @@ func TestStoreOperations(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -198,7 +198,7 @@ func TestStoreOperations(t *testing.T) {
 			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 			defer client.Close()
 
-			tt.run(t, New(client, tt.ttl), server)
+			tt.run(t, redisstore.New(client, tt.ttl), server)
 		})
 	}
 }
@@ -211,7 +211,7 @@ func TestStorePutIfAbsentUntil(t *testing.T) {
 	defer server.Close()
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	defer client.Close()
-	store := New(client, 0)
+	store := redisstore.New(client, 0)
 
 	ok, err := store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(-time.Second))
 	require.NoError(t, err)
@@ -249,7 +249,7 @@ func TestStorePutIfAbsentUntilUsesAbsoluteDeadline(t *testing.T) {
 	defer server.Close()
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	defer client.Close()
-	store := New(client, 0)
+	store := redisstore.New(client, 0)
 
 	// The Redis server's clock is an hour behind the verifier's. A TTL
 	// derived from the verifier's clock would expire the key an hour before
@@ -268,7 +268,7 @@ func TestStorePutIfAbsentUntilUsesAbsoluteDeadline(t *testing.T) {
 	assert.True(t, found, "the key must outlive the verifier's TTL estimate")
 }
 
-var _ tempo.ExpiringPutStore = (*Store)(nil)
+var _ tempo.ExpiringPutStore = (*redisstore.Store)(nil)
 
 func TestStorePutUntil(t *testing.T) {
 	t.Parallel()
@@ -278,7 +278,7 @@ func TestStorePutUntil(t *testing.T) {
 	defer server.Close()
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	defer client.Close()
-	store := New(client, 0)
+	store := redisstore.New(client, 0)
 
 	require.Error(t, store.PutUntil(ctx, "k", "v", time.Now().Add(-time.Second)))
 	assert.False(t, server.Exists("k"))
