@@ -207,6 +207,9 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	// Credential the last request carried, which is the only one a later
 	// round may send again, as in mppx's client Fetch.
 	var sentCredential credentialKey
+	// digest is the request body's digest, read once for every offer of
+	// every round that binds one.
+	var digest requestDigest
 	// A credential the caller set on the request is sent with the first
 	// round, so its outcome is as unknown as one the Transport created.
 	// A Payment credential the caller set in Authorization or
@@ -387,7 +390,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				// A Challenge that binds another body's digest was issued
 				// for another request: it is refused like an offer from
 				// another origin, before any approval or Credential.
-				if err := checkRequestDigest(baseRequest, candidate.challenge); err != nil {
+				if err := digest.check(baseRequest, candidate.challenge); err != nil {
 					rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
 					continue
 				}
@@ -1168,31 +1171,57 @@ var errBodyNotReplayable = errors.New("request body was consumed and GetBody is 
 // SHA-256 digest of the request body the Transport would pay for.
 var errChallengeDigestMismatch = errors.New("mpp: challenge digest does not match the request body")
 
-// checkRequestDigest refuses challenge when it binds a body digest that is
-// not the digest of req's body, read through GetBody so req is unchanged. A
-// request whose body cannot be read again is not checked: cloneRequest
-// refuses to retry it before any Credential is created.
-func checkRequestDigest(req *http.Request, challenge *mpp.Challenge) error {
+// requestDigest checks offers' body digests against a request's body, which
+// it reads and hashes at most once.
+type requestDigest struct {
+	done  bool
+	value string
+	err   error
+}
+
+// check refuses challenge when it binds a body digest that is not the digest
+// of req's body, read through GetBody so req is unchanged. A request whose
+// body cannot be read again is not checked: cloneRequest refuses to retry it
+// before any Credential is created.
+func (d *requestDigest) check(req *http.Request, challenge *mpp.Challenge) error {
 	if challenge.Digest == "" || !replayable(req) {
 		return nil
 	}
+	if !d.done {
+		d.value, d.err = bodyDigest(req)
+		d.done = true
+	}
+	if d.err != nil {
+		return d.err
+	}
+	if bodydigest.Normalize(challenge.Digest) != d.value {
+		return errChallengeDigestMismatch
+	}
+	return nil
+}
+
+// bodyDigest returns the SHA-256 digest of req's body, without colons, read
+// through GetBody. The read stops when req's context ends: the body is
+// closed, so a stalled reader does not hold RoundTrip past its deadline.
+func bodyDigest(req *http.Request) (string, error) {
 	hash := sha256.New()
 	if req.Body != nil && req.Body != http.NoBody {
 		body, err := req.GetBody()
 		if err != nil {
-			return fmt.Errorf("mpp: reading request body to check challenge digest: %w", err)
+			return "", fmt.Errorf("mpp: reading request body to check challenge digest: %w", err)
 		}
+		stop := context.AfterFunc(req.Context(), func() { _ = body.Close() })
 		_, err = io.Copy(hash, body)
+		stop()
 		_ = body.Close()
+		if ctxErr := req.Context().Err(); ctxErr != nil {
+			return "", fmt.Errorf("mpp: reading request body to check challenge digest: %w", ctxErr)
+		}
 		if err != nil {
-			return fmt.Errorf("mpp: reading request body to check challenge digest: %w", err)
+			return "", fmt.Errorf("mpp: reading request body to check challenge digest: %w", err)
 		}
 	}
-	want := "sha-256=" + base64.StdEncoding.EncodeToString(hash.Sum(nil))
-	if bodydigest.Normalize(challenge.Digest) != want {
-		return errChallengeDigestMismatch
-	}
-	return nil
+	return "sha-256=" + base64.StdEncoding.EncodeToString(hash.Sum(nil)), nil
 }
 
 // replayable reports whether cloneRequest can copy req's body for a retry.

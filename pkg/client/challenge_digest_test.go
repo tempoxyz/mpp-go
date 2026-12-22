@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -110,5 +111,57 @@ func TestTransport_ChallengeDigestMustMatchRequestBody(t *testing.T) {
 			assert.Equal(t, []string{test.wantRecipient}, approved)
 			assert.Equal(t, 2, calls)
 		})
+	}
+}
+
+// The body is read and hashed once for all the offers of a 402 that bind a
+// digest, however many there are.
+func TestTransport_ChallengeDigestReadsBodyOnce(t *testing.T) {
+	other := mpp.ComputeBodyDigest([]byte("other"))
+	challenges := make([]string, 5)
+	for i := range challenges {
+		challenges[i] = digestChallenge(t, string(rune('a'+i)), other)
+	}
+	calls := 0
+	transport, err := NewHTTPTransport([]Method{&spendingTestMethod{intent: "charge"}}, digestServer(&calls, challenges...))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, "https://example.test/paid", strings.NewReader("body"))
+	require.NoError(t, err)
+	getBody := req.GetBody
+	reads := 0
+	req.GetBody = func() (io.ReadCloser, error) {
+		reads++
+		return getBody()
+	}
+	_, err = transport.RoundTrip(req)
+	require.ErrorIs(t, err, errChallengeDigestMismatch)
+	assert.Equal(t, 1, reads)
+}
+
+// A body that stalls while it is read for the digest check does not hold
+// RoundTrip past the request's deadline.
+func TestTransport_ChallengeDigestReadStopsWithContext(t *testing.T) {
+	calls := 0
+	transport, err := NewHTTPTransport([]Method{&spendingTestMethod{intent: "charge"}},
+		digestServer(&calls, digestChallenge(t, "a", mpp.ComputeBodyDigest([]byte("body")))))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.test/paid", strings.NewReader("body"))
+	require.NoError(t, err)
+	req.GetBody = func() (io.ReadCloser, error) {
+		stalled, _ := io.Pipe()
+		return stalled, nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := transport.RoundTrip(req)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("RoundTrip did not return after the request's deadline")
 	}
 }
