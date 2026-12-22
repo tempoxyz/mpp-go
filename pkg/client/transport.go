@@ -417,8 +417,9 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				}
 				// Spending options refuse before any Credential is created,
 				// so nothing is signed or paid (mppx's maxPayment and
-				// authorize). A refused offer is skipped like one from
-				// another origin, so a later offer within the limits is paid.
+				// authorize). They decide whether the selected offer is
+				// paid, not which offer is selected: as in mppx, a refusal
+				// fails the request instead of paying a later offer.
 				// A resumed payment's approval is deferred to the method,
 				// which runs it only if it pays anew, and so is that of a
 				// payment that may add a fee, which the method runs with the
@@ -427,7 +428,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
 				if err != nil {
 					rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
-					continue
+					break
 				}
 				authorize = deferred
 			}
@@ -1451,10 +1452,11 @@ func (t *Transport) validatePaymentOrigin(req *http.Request, candidate challenge
 	return nil
 }
 
-// ChallengesRejectedError is returned when the client refused every
-// Challenge a configured Method could pay, before creating any Credential:
-// the spending options (WithMaxPayment, WithAuthorize) or the origin checks
-// refused each one. Its message names each refused Challenge and why, as
+// ChallengesRejectedError is returned when the client pays no Challenge a
+// configured Method could pay, before creating any Credential: the origin
+// checks refused each one, or the spending options (WithMaxPayment,
+// WithAuthorize) refused the one selected. Its message names each refused
+// Challenge and why, as
 // pympp's NoMethodFoundError does. It unwraps to each refusal, so errors.Is
 // and errors.As still find ErrPaymentLimitExceeded and
 // *PaymentLimitExceededError.

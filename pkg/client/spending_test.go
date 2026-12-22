@@ -122,38 +122,58 @@ func (m *spendingTestMethod) CreateCredential(_ context.Context, challenge *mpp.
 	return challenge.NewCredential(map[string]any{}), nil
 }
 
-func TestTransportSpendingSkipsRefusedOffer(t *testing.T) {
-	offer := func(currency string) string {
+// The spending limits decide whether the selected offer is paid, not which
+// offer is selected: when they refuse the first offer, the request fails
+// without paying a later one that is within them, as in mppx (mpp-go#426).
+func TestTransportSpendingRefusesFirstOfferOverLimit(t *testing.T) {
+	offer := func(amount, currency string) string {
 		c := mpptest.NewChallenge("spending-test-secret-key-at-least-32-bytes", "example.test", "tempo", "charge",
-			map[string]any{"amount": "1000", "currency": currency, "recipient": "merchant"})
+			map[string]any{"amount": amount, "currency": currency, "recipient": "merchant"})
 		header, err := mpp.FormatChallenge(c)
 		require.NoError(t, err)
 		return header
 	}
-	var paid string
-	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		header := http.Header{}
-		if auth := r.Header.Get("Authorization"); auth != "" {
-			cred, err := mpp.ParseCredential(auth)
+	for _, tc := range []struct {
+		name   string
+		offers []string
+		reason string
+	}{
+		{name: "amount", offers: []string{offer("2", "USD"), offer("1", "USD")}, reason: "amount"},
+		{name: "asset", offers: []string{offer("1", "EUR"), offer("1", "USD")}, reason: "asset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paid := 0
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				header := http.Header{}
+				if r.Header.Get("Authorization") != "" {
+					paid++
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody, Request: r}, nil
+				}
+				for _, o := range tc.offers {
+					header.Add(mpp.HeaderWWWAuthenticate, o)
+				}
+				return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody, Request: r}, nil
+			})
+			method := &spendingTestMethod{intent: "charge"}
+			transport, err := NewHTTPTransport([]Method{method}, inner,
+				WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(1)}))
 			require.NoError(t, err)
-			request, err := mpp.B64Decode(cred.Challenge.Request)
+			req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
 			require.NoError(t, err)
-			paid, _ = request["currency"].(string)
-			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody, Request: r}, nil
-		}
-		header.Add(mpp.HeaderWWWAuthenticate, offer("EUR"))
-		header.Add(mpp.HeaderWWWAuthenticate, offer("USD"))
-		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody, Request: r}, nil
-	})
-	transport, err := NewHTTPTransport([]Method{&spendingTestMethod{intent: "charge"}}, inner,
-		WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(1000)}))
-	require.NoError(t, err)
-	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
-	require.NoError(t, err)
-	resp, err := transport.RoundTrip(req)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "USD", paid)
+			resp, err := transport.RoundTrip(req)
+			assert.Nil(t, resp)
+			require.ErrorIs(t, err, ErrPaymentLimitExceeded)
+			var limitErr *PaymentLimitExceededError
+			require.ErrorAs(t, err, &limitErr)
+			assert.Equal(t, "maxPayment", limitErr.Limit)
+			assert.Equal(t, tc.reason, limitErr.Reason)
+			var rejected *ChallengesRejectedError
+			require.ErrorAs(t, err, &rejected)
+			require.Len(t, rejected.Rejections, 1, "only the selected offer is checked")
+			assert.Zero(t, method.calls, "no Credential is created")
+			assert.Zero(t, paid, "no later offer is paid")
+		})
+	}
 }
 
 func TestTransportSpendingDefersAuthorizeToMethod(t *testing.T) {
@@ -283,9 +303,9 @@ func TestTransportSpendingAuthorizesBeforeOnChallenge(t *testing.T) {
 	assert.ErrorIs(t, err, refused)
 }
 
-// A refusal for a Challenge an Authorizer method would pay anew skips that
-// offer for the next one.
-func TestTransportSpendingSkipsOfferRefusedForAuthorizer(t *testing.T) {
+// A refusal for a Challenge an Authorizer method would pay anew fails the
+// request without paying a later offer the hook would allow, as in mppx.
+func TestTransportSpendingRefusesOfferRefusedForAuthorizer(t *testing.T) {
 	offer := func(recipient string) string {
 		c := mpptest.NewChallenge("spending-test-secret-key-at-least-32-bytes", "example.test", "tempo", "charge",
 			map[string]any{"amount": "1000", "currency": "USD", "recipient": recipient})
@@ -308,10 +328,11 @@ func TestTransportSpendingSkipsOfferRefusedForAuthorizer(t *testing.T) {
 		header.Add(mpp.HeaderWWWAuthenticate, offer("merchant"))
 		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: header, Body: http.NoBody, Request: r}, nil
 	})
+	notAllowed := errors.New("recipient not allowed")
 	transport, err := NewHTTPTransport([]Method{&authorizingTestMethod{}}, inner,
 		WithAuthorize(func(_ context.Context, r Requirement, _ *mpp.Challenge) error {
 			if r.Recipient != "merchant" {
-				return errors.New("recipient not allowed")
+				return notAllowed
 			}
 			return nil
 		}))
@@ -319,9 +340,9 @@ func TestTransportSpendingSkipsOfferRefusedForAuthorizer(t *testing.T) {
 	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
 	require.NoError(t, err)
 	resp, err := transport.RoundTrip(req)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "merchant", paid)
+	assert.Nil(t, resp)
+	require.ErrorIs(t, err, notAllowed)
+	assert.Empty(t, paid)
 }
 
 // paidChallengeServer answers an unpaid request with challenge and a paid one
