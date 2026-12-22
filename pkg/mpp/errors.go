@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -44,6 +45,31 @@ const (
 // wraps a PaymentError of that type.
 func (t ErrorType) Error() string {
 	return string(t)
+}
+
+// problemTypePrefix is the prefix of the core payment problem type URIs.
+const problemTypePrefix = "https://paymentauth.org/problems/"
+
+// Code returns the stable, machine-readable code of the problem type, as
+// mppx derives it: the path after the core problems prefix, or the last path
+// segment of any other type, with "/" replaced by "." and "-" by "_".
+// ErrorTypeVerificationFailed is "verification_failed", a session type
+// ".../problems/session/channel-not-found" is "session.channel_not_found" and
+// "https://example.com/problems/quota-exceeded" is "quota_exceeded". A type
+// without a path, such as "about:blank", has no code: Code returns "".
+func (t ErrorType) Code() string {
+	s := string(t)
+	var slug string
+	if rest, ok := strings.CutPrefix(s, problemTypePrefix); ok {
+		slug = rest
+	} else {
+		i := strings.LastIndexByte(s, '/')
+		if i < 0 {
+			return ""
+		}
+		slug = s[i+1:]
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(slug, "/", "."), "-", "_")
 }
 
 // Title returns the default RFC 9457 title for the error type.
@@ -97,13 +123,21 @@ func (t ErrorType) Status() int {
 //
 //	if errors.Is(err, mpp.ErrorTypePaymentExpired) { ... }
 //
-// errors.As(err, &pe) reaches the PaymentError itself.
+// errors.As(err, &pe) reaches the PaymentError itself, and ErrorCode(err)
+// its stable code.
 type PaymentError struct {
 	Type   ErrorType `json:"type"`
 	Title  string    `json:"title"`
 	Status int       `json:"status"`
 	Detail string    `json:"detail"`
 	Hint   string    `json:"hint,omitempty"`
+	// Code is the stable, machine-readable error code, sent as the problem
+	// details "code" extension member. Match on it, never on Detail. The
+	// constructors set it from Type (see ErrorType.Code), except
+	// ErrCredentialReplayed, which sets "credential_replayed" to tell a replay
+	// from another invalid Challenge. When empty, ProblemDetails and ErrorCode
+	// use Type.Code(). Problem details from older servers carry no code.
+	Code string `json:"code,omitempty"`
 	// Details contains safe machine-readable error metadata.
 	Details map[string]any `json:"details,omitempty"`
 
@@ -180,11 +214,36 @@ func newPaymentError(kind ErrorType, detail string) *PaymentError {
 		Title:  kind.Title(),
 		Status: kind.Status(),
 		Detail: detail,
+		Code:   kind.Code(),
 	}
 }
 
+// code returns e's code: Code, or the code of its Type when Code is empty.
+func (e *PaymentError) code() string {
+	if e.Code != "" {
+		return e.Code
+	}
+	return e.Type.Code()
+}
+
+// ErrorCode returns the stable code of the first PaymentError in err's chain,
+// as mppx's Errors.code does, or "" when the chain holds none. Codes are
+// lowercase snake case namespaced with ".": core problems take their problem
+// type ("verification_failed", "payment_expired") and errors specific to a
+// payment method start with the method's name.
+//
+//	if mpp.ErrorCode(err) == "credential_replayed" { ... }
+func ErrorCode(err error) string {
+	var pe *PaymentError
+	if !errors.As(err, &pe) || pe == nil {
+		return ""
+	}
+	return pe.code()
+}
+
 // ProblemDetails returns an RFC 9457 problem details map, optionally including
-// a challengeID if non-empty.
+// a challengeID if non-empty. It carries the error's code as the "code"
+// extension member, unless the error has none (an "about:blank" type).
 func (e *PaymentError) ProblemDetails(challengeID string) map[string]any {
 	m := map[string]any{
 		"type":   e.Type,
@@ -194,6 +253,9 @@ func (e *PaymentError) ProblemDetails(challengeID string) map[string]any {
 	}
 	if challengeID != "" {
 		m["challengeId"] = challengeID
+	}
+	if code := e.code(); code != "" {
+		m["code"] = code
 	}
 	if e.Hint != "" {
 		m["hint"] = e.Hint
@@ -240,7 +302,9 @@ func ErrCredentialReplayed(reason string) *PaymentError {
 	if reason == "" {
 		reason = "credential has already been used"
 	}
-	return newPaymentError(ErrorTypeInvalidChallenge, reason)
+	pe := newPaymentError(ErrorTypeInvalidChallenge, reason)
+	pe.Code = "credential_replayed"
+	return pe
 }
 
 // ErrPaymentExpired returns a 402 error for expired payment challenges.

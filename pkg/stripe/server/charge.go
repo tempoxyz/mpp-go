@@ -257,10 +257,18 @@ func (i *Intent) Name() string { return stripe.IntentCharge }
 // Challenge's verified request. It fails with invalid-payload for a missing
 // spt or a source the Challenge does not bind, invalid-challenge when the
 // Credential's externalId differs from the request's or Stripe replays the
-// PaymentIntent for an earlier request, verification-failed when Stripe
-// refuses the PaymentIntent, and payment-action-required when it needs the
-// buyer's action. Any other unsettled status, processing
-// included, fails with verification-failed, as in mppx.
+// PaymentIntent for an earlier request, and payment-action-required when the
+// PaymentIntent needs the buyer's action.
+//
+// A failed charge is caused by a *ChargeError (reach it with errors.As) whose
+// Code says why and whose Outcome says whether money may have moved. When
+// Stripe refused the request or the PaymentIntent ended without a charge
+// (OutcomeNotCharged), Verify fails with verification-failed whose problem
+// code is the ChargeError's Code and whose detail is fixed, never Stripe's
+// message or decline code. When the request may have charged
+// (OutcomeUnknown: no response, a status other than a 4xx, or a PaymentIntent
+// still processing), it fails with payment-outcome-unknown, so the client
+// reconciles instead of paying again.
 func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
 	payload, err := stripe.ParseCredentialPayload(credential.Payload)
 	if err != nil {
@@ -315,9 +323,16 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	case "requires_action":
 		return nil, mpp.ErrPaymentActionRequired("Stripe PaymentIntent requires action")
 	default:
-		// mppx refuses every other status, processing included: a Credential
-		// pays for one response, and a later request never reconciles it.
-		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent status: " + intent.Status)
+		code := CodeOutcomeUnknown
+		if notChargedStatuses[intent.Status] {
+			code = CodePaymentFailed
+		}
+		return nil, chargeFailure(credential.Challenge.ID, newChargeError(code, ChargeErrorDetails{
+			StatusCode:    intent.statusCode,
+			RequestID:     intent.requestID,
+			PaymentIntent: intent.ID,
+			Status:        intent.Status,
+		}, nil))
 	}
 	var options []mpp.ReceiptOption
 	if charge.ExternalID != nil && *charge.ExternalID != "" {
@@ -330,6 +345,10 @@ type paymentIntent struct {
 	ID       string `json:"id"`
 	Status   string `json:"status"`
 	replayed bool
+	// statusCode and requestID are the HTTP status and Request-Id of
+	// Stripe's response.
+	statusCode int
+	requestID  string
 }
 
 // createPaymentIntent creates and confirms a PaymentIntent with spt. The
@@ -373,6 +392,7 @@ func (i *Intent) createPaymentIntent(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.apiBase+"/v1/payment_intents", strings.NewReader(form.Encode()))
 	if err != nil {
+		// Nothing was sent, so nothing was charged.
 		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed").WithCause(err)
 	}
 	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(i.secretKey+":")))
@@ -389,42 +409,241 @@ func (i *Intent) createPaymentIntent(
 	// again, as for an unconfirmed Tempo broadcast.
 	resp, err := i.httpClient.Do(req)
 	if err != nil {
-		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
+		return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, err))
 	}
 	defer resp.Body.Close()
+	requestID := resp.Header.Get("Request-Id")
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
-	}
-	// A 5xx may come after Stripe confirmed the PaymentIntent, so its outcome
-	// is unknown; a 4xx is a refusal.
-	if resp.StatusCode >= 500 {
-		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body)))
+		return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{
+			StatusCode: resp.StatusCode,
+			RequestID:  requestID,
+		}, err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body))
+		return nil, chargeFailure(challengeID, classifyStripeError(resp.StatusCode, requestID, body))
 	}
 	var intent paymentIntent
 	if err := json.Unmarshal(body, &intent); err != nil || intent.ID == "" || intent.Status == "" {
-		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("malformed Stripe PaymentIntent response"))
+		return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{
+			StatusCode: resp.StatusCode,
+			RequestID:  requestID,
+		}, errors.New("malformed Stripe PaymentIntent response")))
 	}
 	// https://docs.stripe.com/error-low-level#idempotency
 	intent.replayed = resp.Header.Get("Idempotent-Replayed") == "true"
+	intent.statusCode = resp.StatusCode
+	intent.requestID = requestID
 	return &intent, nil
 }
 
-// stripeErrorMessage returns Stripe's error.message, or the HTTP status when
-// the body carries none.
-func stripeErrorMessage(status int, body []byte) string {
+// ChargeErrorCode says why a Stripe charge failed.
+type ChargeErrorCode string
+
+const (
+	// CodeCardDeclined means the card issuer or Stripe declined the payment
+	// method (a Stripe card_error).
+	CodeCardDeclined ChargeErrorCode = "stripe.card_declined"
+	// CodeAmountTooSmall means the amount is below Stripe's minimum for the
+	// payment method.
+	CodeAmountTooSmall ChargeErrorCode = "stripe.amount_too_small"
+	// CodeTokenRejected means Stripe refused the Shared Payment Token (unknown,
+	// expired, used, revoked or outside its usage limits).
+	CodeTokenRejected ChargeErrorCode = "stripe.token_rejected" //nolint:gosec // error code, not a credential
+	// CodeRequestRejected means Stripe refused the request for another reason
+	// (invalid request, authentication, permissions, rate limit).
+	CodeRequestRejected ChargeErrorCode = "stripe.request_rejected"
+	// CodePaymentFailed means the PaymentIntent ended without a charge
+	// (requires_payment_method, requires_confirmation or canceled).
+	CodePaymentFailed ChargeErrorCode = "stripe.payment_failed"
+	// CodeOutcomeUnknown means the request may have charged: no response, an HTTP
+	// status other than a 4xx, or a PaymentIntent in any other status, such
+	// as processing or requires_capture.
+	CodeOutcomeUnknown ChargeErrorCode = "stripe.outcome_unknown"
+)
+
+// chargeErrorReasons are the fixed, payer-safe reasons sent in the problem
+// detail of each refused charge, as in mppx.
+var chargeErrorReasons = map[ChargeErrorCode]string{
+	CodeCardDeclined:    "Stripe declined the payment method",
+	CodeAmountTooSmall:  "the amount is below the Stripe minimum for this payment method",
+	CodeTokenRejected:   "Stripe rejected the shared payment token",
+	CodeRequestRejected: "Stripe rejected the payment request",
+	CodePaymentFailed:   "the Stripe payment did not succeed",
+	CodeOutcomeUnknown:  "the Stripe payment outcome is unknown",
+}
+
+// ChargeOutcome says whether a failed Stripe charge may have moved money.
+type ChargeOutcome string
+
+const (
+	// OutcomeNotCharged means Stripe definitively refused the request, or the
+	// PaymentIntent ended without a charge.
+	OutcomeNotCharged ChargeOutcome = "not_charged"
+	// OutcomeUnknown means the request may have charged; reconcile it.
+	OutcomeUnknown ChargeOutcome = "unknown"
+)
+
+// ChargeErrorDetails are Stripe's own fields for a failed charge, for server
+// logs and Stripe support. They are never sent to the client.
+type ChargeErrorDetails struct {
+	// Type is Stripe's error type, such as card_error or
+	// invalid_request_error.
+	Type string
+	// Code is Stripe's error code, such as card_declined or
+	// amount_too_small.
+	Code string
+	// DeclineCode is the card issuer's decline reason. Do not show it to the
+	// payer.
+	DeclineCode string
+	// Param is the request parameter the error is about, such as
+	// shared_payment_granted_token.
+	Param string
+	// StatusCode is the HTTP status of Stripe's response, or 0 when none
+	// arrived.
+	StatusCode int
+	// RequestID is Stripe's request ID (the Request-Id header).
+	RequestID string
+	// PaymentIntent is the ID of the PaymentIntent the request created or
+	// replayed, when known.
+	PaymentIntent string
+	// Status is that PaymentIntent's status, when known.
+	Status string
+}
+
+// ChargeError reports a Stripe charge whose PaymentIntent was refused or did
+// not succeed, as mppx's StripeChargeError. It is the cause of the
+// PaymentError Verify returns: reach it with errors.As. Its text and Stripe
+// fields stay on the server.
+type ChargeError struct {
+	// Code says why the charge failed.
+	Code ChargeErrorCode
+	// Outcome says whether money may have moved: OutcomeUnknown exactly when
+	// Code is CodeOutcomeUnknown.
+	Outcome ChargeOutcome
+	// Stripe holds Stripe's error and PaymentIntent fields.
+	Stripe ChargeErrorDetails
+	// Err is the underlying error, such as the transport error, when any.
+	Err error
+}
+
+func newChargeError(code ChargeErrorCode, details ChargeErrorDetails, err error) *ChargeError {
+	outcome := OutcomeNotCharged
+	if code == CodeOutcomeUnknown {
+		outcome = OutcomeUnknown
+	}
+	return &ChargeError{Code: code, Outcome: outcome, Stripe: details, Err: err}
+}
+
+func (e *ChargeError) Error() string {
+	message := "stripe charge failed (" + string(e.Code) + ")"
+	if e.Stripe.StatusCode != 0 {
+		message += fmt.Sprintf(": HTTP %d", e.Stripe.StatusCode)
+	}
+	if e.Stripe.Type != "" || e.Stripe.Code != "" {
+		message += " " + e.Stripe.Type + "/" + e.Stripe.Code
+	}
+	if e.Stripe.Status != "" {
+		message += " PaymentIntent status " + e.Stripe.Status
+	}
+	if e.Err != nil {
+		message += ": " + e.Err.Error()
+	}
+	return message
+}
+
+// Unwrap returns the underlying error.
+func (e *ChargeError) Unwrap() error {
+	return e.Err
+}
+
+// Is reports whether target is mpp.ErrVerification for a charge Stripe did
+// not make, so a refusal still matches errors.Is(err, mpp.ErrVerification)
+// as it did before it carried a ChargeError.
+func (e *ChargeError) Is(target error) bool {
+	return target == mpp.ErrVerification && e.Outcome == OutcomeNotCharged
+}
+
+// notChargedStatuses are the PaymentIntent statuses that hold no charge. Any
+// other status that is not succeeded (processing, requires_capture or one
+// this code does not know) may still charge.
+var notChargedStatuses = map[string]bool{
+	"canceled":                true,
+	"requires_confirmation":   true,
+	"requires_payment_method": true,
+}
+
+// classifyStripeError classifies a non-2xx Stripe response from its
+// structured error fields, never its message. Only a 4xx is a definitive
+// refusal, and only when it is not an api_error or an idempotency conflict
+// and any PaymentIntent it carries holds no charge; a response without a
+// readable error, any other status or a PaymentIntent that may still charge is
+// CodeOutcomeUnknown.
+//
+// See https://docs.stripe.com/error-low-level.
+func classifyStripeError(status int, requestID string, body []byte) *ChargeError {
 	var parsed struct {
-		Error struct {
-			Message string `json:"message"`
+		Error *struct {
+			Type          string `json:"type"`
+			Code          string `json:"code"`
+			DeclineCode   string `json:"decline_code"`
+			Param         string `json:"param"`
+			PaymentIntent *struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"payment_intent"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &parsed) == nil && parsed.Error.Message != "" {
-		return parsed.Error.Message
+	details := ChargeErrorDetails{StatusCode: status, RequestID: requestID}
+	// Without a readable error, nothing shows the request was refused.
+	if json.Unmarshal(body, &parsed) != nil || parsed.Error == nil {
+		return newChargeError(CodeOutcomeUnknown, details, nil)
 	}
-	return fmt.Sprintf("HTTP %d", status)
+	details.Type = parsed.Error.Type
+	details.Code = parsed.Error.Code
+	details.DeclineCode = parsed.Error.DeclineCode
+	details.Param = parsed.Error.Param
+	if parsed.Error.PaymentIntent != nil {
+		details.PaymentIntent = parsed.Error.PaymentIntent.ID
+		details.Status = parsed.Error.PaymentIntent.Status
+	}
+	// An idempotency conflict means an earlier request with this
+	// Credential's idempotency key may still be charging it, so it is no
+	// refusal.
+	conflict := status == http.StatusConflict ||
+		details.Type == "idempotency_error" ||
+		details.Code == "idempotency_key_in_use"
+	refused := status >= 400 && status < 500 && !conflict &&
+		details.Type != "api_error" &&
+		(details.Status == "" || notChargedStatuses[details.Status])
+	var code ChargeErrorCode
+	switch {
+	case !refused:
+		code = CodeOutcomeUnknown
+	case details.Code == "amount_too_small":
+		code = CodeAmountTooSmall
+	case details.Type == "card_error":
+		code = CodeCardDeclined
+	case strings.Contains(details.Param, "shared_payment_granted_token"):
+		code = CodeTokenRejected
+	default:
+		code = CodeRequestRejected
+	}
+	return newChargeError(code, details, nil)
+}
+
+// chargeFailure is the error Verify returns for a failed charge: a
+// verification-failed problem with the ChargeError's code and a fixed detail
+// when Stripe did not charge, so the client may pay another way, or
+// payment-outcome-unknown when Stripe may have charged, so the client does
+// not pay again. Both are caused by err.
+func chargeFailure(challengeID string, err *ChargeError) *mpp.PaymentError {
+	if err.Outcome == OutcomeUnknown {
+		return mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
+	}
+	pe := mpp.ErrVerificationFailed("Payment verification failed: " + chargeErrorReasons[err.Code] + ".")
+	pe.Code = string(err.Code)
+	return pe.WithCause(err)
 }
 
 // validateSettlement checks settlement against the charge amount, with

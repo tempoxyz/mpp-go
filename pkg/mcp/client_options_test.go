@@ -45,8 +45,10 @@ func TestErrPaymentDeclinedIsShared(t *testing.T) {
 	payer := &testClientMethod{token: "valid"}
 	c := newClient()
 	c.AddSendingMiddleware(mcpclient.Middleware(mcpclient.Config{
-		Methods:           []client.Method{payer},
-		OnPaymentRequired: func(context.Context, *mpp.Challenge) (bool, error) { return false, nil },
+		Methods: []client.Method{payer},
+		OnChallenge: func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			return nil, mcpclient.ErrPaymentDeclined
+		},
 	}))
 	session := connect(t, newServer(chargeHandler(newPayment(t, &testMethod{}))), c)
 	_, err := callPremium(context.Background(), session, nil)
@@ -100,7 +102,7 @@ func TestProofTrustIsScopedToSession(t *testing.T) {
 		},
 	})
 	// A per-call payment approval override must not bypass session trust.
-	ctx := mcpclient.WithOnPaymentRequired(context.Background(), nil)
+	ctx := mcpclient.WithOnChallenge(context.Background(), nil)
 	_, err := callPremium(ctx, untrusted, nil)
 	require.ErrorContains(t, err, "untrusted proof session")
 	assert.Empty(t, payer.credentials())
@@ -205,7 +207,7 @@ func TestProofIsImplicitlyBoundToSessionEndpoint(t *testing.T) {
 	payer := newRealProofMethod(t)
 	c := mcpclient.Wrap(newClient(), mcpclient.Config{Methods: []client.Method{payer}})
 	// A per-call payment approval override must not bypass session binding.
-	ctx := mcpclient.WithOnPaymentRequired(context.Background(), nil)
+	ctx := mcpclient.WithOnChallenge(context.Background(), nil)
 
 	relay := connectHTTPS(t, zeroTempoChallengeServer(t, "example.com"), c, "https://attacker.test/")
 	_, err := callPremium(ctx, relay, nil)
