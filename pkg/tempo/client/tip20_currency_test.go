@@ -2,10 +2,13 @@ package chargeclient
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
@@ -28,7 +31,7 @@ func TestCreateCredentialRefusesNonTIP20Currency(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			rpc := &mockRPC{chainID: 42431, gasPrice: "0x1", estimateGas: "0x5208"}
+			rpc := &countingRPC{}
 			policyCalls := 0
 			method, err := New(Config{
 				PrivateKey:     testPrivateKey,
@@ -50,7 +53,7 @@ func TestCreateCredentialRefusesNonTIP20Currency(t *testing.T) {
 			_, err = method.CreateCredential(context.Background(), challenge)
 			require.ErrorIs(t, err, errNonTIP20Currency)
 			assert.Zero(t, policyCalls, "the payment policy ran")
-			assert.Empty(t, rpc.sentRawTxs)
+			assert.Zero(t, rpc.calls.Load(), "an RPC method was called")
 
 			paid := buildChallenge(t, tempo.ChargeRequestParams{
 				Amount: "0.50", Currency: testCurrency, Recipient: testRecipient,
@@ -59,6 +62,29 @@ func TestCreateCredentialRefusesNonTIP20Currency(t *testing.T) {
 			assert.True(t, method.CanHandleChallenge(paid))
 		})
 	}
+}
+
+// countingRPC counts its calls and fails each one.
+type countingRPC struct{ calls atomic.Int32 }
+
+func (r *countingRPC) GetChainID(context.Context) (uint64, error) {
+	r.calls.Add(1)
+	return 0, errors.New("unexpected call")
+}
+
+func (r *countingRPC) GetTransactionCount(context.Context, string) (uint64, error) {
+	r.calls.Add(1)
+	return 0, errors.New("unexpected call")
+}
+
+func (r *countingRPC) SendRawTransaction(context.Context, string) (string, error) {
+	r.calls.Add(1)
+	return "", errors.New("unexpected call")
+}
+
+func (r *countingRPC) SendRequest(context.Context, string, ...interface{}) (*temporpc.JSONRPCResponse, error) {
+	r.calls.Add(1)
+	return nil, errors.New("unexpected call")
 }
 
 // A zero-amount proof calls no contract, so its currency is not checked.

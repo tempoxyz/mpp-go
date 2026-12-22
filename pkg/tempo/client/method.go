@@ -444,6 +444,13 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 	if err != nil {
 		return nil, err
 	}
+	// A paid charge calls its currency to transfer it, at the payer's gas
+	// cost unless sponsored: only a TIP-20 token, whose transfer cost the
+	// protocol fixes, may be that call target. A zero-amount proof calls
+	// nothing.
+	if request.Amount != "0" && !isTIP20Address(request.Currency) {
+		return nil, fmt.Errorf("%w: %s", errNonTIP20Currency, request.Currency)
+	}
 
 	credentialType := m.resolveCredentialType(request)
 	expectedChainID, err := m.expectedChainID(request)
@@ -497,12 +504,6 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 			}.Map(),
 			Source: tempo.ProofSource(chainID, m.account()),
 		}, nil
-	}
-	// A paid charge calls its currency to transfer it, at the payer's gas
-	// cost unless sponsored: only a TIP-20 token, whose transfer cost the
-	// protocol fixes, may be that call target.
-	if !isTIP20Address(request.Currency) {
-		return nil, fmt.Errorf("%w: %s", errNonTIP20Currency, request.Currency)
 	}
 	origin := zoneOrigin(paymentctx.Origin(ctx))
 	fromZone, err := m.paysFromZoneFrom(challenge, request, chainID, origin, true)
