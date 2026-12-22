@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"net/http"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
@@ -111,4 +113,58 @@ func TestTransport_HookRequestIsNotNested(t *testing.T) {
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, int32(1), nestedMethod.calls.Load())
+}
+
+// The response a Transport returns names the request it sent, without the
+// mark it puts on the request it hands its inner RoundTripper: a caller that
+// sends that request again, or derives a request from its context, through a
+// payment client is not refused as nested.
+func TestTransport_ResponseRequestIsNotMarked(t *testing.T) {
+	server := paidChallengeServer(spendingChallenge(t))
+	inner := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := server(req)
+		if resp != nil {
+			resp.Request = req
+		}
+		return resp, err
+	})
+	hc, err := NewHTTPClient([]Method{&countingMethod{}}, WithHTTPClient(&http.Client{Transport: inner}))
+	require.NoError(t, err)
+	resp, err := hc.Get("https://example.test/paid")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.NotNil(t, resp.Request)
+	assert.Nil(t, resp.Request.Context().Value(enclosingTransportContextKey{}))
+
+	again, err := hc.Do(resp.Request)
+	require.NoError(t, err)
+	_ = again.Body.Close()
+	follow, err := http.NewRequestWithContext(resp.Request.Context(), http.MethodGet, "https://example.test/next", nil)
+	require.NoError(t, err)
+	next, err := hc.Do(follow)
+	require.NoError(t, err)
+	_ = next.Body.Close()
+	assert.Equal(t, http.StatusOK, next.StatusCode)
+}
+
+// A caller's own Credential refused by a nested payment Transport was never
+// sent: the error is the refusal, not an unknown payment outcome.
+func TestTransport_NestedRefusalOfCallerCredentialIsNotUnknown(t *testing.T) {
+	challenge := mpptest.NewChallenge("spending-test-secret-key-at-least-32-bytes", "example.test", "tempo", "charge",
+		map[string]any{"amount": "1000", "currency": "USD", "recipient": "merchant"})
+	credential := challenge.NewCredential(map[string]any{"type": "hash", "hash": "0x01"})
+	authorization, err := mpp.FormatCredential(credential)
+	require.NoError(t, err)
+	inner, err := NewHTTPTransport([]Method{&countingMethod{}}, paidChallengeServer(spendingChallenge(t)))
+	require.NoError(t, err)
+	wrapper := roundTripFunc(func(req *http.Request) (*http.Response, error) { return inner.RoundTrip(req) })
+	outer, err := NewHTTPTransport([]Method{&countingMethod{}}, wrapper)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	req.Header.Set(mpp.HeaderAuthorization, authorization)
+	_, err = outer.RoundTrip(req)
+	require.ErrorIs(t, err, errNestedTransport)
+	var unknown *PaymentOutcomeUnknownError
+	assert.False(t, errors.As(err, &unknown))
 }

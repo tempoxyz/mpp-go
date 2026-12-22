@@ -234,7 +234,19 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 
 	for retries := 0; ; retries++ {
 		resp, err = t.inner.RoundTrip(request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, struct{}{})))
+		if resp != nil {
+			// The inner RoundTripper sets Response.Request to the marked
+			// copy: hand callers the request without the mark, so one they
+			// send again, or derive a request from, is not refused as nested.
+			resp.Request = request
+		}
 		if err != nil {
+			if callerPaid && errors.Is(err, errNestedTransport) {
+				// A nested payment Transport refused the request before
+				// sending it: the caller's Credential never left the process,
+				// so there is no outcome to reconcile.
+				return nil, err
+			}
 			if sent {
 				// The server may have settled the payment before the
 				// connection failed: retrying could pay twice.
