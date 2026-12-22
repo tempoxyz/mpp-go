@@ -396,23 +396,20 @@ func (i *Intent) createPaymentIntent(
 	if err != nil {
 		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(err)
 	}
-	// A 409 means the first request with this idempotency key is still in
-	// flight, so this Credential was already used, as mppx's
-	// CredentialReplayedError. A different Challenge uses a different key. A
-	// replayed error is the first request's final answer, reported as that
-	// request's refusal below, as in mppx: a replayed 4xx charged nothing, and
-	// a replayed 5xx leaves the first request's outcome unknown.
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		if resp.StatusCode == http.StatusConflict || isIdempotencyError(body) {
-			return nil, mpp.ErrCredentialReplayed("Payment is already being processed")
-		}
-	}
 	// A 5xx may come after Stripe confirmed the PaymentIntent, so its outcome
-	// is unknown; a 4xx is a refusal.
+	// is unknown whatever the body says; a 4xx is a refusal.
 	if resp.StatusCode >= 500 {
 		return nil, mpp.ErrPaymentOutcomeUnknown(challengeID).WithCause(errors.New("stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body)))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		// A 409 means the first request with this idempotency key is still
+		// in flight, so this Credential was already used, as mppx's
+		// CredentialReplayedError. A different Challenge uses a different
+		// key. A replayed 4xx is the first request's final answer, reported
+		// as that request's refusal below, as in mppx: it charged nothing.
+		if resp.StatusCode == http.StatusConflict || isIdempotencyError(body) {
+			return nil, mpp.ErrCredentialReplayed("Payment is already being processed")
+		}
 		return nil, mpp.ErrVerificationFailed("Stripe PaymentIntent failed: " + stripeErrorMessage(resp.StatusCode, body))
 	}
 	var intent paymentIntent
