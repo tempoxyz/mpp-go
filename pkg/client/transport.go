@@ -247,14 +247,18 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	}()
 
 	for retries := 0; ; retries++ {
-		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, enclosingTarget(request.URL)))
+		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, enclosingTarget(request)))
 		resp, err = t.inner.RoundTrip(marked)
-		if resp != nil && resp.Request == marked {
+		if resp != nil && resp.Request != nil {
 			// Hand callers the request without the mark, so one they send
 			// again, or derive a request from, is not refused as nested. A
-			// Response.Request the inner RoundTripper set to another request
-			// is kept.
-			resp.Request = request
+			// Response.Request the inner RoundTripper set to another request,
+			// such as a copy of the marked one, is kept without the mark.
+			if resp.Request == marked {
+				resp.Request = request
+			} else {
+				resp.Request = withoutEnclosingMark(resp.Request)
+			}
 		}
 		if err != nil {
 			if sent {
@@ -1209,30 +1213,35 @@ func (t *Transport) parseChallenges(header http.Header) ([]mpp.Challenge, []erro
 // so a request they send is not nested.
 type enclosingTransportContextKey struct{}
 
-// enclosingTarget is the origin and path of a request a Transport sent
-// through its inner RoundTripper. A wrapper may add a query or headers to
-// that request on its way down, so only these are compared.
-func enclosingTarget(u *url.URL) string {
-	if u == nil {
+// enclosingTarget is the method, origin and path of a request a Transport
+// sent through its inner RoundTripper. A wrapper may add a query or headers
+// to that request on its way down, so only these are compared.
+func enclosingTarget(req *http.Request) string {
+	if req.URL == nil {
 		return ""
 	}
-	return requestOrigin(u) + u.EscapedPath()
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	return method + " " + requestOrigin(req.URL) + req.URL.EscapedPath()
 }
 
 // enclosedBy reports whether req is a request an enclosing Transport sent:
 // its context carries the mark of an enclosing Transport for req's own
-// target. A request for another target that code below that Transport
+// target. A request for another target (another method, origin or path)
+// that code below that Transport
 // builds from the same context, such as a handler called in process that
 // pays an upstream API, is a separate request and is not refused.
 func enclosedBy(req *http.Request) bool {
 	target, ok := req.Context().Value(enclosingTransportContextKey{}).(string)
-	return ok && target == enclosingTarget(req.URL)
+	return ok && target == enclosingTarget(req)
 }
 
 // withoutEnclosingMark returns req without the mark of an enclosing
-// Transport for another target, so the contexts this Transport gives its
-// hooks and methods, and the response's request, do not carry it: a request
-// they send to that other target is their own, not a nested one.
+// Transport, so the contexts this Transport gives its hooks and methods, and
+// the response's request, do not carry it: a request they send is their own,
+// not a nested one.
 func withoutEnclosingMark(req *http.Request) *http.Request {
 	if req.Context().Value(enclosingTransportContextKey{}) == nil {
 		return req

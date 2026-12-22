@@ -378,3 +378,68 @@ func TestTransport_HookBelowEnclosingTransportIsNotNested(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Positive(t, hookMethod.calls.Load(), "the hook's request was not paid")
 }
+
+// A Response.Request the inner RoundTripper set to a copy of the request it
+// was handed keeps the copy's fields but not the mark: a caller that sends it
+// again, or derives a same-target request from its context, is not refused.
+func TestTransport_CopiedResponseRequestIsNotMarked(t *testing.T) {
+	server := paidChallengeServer(spendingChallenge(t))
+	inner := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := server(req)
+		if resp != nil {
+			copied := req.Clone(req.Context())
+			copied.Header.Set("X-Copied", "1")
+			resp.Request = copied
+		}
+		return resp, err
+	})
+	hc, err := NewHTTPClient([]Method{&countingMethod{}}, WithHTTPClient(&http.Client{Transport: inner}))
+	require.NoError(t, err)
+	resp, err := hc.Get("https://example.test/paid")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.NotNil(t, resp.Request)
+	assert.Equal(t, "1", resp.Request.Header.Get("X-Copied"))
+	assert.Nil(t, resp.Request.Context().Value(enclosingTransportContextKey{}))
+
+	again, err := hc.Do(resp.Request)
+	require.NoError(t, err)
+	_ = again.Body.Close()
+	follow, err := http.NewRequestWithContext(resp.Request.Context(), http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	next, err := hc.Do(follow)
+	require.NoError(t, err)
+	_ = next.Body.Close()
+	assert.Equal(t, http.StatusOK, next.StatusCode)
+}
+
+// A request with another method to the same URL, built from the forwarded
+// request's context below the inner RoundTripper, is a separate request: its
+// payment Transport pays it.
+func TestTransport_OtherMethodFromForwardedContextIsPaid(t *testing.T) {
+	server := paidChallengeServer(spendingChallenge(t))
+	otherMethod := &countingMethod{}
+	other, err := NewHTTPClient([]Method{otherMethod}, WithHTTPClient(&http.Client{Transport: server}))
+	require.NoError(t, err)
+	wrapper := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		sub, err := http.NewRequestWithContext(req.Context(), http.MethodPost, req.URL.String(), strings.NewReader("{}"))
+		if err != nil {
+			return nil, err
+		}
+		resp, err := other.Do(sub)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		return server(req)
+	})
+	outer, err := NewHTTPTransport([]Method{&countingMethod{}}, wrapper)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := outer.RoundTrip(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Positive(t, otherMethod.calls.Load(), "the separate request was not paid")
+}
