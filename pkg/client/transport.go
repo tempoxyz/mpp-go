@@ -205,6 +205,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		return nil, errNestedTransport
 	}
 
+	req, final := withFinalPayments(req)
 	baseRequest, preferences := t.prepareRequest(req)
 	request := baseRequest
 	// sentCredential identifies the Challenge sentCred answers: the
@@ -231,13 +232,27 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	if sentChallenge != nil && sentCred != nil {
 		sentCredential = newCredentialKey(sentCred.Challenge)
 	}
+	// A 402 returned after this Transport sent its own Credential is the
+	// answer to that Credential. A Transport this one is nested in (through
+	// a wrapper that changes the request's target, which enclosedBy does not
+	// refuse) never saw it, so the 402 is marked for it not to pay a new
+	// Challenge. A Credential that came with the request belongs to the
+	// caller (or to an outer Transport), which handles its own answer, so its
+	// 402 is not marked.
+	defer func() {
+		if err == nil && sent && !callerPaid && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
+			final.mark(resp)
+		}
+	}()
 
 	for retries := 0; ; retries++ {
-		resp, err = t.inner.RoundTrip(request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, enclosingTarget(request.URL))))
-		if resp != nil {
-			// The inner RoundTripper sets Response.Request to the marked
-			// copy: hand callers the request without the mark, so one they
-			// send again, or derive a request from, is not refused as nested.
+		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, enclosingTarget(request.URL)))
+		resp, err = t.inner.RoundTrip(marked)
+		if resp != nil && resp.Request == marked {
+			// Hand callers the request without the mark, so one they send
+			// again, or derive a request from, is not refused as nested. A
+			// Response.Request the inner RoundTripper set to another request
+			// is kept.
 			resp.Request = request
 		}
 		if err != nil {
@@ -260,6 +275,12 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusPaymentRequired {
+			return resp, nil
+		}
+		if final.marked(resp) {
+			// A Transport nested inside this one already sent a Credential
+			// for this request, and this 402 answers it: paying a new
+			// Challenge could pay twice.
 			return resp, nil
 		}
 
@@ -1212,6 +1233,43 @@ func enclosedBy(req *http.Request) bool {
 // with its own methods, spending options and hooks before the outer one saw
 // it, so neither pays.
 var errNestedTransport = errors.New("mpp: a payment Transport cannot send through another payment Transport")
+
+type finalPaymentsContextKey struct{}
+
+// finalPayments is shared, through the request context, by nested
+// Transports that enclosedBy does not refuse: it records the 402 responses
+// that answer a Credential an inner Transport sent, which an outer Transport
+// returns without paying.
+type finalPayments struct {
+	mu        sync.Mutex
+	responses map[*http.Response]struct{}
+}
+
+// withFinalPayments returns req with a finalPayments in its context, reusing
+// one an outer Transport already added.
+func withFinalPayments(req *http.Request) (*http.Request, *finalPayments) {
+	if final, ok := req.Context().Value(finalPaymentsContextKey{}).(*finalPayments); ok {
+		return req, final
+	}
+	final := &finalPayments{}
+	return req.WithContext(context.WithValue(req.Context(), finalPaymentsContextKey{}, final)), final
+}
+
+func (f *finalPayments) mark(resp *http.Response) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.responses == nil {
+		f.responses = make(map[*http.Response]struct{})
+	}
+	f.responses[resp] = struct{}{}
+}
+
+func (f *finalPayments) marked(resp *http.Response) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.responses[resp]
+	return ok
+}
 
 func withPaymentOrigin(ctx context.Context, origin string) context.Context {
 	return withPaymentState(ctx, &paymentState{origin: origin})
