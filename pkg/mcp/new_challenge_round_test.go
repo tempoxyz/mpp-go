@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -345,14 +346,17 @@ func TestMCPNewChallengeRound_NewRoundIsChecked(t *testing.T) {
 		assert.Len(t, server.received(), 2)
 	})
 
-	t.Run("OnPaymentRequired is asked again and can decline", func(t *testing.T) {
+	t.Run("OnChallenge is asked again and can decline", func(t *testing.T) {
 		server := &roundServer{}
 		payer := &roundPayer{}
 		var asked []string
 		config := roundConfig(payer)
-		config.OnPaymentRequired = func(_ context.Context, challenge *mpp.Challenge) (bool, error) {
+		config.OnChallenge = func(_ context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
 			asked = append(asked, challenge.ID)
-			return challenge.Request["amount"] == "0", nil
+			if challenge.Request["amount"] != "0" {
+				return nil, mcpclient.ErrPaymentDeclined
+			}
+			return nil, nil
 		}
 		session := connect(t, serve(t, server, next), mcpclient.Wrap(newClient(), config))
 		_, err := callPremium(context.Background(), session, nil)
@@ -468,6 +472,244 @@ func TestMCPNewChallengeRound_SameChallengeResendsSameCredential(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A payment-expired answer to a Credential the client sent does not say
+// whether it settled: a call that was paid and is sent again after its
+// Challenge expires gets the same answer. Unless the Challenge selected is the
+// one that Credential answers, no fresh Challenge is paid, whatever its
+// position among the offers: the call ends with a ReconciliationError holding
+// the sent Credential, as for invalid-challenge.
+func TestMCPNewChallengeRound_ExpiredCredentialIsNotReplaced(t *testing.T) {
+	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	expensive := roundChallenge(realm, "20000", "3")
+	answers := map[string]func(t *testing.T, offers ...*mpp.Challenge) error{
+		"verification failed 402": func(t *testing.T, offers ...*mpp.Challenge) error {
+			return paymentError(t, mpp.MCPPaymentVerificationFailedCode, 402, string(mpp.ErrorTypePaymentExpired), offers...)
+		},
+		"verification failed without httpStatus": func(t *testing.T, offers ...*mpp.Challenge) error {
+			return paymentError(t, mpp.MCPPaymentVerificationFailedCode, 0, string(mpp.ErrorTypePaymentExpired), offers...)
+		},
+		"payment required": func(t *testing.T, offers ...*mpp.Challenge) error {
+			return paymentError(t, mpp.MCPPaymentRequiredCode, 402, string(mpp.ErrorTypePaymentExpired), offers...)
+		},
+	}
+	for name, offers := range map[string][]*mpp.Challenge{
+		"fresh only":              {fresh},
+		"fresh before the same":   {fresh, charge},
+		"fresh with another cost": {expensive},
+	} {
+		for answerName, answer := range answers {
+			t.Run(name+"/"+answerName, func(t *testing.T) {
+				server := &roundServer{}
+				payer := &roundPayer{}
+				srv := server.serve(func(_ int, challengeID string) error {
+					switch challengeID {
+					case "":
+						return paymentRequiredError(t, "", charge)
+					case charge.ID:
+						return answer(t, offers...)
+					}
+					t.Error("paid a fresh Challenge after the sent Credential expired")
+					return nil
+				})
+				var approved []string
+				config := roundConfig(payer)
+				config.OnChallenge = func(_ context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+					approved = append(approved, challenge.ID)
+					return nil, nil
+				}
+				session := connect(t, srv, mcpclient.Wrap(newClient(), config))
+
+				_, err := callPremium(context.Background(), session, nil)
+				require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+				var reconciliation *mcpclient.ReconciliationError
+				require.ErrorAs(t, err, &reconciliation)
+				assert.Equal(t, charge.ID, reconciliation.Credential.Challenge.ID, "the sent Credential is the one to reconcile")
+				assert.Equal(t, "0x"+charge.ID, reconciliation.Credential.Payload["signature"])
+				_, data := paymentData(t, err)
+				assert.Equal(t, string(mpp.ErrorTypePaymentExpired), data.Problem["type"], "the server's answer is kept")
+				assert.Equal(t, []string{charge.ID}, payer.paidIDs(), "exactly one payment")
+				assert.Equal(t, []string{charge.ID}, approved, "the fresh Challenge is not offered for approval")
+				assert.Len(t, server.received(), 2)
+			})
+		}
+	}
+}
+
+// When the Challenge selected after a payment-expired answer is the one the
+// sent Credential answers, that Credential is sent again, without signing.
+func TestMCPNewChallengeRound_ExpiredCredentialResendsSelectedChallenge(t *testing.T) {
+	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	reoffered := *charge
+	reoffered.Description = "Pay again"
+	server := &roundServer{}
+	payer := &roundPayer{}
+	srv := server.serve(func(n int, challengeID string) error {
+		switch {
+		case challengeID == "":
+			return paymentRequiredError(t, "", charge)
+		case n == 1:
+			return paymentError(t, mpp.MCPPaymentVerificationFailedCode, 402, string(mpp.ErrorTypePaymentExpired), &reoffered, fresh)
+		case challengeID == charge.ID:
+			return nil
+		}
+		t.Error("paid a fresh Challenge after the sent Credential expired")
+		return nil
+	})
+	session := connect(t, srv, mcpclient.Wrap(newClient(), roundConfig(payer)))
+
+	result, err := callPremium(context.Background(), session, nil)
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	assert.Equal(t, []string{charge.ID}, payer.paidIDs(), "exactly one signing")
+	calls := server.received()
+	require.Len(t, calls, 3)
+	assert.Equal(t, charge.ID, calls[2].challengeID, "the same Credential is resent")
+}
+
+// A Credential the caller set is covered too: payment-expired answering it
+// never pays the fresh Challenge it offers.
+func TestMCPNewChallengeRound_ExpiredCallerCredentialIsNotReplaced(t *testing.T) {
+	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	server := &roundServer{}
+	payer := &roundPayer{}
+	srv := server.serve(func(_ int, challengeID string) error {
+		if challengeID == charge.ID {
+			return paymentError(t, mpp.MCPPaymentVerificationFailedCode, 402, string(mpp.ErrorTypePaymentExpired), fresh)
+		}
+		t.Error("paid a fresh Challenge after the caller's Credential expired")
+		return nil
+	})
+	session := connect(t, srv, mcpclient.Wrap(newClient(), roundConfig(payer)))
+	credential := charge.NewCredential(map[string]any{"type": "transaction", "signature": "0xcaller"})
+
+	_, err := callPremium(context.Background(), session, mcp.Meta{mpp.MCPCredentialMetaKey: credential})
+	require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+	var reconciliation *mcpclient.ReconciliationError
+	require.ErrorAs(t, err, &reconciliation)
+	assert.Equal(t, "0xcaller", reconciliation.Credential.Payload["signature"])
+	assert.Empty(t, payer.paidIDs())
+	assert.Len(t, server.received(), 1)
+}
+
+// Every exit after a payment-expired answer to a sent Credential keeps that
+// Credential in a ReconciliationError, with the server's answer as its cause:
+// when the retry limit is reached resending it, when no offered Challenge
+// survives selection, and when every offered Challenge's origin is rejected.
+func TestMCPNewChallengeRound_ExpiredCredentialIsKeptOnEveryExit(t *testing.T) {
+	charge := roundChallenge(realm, "10000", "1")
+	reoffered := *charge
+	reoffered.Description = "Pay again"
+	unsupported := mpptest.NewChallenge(secretKey, realm, "stripe", "charge", map[string]any{
+		"amount":   "10000",
+		"currency": "usd",
+	}, mpp.WithExpires(mpp.ExpiresIn(5*time.Minute)))
+	// A proof for a realm the session is not trusted with: its origin is
+	// rejected.
+	untrustedProof := roundChallenge("other.example.com", "0", "2")
+	// dropAfterFirst keeps the first round's candidates and drops every
+	// later round's.
+	dropAfterFirst := func() mcpclient.OrderChallenges {
+		var rounds atomic.Int32
+		return func(_ context.Context, candidates []client.ChallengeCandidate) ([]client.ChallengeCandidate, error) {
+			if rounds.Add(1) == 1 {
+				return candidates, nil
+			}
+			return nil, nil
+		}
+	}
+	for name, tc := range map[string]struct {
+		offers   []*mpp.Challenge
+		order    mcpclient.OrderChallenges
+		received int
+	}{
+		"retry limit reached":     {offers: []*mpp.Challenge{&reoffered}, received: 4},
+		"no supported method":     {offers: []*mpp.Challenge{unsupported}, received: 2},
+		"every candidate dropped": {offers: []*mpp.Challenge{&reoffered}, order: dropAfterFirst(), received: 2},
+		"every origin rejected":   {offers: []*mpp.Challenge{untrustedProof}, received: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &roundServer{}
+			payer := &roundPayer{}
+			srv := server.serve(func(n int, challengeID string) error {
+				switch challengeID {
+				case "":
+					return paymentRequiredError(t, "", charge)
+				case charge.ID:
+					return paymentError(t, mpp.MCPPaymentVerificationFailedCode, 402, string(mpp.ErrorTypePaymentExpired), tc.offers...)
+				}
+				t.Errorf("call %d paid a fresh Challenge after the sent Credential expired", n)
+				return nil
+			})
+			config := roundConfig(payer)
+			config.OrderChallenges = tc.order
+			session := connect(t, srv, mcpclient.Wrap(newClient(), config))
+
+			_, err := callPremium(context.Background(), session, nil)
+			require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+			var reconciliation *mcpclient.ReconciliationError
+			require.ErrorAs(t, err, &reconciliation)
+			require.NotNil(t, reconciliation.Credential, "the sent Credential is kept")
+			assert.Equal(t, charge.ID, reconciliation.Credential.Challenge.ID, "the sent Credential is the one to reconcile")
+			assert.Equal(t, "0x"+charge.ID, reconciliation.Credential.Payload["signature"])
+			_, data := paymentData(t, err)
+			assert.Equal(t, string(mpp.ErrorTypePaymentExpired), data.Problem["type"], "the server's answer is kept")
+			assert.Equal(t, []string{charge.ID}, payer.paidIDs(), "exactly one signing")
+			calls := server.received()
+			require.Len(t, calls, tc.received)
+			for _, call := range calls[1:] {
+				assert.Equal(t, charge.ID, call.challengeID, "only the sent Credential is sent")
+			}
+		})
+	}
+}
+
+// With two payment layers, a ReconciliationError from the layer nearer the
+// transport is final for the outer one too: the server's payment-expired
+// answer it carries never starts a payment for the fresh Challenge it offers.
+func TestMCPNewChallengeRound_StackedLayersKeepReconciliationFinal(t *testing.T) {
+	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	server := &roundServer{}
+	srv := server.serve(func(n int, challengeID string) error {
+		switch challengeID {
+		case "":
+			return paymentRequiredError(t, "", charge)
+		case charge.ID:
+			return paymentError(t, mpp.MCPPaymentVerificationFailedCode, 402, string(mpp.ErrorTypePaymentExpired), fresh)
+		}
+		t.Errorf("call %d paid a fresh Challenge after the sent Credential expired", n)
+		return nil
+	})
+	// failAfterFirst orders the first round's candidates and fails every
+	// later round with a local error.
+	failAfterFirst := func() mcpclient.OrderChallenges {
+		var rounds atomic.Int32
+		return func(_ context.Context, candidates []client.ChallengeCandidate) ([]client.ChallengeCandidate, error) {
+			if rounds.Add(1) == 1 {
+				return candidates, nil
+			}
+			return nil, errors.New("ordering failed")
+		}
+	}
+	payers := []*roundPayer{{}, {}}
+	c := newClient()
+	for _, payer := range payers {
+		config := roundConfig(payer)
+		config.OrderChallenges = failAfterFirst()
+		c.AddSendingMiddleware(mcpclient.Middleware(config))
+	}
+	session := connect(t, srv, c)
+
+	_, err := callPremium(context.Background(), session, nil)
+	require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+	var reconciliation *mcpclient.ReconciliationError
+	require.ErrorAs(t, err, &reconciliation)
+	assert.Equal(t, charge.ID, reconciliation.Credential.Challenge.ID, "the sent Credential is the one to reconcile")
+	assert.Equal(t, []string{charge.ID}, append(payers[0].paidIDs(), payers[1].paidIDs()...), "exactly one payment")
+	calls := server.received()
+	require.Len(t, calls, 2)
+	assert.Equal(t, charge.ID, calls[1].challengeID, "only the sent Credential is sent")
 }
 
 // An invalid-payload problem rejects the Credential itself: when its answer

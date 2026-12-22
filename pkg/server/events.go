@@ -39,6 +39,9 @@ type Events struct {
 	PaymentSucceeded func(ctx context.Context, credential *mpp.Credential, receipt *mpp.Receipt)
 	// PaymentFailed is called when a submitted Credential is rejected or
 	// cannot be settled. credential is nil when it could not be parsed.
+	// mpp.PaymentStage(err) names the verification step that raised err when
+	// the method records one, such as Tempo charge's "simulateTempoTransaction"
+	// or "sendRawTransaction", like the stage of mppx's payment.failed.
 	PaymentFailed func(ctx context.Context, credential *mpp.Credential, err error)
 }
 

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -168,5 +169,124 @@ func TestTransportRequireHTTPSFindsCustomFieldCredential(t *testing.T) {
 		_, err = transport.RoundTrip(req)
 		assert.ErrorIs(t, err, ErrHTTPSRequired)
 		assert.False(t, dispatched)
+	}
+}
+
+func TestTransportRequireHTTPSFindsCustomFieldCredentialWithoutRealm(t *testing.T) {
+	for name, challenge := range map[string]string{
+		"missing": `{"id":"abc","method":"tempo","intent":"charge","request":"e30"}`,
+		"null":    `{"id":"abc","realm":null,"method":"tempo","intent":"charge","request":"e30"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(`{"challenge":`+challenge+`,"payload":{}}`))
+			_, err := mpp.ParseCredential(value)
+			require.Error(t, err)
+			dispatched := false
+			inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				dispatched = true
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+			})
+			transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Payment-Credential", value)
+			_, err = transport.RoundTrip(req)
+			assert.ErrorIs(t, err, ErrHTTPSRequired)
+			assert.False(t, dispatched)
+		})
+	}
+}
+
+func TestCallerCredentialOverSizeLimitStaysUnreadable(t *testing.T) {
+	padding := strings.Repeat(" ", 64*1024)
+	raw := `{"challenge":{"id":"abc","method":"tempo","intent":"charge","request":"e30"},"payload":{}` + padding + `}`
+	value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(raw))
+	_, _, err := parseCallerCredential(value)
+	assert.Error(t, err)
+	header := http.Header{}
+	header.Set(mpp.HeaderAuthorization, value)
+	sent, unreadable, _, cred := callerCredential(header)
+	assert.True(t, sent)
+	assert.True(t, unreadable)
+	assert.Nil(t, cred)
+}
+
+func TestCallerCredentialWithoutRealmOtherwiseMalformedIsMetadata(t *testing.T) {
+	// A custom-field value refused for its realm that the compatibility read
+	// finds malformed for another reason is metadata, not a credential.
+	raw := `{"challenge":{"id":"abc","method":"tempo","intent":"charge","request":"e30"},"payload":{},"source":1}`
+	value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(raw))
+	_, err := mpp.ParseCredential(value)
+	require.ErrorContains(t, err, "missing required field: realm")
+	header := http.Header{}
+	header.Set("X-Status", value)
+	sent, unreadable, _, cred := callerCredential(header)
+	assert.True(t, sent)
+	assert.False(t, unreadable)
+	assert.Nil(t, cred)
+}
+
+func TestCallerCredentialWithoutRealmAtSizeLimit(t *testing.T) {
+	// A value at the size limit that the realm rewrite pushes over it is
+	// still the caller's credential: unreadable, never metadata.
+	value := ""
+	for n := 40 * 1024; ; n++ {
+		raw := `{"challenge":{"id":"abc","method":"tempo","intent":"charge","request":"e30"},"payload":{"pad":"` + strings.Repeat("a", n) + `"}}`
+		candidate := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(raw))
+		if len(candidate) > 64*1024 {
+			break
+		}
+		value = candidate
+	}
+	_, err := mpp.ParseCredential(value)
+	require.ErrorContains(t, err, "missing required field: realm")
+	header := http.Header{}
+	header.Set("X-Payment-Credential", value)
+	sent, unreadable, _, cred := callerCredential(header)
+	assert.True(t, sent)
+	assert.True(t, unreadable)
+	assert.Nil(t, cred)
+
+	dispatched := false
+	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dispatched = true
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+	transport, err := NewHTTPTransport([]Method{&recordingMethod{}}, inner, WithRequireHTTPS(true))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Payment-Credential", value)
+	_, err = transport.RoundTrip(req)
+	assert.ErrorIs(t, err, ErrHTTPSRequired)
+	assert.False(t, dispatched)
+}
+
+func TestInvalidDigestMetadataIsNotUnreadable(t *testing.T) {
+	// A Payment-shaped value in another header that is not otherwise a valid
+	// credential stays metadata, even when its digest is invalid.
+	value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(`{"challenge":{"digest":"sha-512=:AAAA:"},"payload":{}}`))
+	header := http.Header{}
+	header.Set("X-Status", value)
+	_, unreadable, _, cred := callerCredential(header)
+	assert.False(t, unreadable)
+	assert.Nil(t, cred)
+}
+
+func TestCallerCredentialWithInvalidDigestIsUnreadable(t *testing.T) {
+	// A caller's credential refused only for its digest names a payment the
+	// caller may have made: it is unreadable, never metadata.
+	raw := `{"challenge":{"id":"abc","realm":"api.example.com","method":"tempo","intent":"charge","request":"e30","digest":"sha-512=:AAAA:"},"payload":{}}`
+	value := mpp.SchemePayment + " " + base64.RawURLEncoding.EncodeToString([]byte(raw))
+	_, err := mpp.ParseCredential(value)
+	require.ErrorContains(t, err, "invalid digest format")
+	for _, name := range []string{mpp.HeaderAuthorization, "X-Payment-Credential"} {
+		header := http.Header{}
+		header.Set(name, value)
+		sent, unreadable, _, cred := callerCredential(header)
+		assert.True(t, sent, name)
+		assert.True(t, unreadable, name)
+		assert.Nil(t, cred, name)
 	}
 }

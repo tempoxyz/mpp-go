@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -729,4 +730,71 @@ func TestTransportSpendingPaymentFeeHookAndResume(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, 1, resumed.paid)
 	assert.Nil(t, authorized)
+}
+
+// retryingFeeTestMethod approves a payment with each fee in fees in turn and
+// fails every attempt but the last as still settling, so the transport asks
+// it again for the same Challenge: a retry that pays anew at a new fee.
+type retryingFeeTestMethod struct {
+	feeAddingTestMethod
+	fees []*big.Int
+}
+
+func (m *retryingFeeTestMethod) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	fee := m.fees[m.calls]
+	m.calls++
+	if err := paymentctx.Authorize(ctx, fee); err != nil {
+		return nil, err
+	}
+	if m.calls < len(m.fees) {
+		return nil, fmt.Errorf("not sent: %w", paymentctx.ErrSettlementPending)
+	}
+	m.paid++
+	return challenge.NewCredential(map[string]any{}), nil
+}
+
+// A retry that pays anew with a higher fee than the approved one is checked
+// again, so WithMaxPayment and the WithAuthorize hook see the new total.
+func TestTransportSpendingRechecksHigherFeeOnRetry(t *testing.T) {
+	inner := paidChallengeServer(spendingChallenge(t))
+	tests := []struct {
+		name       string
+		limit      int64
+		fees       []int64
+		refused    bool
+		authorized []int64
+	}{
+		{name: "higher fee over limit", limit: 1050, fees: []int64{50, 60}, refused: true, authorized: []int64{1050}},
+		{name: "higher fee within limit", limit: 1060, fees: []int64{50, 60}, authorized: []int64{1050, 1060}},
+		{name: "same fee", limit: 1050, fees: []int64{50, 50}, authorized: []int64{1050}},
+		{name: "lower fee", limit: 1050, fees: []int64{50, 40}, authorized: []int64{1050}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			method := &retryingFeeTestMethod{}
+			for _, fee := range tt.fees {
+				method.fees = append(method.fees, big.NewInt(fee))
+			}
+			var authorized []int64
+			transport, err := NewHTTPTransport([]Method{method}, inner,
+				WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(tt.limit)}),
+				WithAuthorize(func(_ context.Context, r Requirement, _ *mpp.Challenge) error {
+					authorized = append(authorized, r.Amount.Int64())
+					return nil
+				}))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+			require.NoError(t, err)
+			resp, err := transport.RoundTrip(req)
+			assert.Equal(t, tt.authorized, authorized)
+			if tt.refused {
+				require.ErrorIs(t, err, ErrPaymentLimitExceeded)
+				assert.Zero(t, method.paid, "nothing is paid")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, 1, method.paid)
+		})
+	}
 }

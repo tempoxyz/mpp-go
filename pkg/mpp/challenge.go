@@ -122,6 +122,9 @@ func NewChallengeWithError(secretKey, realm, method, intent string, request map[
 	for _, o := range opts {
 		o(cfg)
 	}
+	if err := validateDigest(cfg.digest); err != nil {
+		return nil, err
+	}
 
 	requestB64, err := b64EncodeRequestWithError(request)
 	if err != nil {
@@ -223,6 +226,9 @@ func (c *Challenge) UnmarshalJSON(data []byte) error {
 	}
 	header, err := decodeJSONCredentialHeader(decoded.Header)
 	if err != nil {
+		return err
+	}
+	if err := validateDigest(decoded.Digest); err != nil {
 		return err
 	}
 
