@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/storetest"
+	"github.com/tempoxyz/mpp-go/internal/storetest"
 	"github.com/tempoxyz/mpp-go/pkg/store"
 )
 

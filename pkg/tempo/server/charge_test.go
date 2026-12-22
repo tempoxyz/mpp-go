@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
+	"github.com/tempoxyz/mpp-go/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 
 	"github.com/ethereum/go-ethereum/common"

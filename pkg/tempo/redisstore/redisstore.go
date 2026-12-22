@@ -13,7 +13,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
+	"github.com/tempoxyz/mpp-go/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/storecas"
 	"github.com/tempoxyz/mpp-go/pkg/store"
 )

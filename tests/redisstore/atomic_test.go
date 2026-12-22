@@ -1,4 +1,4 @@
-package redisstore
+package redisstore_test
 
 import (
 	"context"
@@ -11,20 +11,21 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
-	"github.com/tempoxyz/mpp-go/pkg/internal/storetest"
+	"github.com/tempoxyz/mpp-go/internal/expiring"
+	"github.com/tempoxyz/mpp-go/internal/storetest"
 	"github.com/tempoxyz/mpp-go/pkg/store"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/redisstore"
 )
 
-var _ storetest.Store = (*Store)(nil)
+var _ storetest.Store = (*redisstore.Store)(nil)
 
 // newTestStore returns a st on a fresh miniredis server.
-func newTestStore(t *testing.T) (*Store, *miniredis.Miniredis) {
+func newTestStore(t *testing.T) (*redisstore.Store, *miniredis.Miniredis) {
 	t.Helper()
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { client.Close() })
-	return New(client), server
+	return redisstore.New(client), server
 }
 
 func TestStoreContract(t *testing.T) {
@@ -42,7 +43,9 @@ func TestStoreLegacyClaims(t *testing.T) {
 	t.Parallel()
 	storetest.RunLegacyClaims(t, func(t *testing.T) (store.AtomicStore, storetest.Seed, storetest.Elapse) {
 		st, server := newTestStore(t)
-		return st, legacySeed(st.client), func(d time.Duration) {
+		client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+		t.Cleanup(func() { client.Close() })
+		return st, legacySeed(client), func(d time.Duration) {
 			time.Sleep(d)
 			// Released PutIfAbsentUntil's EXAT rounds expiries up to whole
 			// seconds.

@@ -5,8 +5,6 @@ import (
 	"testing"
 	"time"
 
-	miniredis "github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
@@ -14,7 +12,6 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
-	"github.com/tempoxyz/mpp-go/pkg/tempo/redisstore"
 )
 
 // legacyReplayCase is a credential and the replay key, with the value, an
@@ -67,70 +64,52 @@ func legacyReplayCases(t *testing.T) map[string]func(t *testing.T) legacyReplayC
 }
 
 // A replay key an earlier release wrote with PutIfAbsent (the hash or
-// challenge ID, never expiring) still refuses its credential, on the memory
-// store and on Redis as SET NX wrote it.
+// challenge ID, never expiring) still refuses its credential. The Redis and
+// SQL stores' handling of such keys is tested in tests/redisstore and
+// tests/sqlstore (storetest.RunLegacyClaims).
 func TestLegacyReplayKeysBlockCredentials(t *testing.T) {
 	ctx := context.Background()
 	for name, build := range legacyReplayCases(t) {
-		for backend, open := range map[string]func(t *testing.T) (tempo.AtomicStore, func(key, value string)){
-			"memory": func(t *testing.T) (tempo.AtomicStore, func(key, value string)) {
-				s := tempo.NewMemoryStore()
-				return s, func(key, value string) { require.NoError(t, s.Put(ctx, key, value)) }
-			},
-			"redis": func(t *testing.T) (tempo.AtomicStore, func(key, value string)) {
-				server := miniredis.RunT(t)
-				client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-				t.Cleanup(func() { client.Close() })
-				return redisstore.New(client), func(key, value string) {
-					set, err := client.SetNX(ctx, key, value, 0).Result()
-					require.NoError(t, err)
-					require.True(t, set)
-				}
-			},
-		} {
-			for _, expire := range []bool{false, true} {
-				t.Run(name+"/"+backend+map[bool]string{false: "", true: "/ExpireReplayKeys"}[expire], func(t *testing.T) {
-					c := build(t)
-					replayStore, seed := open(t)
-					seed(c.key, c.value)
-					intent, err := NewIntent(IntentConfig{Store: replayStore, RPC: c.rpc, ExpireReplayKeys: expire})
-					require.NoError(t, err)
+		for _, expire := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: "", true: "/ExpireReplayKeys"}[expire], func(t *testing.T) {
+				c := build(t)
+				replayStore := tempo.NewMemoryStore()
+				require.NoError(t, replayStore.Put(ctx, c.key, c.value))
+				intent, err := NewIntent(IntentConfig{Store: replayStore, RPC: c.rpc, ExpireReplayKeys: expire})
+				require.NoError(t, err)
 
-					_, err = intent.Verify(ctx, c.credential, c.request.Map())
-					require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
-					assert.ErrorContains(t, err, "already used")
-					assert.Empty(t, c.rpc.sentRawTxs, "a legacy key refuses the credential before any broadcast")
-					claimed, err := store.TryClaim(ctx, replayStore, c.key, time.Now().Add(time.Hour))
-					require.NoError(t, err)
-					assert.False(t, claimed)
-					value, ok, err := replayStore.Get(ctx, c.key)
-					require.NoError(t, err)
-					assert.True(t, ok)
-					assert.Equal(t, c.value, value, "the legacy key is kept as written")
-				})
-			}
+				_, err = intent.Verify(ctx, c.credential, c.request.Map())
+				require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+				assert.ErrorContains(t, err, "already used")
+				assert.Empty(t, c.rpc.sentRawTxs, "a legacy key refuses the credential before any broadcast")
+				claimed, err := store.TryClaim(ctx, replayStore, c.key, time.Now().Add(time.Hour))
+				require.NoError(t, err)
+				assert.False(t, claimed)
+				value, ok, err := replayStore.Get(ctx, c.key)
+				require.NoError(t, err)
+				assert.True(t, ok)
+				assert.Equal(t, c.value, value, "the legacy key is kept as written")
+			})
 		}
 	}
 }
 
-// A replay key an earlier release wrote with PutIfAbsentUntil (SET NX EXAT
-// on Redis) refuses its credential until its deadline, and then no longer.
+// A replay key an earlier release wrote with PutIfAbsentUntil refuses its
+// credential until its deadline, and then no longer.
 func TestLegacyExpiringReplayKeysBlockUntilTheirDeadline(t *testing.T) {
 	ctx := context.Background()
 	c := legacyReplayCases(t)["proof"](t)
-	server := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	t.Cleanup(func() { client.Close() })
-	deadline := time.Now().Add(time.Minute).Truncate(time.Second).Add(time.Second)
-	require.NoError(t, client.SetArgs(ctx, c.key, c.value, redis.SetArgs{Mode: "NX", ExpireAt: deadline}).Err())
-	intent, err := NewIntent(IntentConfig{Store: redisstore.New(client), RPC: c.rpc, ExpireReplayKeys: true})
+	replayStore := tempo.NewMemoryStore()
+	const ttl = 2 * time.Second
+	require.NoError(t, replayStore.Put(ctx, c.key, c.value, store.PutOptions{TTL: ttl}))
+	intent, err := NewIntent(IntentConfig{Store: replayStore, RPC: c.rpc, ExpireReplayKeys: true})
 	require.NoError(t, err)
 
 	_, err = intent.Verify(ctx, c.credential, c.request.Map())
 	require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
 	assert.ErrorContains(t, err, "already used")
 
-	server.FastForward(2 * time.Minute)
+	time.Sleep(ttl + 50*time.Millisecond)
 	_, err = intent.Verify(ctx, c.credential, c.request.Map())
 	require.NoError(t, err, "a legacy key no longer blocks after its deadline")
 	_, err = intent.Verify(ctx, c.credential, c.request.Map())

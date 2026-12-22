@@ -1,4 +1,4 @@
-package redisstore
+package redisstore_test
 
 import (
 	"context"
@@ -14,21 +14,22 @@ import (
 
 	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/redisstore"
 )
 
 // Store must satisfy the stores the Tempo charge verifier accepts.
-var _ tempo.AtomicStore = (*Store)(nil)
+var _ tempo.AtomicStore = (*redisstore.Store)(nil)
 
 func TestStoreOperations(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name string
-		run  func(*testing.T, *Store, *miniredis.Miniredis)
+		run  func(*testing.T, *redisstore.Store, *miniredis.Miniredis)
 	}{
 		{
 			name: "missing key",
-			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, _ *miniredis.Miniredis) {
 				t.Helper()
 				{
 					value, ok, err := store.Get(context.Background(), "missing")
@@ -42,7 +43,7 @@ func TestStoreOperations(t *testing.T) {
 		},
 		{
 			name: "put and get",
-			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, _ *miniredis.Miniredis) {
 				t.Helper()
 				{
 					err := store.Put(context.Background(), "k", "v")
@@ -66,7 +67,7 @@ func TestStoreOperations(t *testing.T) {
 		},
 		{
 			name: "delete removes key",
-			run: func(t *testing.T, store *Store, _ *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, _ *miniredis.Miniredis) {
 				t.Helper()
 				{
 					err := store.Put(context.Background(), "k", "v")
@@ -96,7 +97,7 @@ func TestStoreOperations(t *testing.T) {
 		},
 		{
 			name: "put without a ttl never expires",
-			run: func(t *testing.T, store *Store, server *miniredis.Miniredis) {
+			run: func(t *testing.T, store *redisstore.Store, server *miniredis.Miniredis) {
 				t.Helper()
 				require.NoError(t, store.Put(context.Background(), "k", "v"))
 				server.FastForward(time.Minute + time.Second)
@@ -109,7 +110,6 @@ func TestStoreOperations(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -124,7 +124,7 @@ func TestStoreOperations(t *testing.T) {
 			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 			defer client.Close()
 
-			tt.run(t, New(client), server)
+			tt.run(t, redisstore.New(client), server)
 		})
 	}
 }
@@ -137,7 +137,7 @@ func TestStoreTryClaimUsesAbsoluteDeadline(t *testing.T) {
 	defer server.Close()
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	defer client.Close()
-	st := New(client)
+	st := redisstore.New(client)
 
 	// The Redis server's clock is an hour behind the verifier's. A TTL
 	// derived from the verifier's clock would expire the key an hour before
@@ -161,7 +161,7 @@ func TestStoreTryClaimWithoutEnd(t *testing.T) {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { client.Close() })
-	st := New(client)
+	st := redisstore.New(client)
 
 	// The Tempo charge verifier claims keys it keeps forever until mppx's
 	// largest expiry, the largest JavaScript Date.
@@ -204,12 +204,12 @@ func TestStoreTryClaimUnusedKeyRunsNoScript(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { client.Close() })
 	client.AddHook(noScripts{})
-	st := New(client)
+	st := redisstore.New(client)
 	// A key that holds a value goes through the compare-and-swap fallback,
 	// which needs scripts.
 	scripted := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { scripted.Close() })
-	withScripts := New(scripted)
+	withScripts := redisstore.New(scripted)
 
 	never := time.UnixMilli(8_640_000_000_000_000)
 	for key, expires := range map[string]time.Time{
@@ -237,7 +237,7 @@ func TestStoreTryClaimNeverExpiresEarly(t *testing.T) {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { client.Close() })
-	st := New(client)
+	st := redisstore.New(client)
 
 	// A deadline 900 ms into a second: a whole-second EXAT truncated down
 	// would drop the claim 900 ms early.

@@ -177,8 +177,13 @@ func TestChargeRejectsUnsettledPaymentIntents(t *testing.T) {
 	}{
 		{status: "requires_action", want: mpp.ErrorTypePaymentActionRequired},
 		{status: "requires_payment_method", want: mpp.ErrorTypeVerificationFailed},
-		{status: "processing", want: mpp.ErrorTypeVerificationFailed},
+		{status: "requires_confirmation", want: mpp.ErrorTypeVerificationFailed},
 		{status: "canceled", want: mpp.ErrorTypeVerificationFailed},
+		// Statuses that may still charge are unknown, so the client does not
+		// pay again.
+		{status: "processing", want: mpp.ErrorTypePaymentOutcomeUnknown},
+		{status: "requires_capture", want: mpp.ErrorTypePaymentOutcomeUnknown},
+		{status: "some_new_status", want: mpp.ErrorTypePaymentOutcomeUnknown},
 	} {
 		t.Run(test.status, func(t *testing.T) {
 			t.Parallel()
@@ -187,11 +192,168 @@ func TestChargeRejectsUnsettledPaymentIntents(t *testing.T) {
 			_, _, err := pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, test.want), "err = %v", err)
+			if test.status == "requires_action" {
+				return
+			}
+			var chargeErr *stripecharge.ChargeError
+			require.True(t, errors.As(err, &chargeErr), "err = %v", err)
+			assert.Equal(t, "pi_123", chargeErr.Stripe.PaymentIntent)
+			assert.Equal(t, test.status, chargeErr.Stripe.Status)
+			assert.Equal(t, http.StatusOK, chargeErr.Stripe.StatusCode, "the response's HTTP status is kept")
+			if test.want == mpp.ErrorTypeVerificationFailed {
+				assert.Equal(t, stripecharge.CodePaymentFailed, chargeErr.Code)
+				assert.Equal(t, stripecharge.OutcomeNotCharged, chargeErr.Outcome)
+				assert.Equal(t, "stripe.payment_failed", mpp.ErrorCode(err))
+			} else {
+				assert.Equal(t, stripecharge.CodeOutcomeUnknown, chargeErr.Code)
+				assert.Equal(t, stripecharge.OutcomeUnknown, chargeErr.Outcome)
+				assert.Equal(t, "payment_outcome_unknown", mpp.ErrorCode(err))
+			}
 		})
 	}
 }
 
-func TestChargeReportsStripeErrorMessage(t *testing.T) {
+// stripeErrorMethod returns a Method whose Stripe answers every PaymentIntent
+// request with status, the Request-Id req_123 and body.
+func stripeErrorMethod(t *testing.T, status int, body string) *stripecharge.Method {
+	t.Helper()
+	stripeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Request-Id", "req_123")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(stripeServer.Close)
+	method, err := stripecharge.New(stripecharge.Config{
+		APIBase:   stripeServer.URL,
+		Currency:  "usd",
+		Decimals:  2,
+		NetworkID: "profile_123",
+		SecretKey: stripeKey,
+	})
+	require.NoError(t, err)
+	return method
+}
+
+func TestChargeClassifiesStripeErrors(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		status  int
+		body    string
+		code    stripecharge.ChargeErrorCode
+		details stripecharge.ChargeErrorDetails
+	}{
+		{
+			name:    "card declined",
+			status:  http.StatusPaymentRequired,
+			body:    `{"error":{"type":"card_error","code":"card_declined","decline_code":"stolen_card","message":"Your card was declined."}}`,
+			code:    stripecharge.CodeCardDeclined,
+			details: stripecharge.ChargeErrorDetails{Type: "card_error", Code: "card_declined", DeclineCode: "stolen_card"},
+		},
+		{
+			name:    "amount too small",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"type":"invalid_request_error","code":"amount_too_small","param":"amount","message":"Amount must be at least $0.50 usd"}}`,
+			code:    stripecharge.CodeAmountTooSmall,
+			details: stripecharge.ChargeErrorDetails{Type: "invalid_request_error", Code: "amount_too_small", Param: "amount"},
+		},
+		{
+			name:    "token rejected",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"type":"invalid_request_error","code":"resource_missing","param":"shared_payment_granted_token","message":"No such shared payment token"}}`,
+			code:    stripecharge.CodeTokenRejected,
+			details: stripecharge.ChargeErrorDetails{Type: "invalid_request_error", Code: "resource_missing", Param: "shared_payment_granted_token"},
+		},
+		{
+			name:    "other invalid request",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"type":"invalid_request_error","code":"parameter_invalid_integer","param":"amount","message":"Invalid integer"}}`,
+			code:    stripecharge.CodeRequestRejected,
+			details: stripecharge.ChargeErrorDetails{Type: "invalid_request_error", Code: "parameter_invalid_integer", Param: "amount"},
+		},
+		{
+			name:    "rate limited",
+			status:  http.StatusTooManyRequests,
+			body:    `{"error":{"type":"invalid_request_error","code":"rate_limit","message":"Too many requests"}}`,
+			code:    stripecharge.CodeRequestRejected,
+			details: stripecharge.ChargeErrorDetails{Type: "invalid_request_error", Code: "rate_limit"},
+		},
+		{
+			name:    "declined PaymentIntent that holds no charge",
+			status:  http.StatusPaymentRequired,
+			body:    `{"error":{"type":"card_error","code":"card_declined","message":"Declined","payment_intent":{"id":"pi_9","status":"requires_payment_method"}}}`,
+			code:    stripecharge.CodeCardDeclined,
+			details: stripecharge.ChargeErrorDetails{Type: "card_error", Code: "card_declined", PaymentIntent: "pi_9", Status: "requires_payment_method"},
+		},
+		{
+			name:    "4xx with a PaymentIntent that may still charge",
+			status:  http.StatusPaymentRequired,
+			body:    `{"error":{"type":"card_error","code":"card_declined","message":"Declined","payment_intent":{"id":"pi_9","status":"processing"}}}`,
+			code:    stripecharge.CodeOutcomeUnknown,
+			details: stripecharge.ChargeErrorDetails{Type: "card_error", Code: "card_declined", PaymentIntent: "pi_9", Status: "processing"},
+		},
+		{
+			name:    "4xx api_error",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"type":"api_error","message":"Something went wrong"}}`,
+			code:    stripecharge.CodeOutcomeUnknown,
+			details: stripecharge.ChargeErrorDetails{Type: "api_error"},
+		},
+		{
+			name:   "4xx without a readable error",
+			status: http.StatusBadRequest,
+			body:   `<html>bad gateway</html>`,
+			code:   stripecharge.CodeOutcomeUnknown,
+		},
+		{
+			name:    "server error",
+			status:  http.StatusInternalServerError,
+			body:    `{"error":{"type":"api_error","message":"An unknown error occurred"}}`,
+			code:    stripecharge.CodeOutcomeUnknown,
+			details: stripecharge.ChargeErrorDetails{Type: "api_error"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			payments := newServer(t, stripeErrorMethod(t, test.status, test.body), realm, hmacSecret)
+			_, _, err := pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
+			require.Error(t, err)
+
+			var chargeErr *stripecharge.ChargeError
+			require.True(t, errors.As(err, &chargeErr), "err = %v", err)
+			assert.Equal(t, test.code, chargeErr.Code)
+			want := test.details
+			want.StatusCode = test.status
+			want.RequestID = "req_123"
+			assert.Equal(t, want, chargeErr.Stripe)
+
+			var pe *mpp.PaymentError
+			require.True(t, errors.As(err, &pe))
+			problem := fmt.Sprint(pe.ProblemDetails("challenge-id"))
+			// Stripe's message and decline code stay on the server.
+			assert.NotContains(t, problem, "declined.")
+			assert.NotContains(t, problem, "stolen_card")
+			assert.NotContains(t, problem, "No such")
+			assert.NotContains(t, problem, "Something went wrong")
+			if test.code == stripecharge.CodeOutcomeUnknown {
+				assert.Equal(t, stripecharge.OutcomeUnknown, chargeErr.Outcome)
+				assert.True(t, errors.Is(err, mpp.ErrorTypePaymentOutcomeUnknown), "err = %v", err)
+				assert.False(t, errors.Is(err, mpp.ErrVerification), "err = %v", err)
+				return
+			}
+			assert.Equal(t, stripecharge.OutcomeNotCharged, chargeErr.Outcome)
+			assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
+			assert.True(t, errors.Is(err, mpp.ErrVerification), "a refusal still matches the sentinel: %v", err)
+			assert.Equal(t, http.StatusPaymentRequired, pe.Status)
+			assert.Equal(t, string(test.code), mpp.ErrorCode(err))
+			assert.Equal(t, string(test.code), pe.ProblemDetails("")["code"])
+			assert.True(t, strings.HasPrefix(pe.Detail, "Payment verification failed: "), pe.Detail)
+		})
+	}
+}
+
+func TestChargeErrorFromLegacyStripeBody(t *testing.T) {
 	t.Parallel()
 	fake := newFakeStripe(t, "succeeded")
 	fake.failWith = "Your card was declined."
@@ -199,7 +361,76 @@ func TestChargeReportsStripeErrorMessage(t *testing.T) {
 	_, _, err := pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
-	assert.Contains(t, err.Error(), "Stripe PaymentIntent failed: Your card was declined.")
+	assert.Equal(t, "stripe.request_rejected", mpp.ErrorCode(err))
+	var pe *mpp.PaymentError
+	require.True(t, errors.As(err, &pe))
+	assert.Equal(t, "Payment verification failed: Stripe rejected the payment request.", pe.Detail)
+	assert.NotContains(t, pe.Detail, "Your card was declined.")
+}
+
+func TestChargeRejectsStripeIdempotencyConflict(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{name: "in flight", status: http.StatusConflict, body: `{"error":{"code":"idempotency_key_in_use"}}`, want: "Payment is already being processed"},
+		{name: "idempotency error type", status: http.StatusBadRequest, body: `{"error":{"type":"idempotency_error"}}`, want: "Payment is already being processed"},
+		{name: "idempotency key in use", status: http.StatusBadRequest, body: `{"error":{"code":"idempotency_key_in_use"}}`, want: "Payment is already being processed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			stripeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			t.Cleanup(stripeServer.Close)
+			method, err := stripecharge.New(stripecharge.Config{
+				APIBase:   stripeServer.URL,
+				Currency:  "usd",
+				Decimals:  2,
+				NetworkID: "profile_123",
+				SecretKey: stripeKey,
+			})
+			require.NoError(t, err)
+			payments := newServer(t, method, realm, hmacSecret)
+			_, _, err = pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+			assert.Contains(t, err.Error(), test.want)
+		})
+	}
+}
+
+func TestChargeReportsReplayedRefusal(t *testing.T) {
+	t.Parallel()
+	// Stripe replays the first request's stored refusal for a resent
+	// Credential: the payer still sees why it was refused, and nothing reads
+	// as a settled payment.
+	stripeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Idempotent-Replayed", "true")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":{"type":"card_error","code":"card_declined","message":"Your card was declined."}}`))
+	}))
+	t.Cleanup(stripeServer.Close)
+	method, err := stripecharge.New(stripecharge.Config{
+		APIBase:   stripeServer.URL,
+		Currency:  "usd",
+		Decimals:  2,
+		NetworkID: "profile_123",
+		SecretKey: stripeKey,
+	})
+	require.NoError(t, err)
+	payments := newServer(t, method, realm, hmacSecret)
+	_, _, err = pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
+	assert.False(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+	assert.NotContains(t, err.Error(), "already been processed")
 }
 
 func TestChargeBindsCredentialExternalID(t *testing.T) {
@@ -398,6 +629,25 @@ func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":{"message":"An unknown error occurred"}}`))
 		}},
+		{name: "replayed server error", handler: func(w http.ResponseWriter, r *http.Request) {
+			// Stripe stored a 5xx for this idempotency key: the first
+			// request's outcome stays unknown.
+			w.Header().Set("Idempotent-Replayed", "true")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{}`))
+		}},
+		{name: "server error with idempotency error", handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Idempotent-Replayed", "true")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"type":"idempotency_error"}}`))
+		}},
+		{name: "server error with idempotency key in use", handler: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"idempotency_key_in_use"}}`))
+		}},
 		{name: "malformed body", handler: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte("{not json"))
@@ -419,6 +669,10 @@ func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
 			_, _, err = pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, mpp.ErrorTypePaymentOutcomeUnknown), "err = %v", err)
+			var chargeErr *stripecharge.ChargeError
+			require.True(t, errors.As(err, &chargeErr), "err = %v", err)
+			assert.Equal(t, stripecharge.CodeOutcomeUnknown, chargeErr.Code)
+			assert.Equal(t, stripecharge.OutcomeUnknown, chargeErr.Outcome)
 		})
 	}
 }

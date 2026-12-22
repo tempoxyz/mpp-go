@@ -26,7 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/expiring"
+	"github.com/tempoxyz/mpp-go/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/storecas"
 	"github.com/tempoxyz/mpp-go/pkg/store"
 )

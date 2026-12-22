@@ -1,4 +1,4 @@
-package redisstore
+package redisstore_test
 
 import (
 	"context"
@@ -13,8 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/storetest"
+	"github.com/tempoxyz/mpp-go/internal/storetest"
 	"github.com/tempoxyz/mpp-go/pkg/store"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/redisstore"
 )
 
 // redisAddrEnv names the environment variable with the address of a Redis
@@ -34,11 +35,11 @@ func TestStoreContractRedis(t *testing.T) {
 	// from an empty database.
 	storetest.Run(t, func(t *testing.T) (storetest.Store, storetest.Elapse) {
 		require.NoError(t, client.FlushDB(context.Background()).Err())
-		return New(client), func(d time.Duration) { time.Sleep(d) }
+		return redisstore.New(client), func(d time.Duration) { time.Sleep(d) }
 	})
 	storetest.RunLegacyClaims(t, func(t *testing.T) (store.AtomicStore, storetest.Seed, storetest.Elapse) {
 		require.NoError(t, client.FlushDB(context.Background()).Err())
-		return New(client), legacySeed(client), func(d time.Duration) {
+		return redisstore.New(client), legacySeed(client), func(d time.Duration) {
 			// Released PutIfAbsentUntil's EXAT rounds expiries up to whole
 			// seconds.
 			time.Sleep(d + time.Second)
