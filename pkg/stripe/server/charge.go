@@ -421,6 +421,16 @@ func (i *Intent) createPaymentIntent(
 		}, err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		// A 4xx idempotency conflict means the first request with this
+		// idempotency key is still in flight, so this Credential was already
+		// used, as mppx's CredentialReplayedError. A different Challenge uses
+		// a different key. A 5xx may come after Stripe confirmed the
+		// PaymentIntent, so its outcome stays unknown whatever the body says,
+		// and a replayed 4xx is the first request's final answer, classified
+		// below as that request's refusal: it charged nothing.
+		if resp.StatusCode < 500 && (resp.StatusCode == http.StatusConflict || isIdempotencyError(body)) {
+			return nil, mpp.ErrCredentialReplayed("Payment is already being processed")
+		}
 		return nil, chargeFailure(challengeID, classifyStripeError(resp.StatusCode, requestID, body))
 	}
 	var intent paymentIntent
@@ -435,6 +445,21 @@ func (i *Intent) createPaymentIntent(
 	intent.statusCode = resp.StatusCode
 	intent.requestID = requestID
 	return &intent, nil
+}
+
+// isIdempotencyError reports whether a Stripe error body is an idempotency
+// conflict.
+func isIdempotencyError(body []byte) bool {
+	var parsed struct {
+		Error struct {
+			Type string `json:"type"`
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &parsed) != nil {
+		return false
+	}
+	return parsed.Error.Type == "idempotency_error" || parsed.Error.Code == "idempotency_key_in_use"
 }
 
 // ChargeErrorCode says why a Stripe charge failed.
@@ -575,10 +600,10 @@ var notChargedStatuses = map[string]bool{
 
 // classifyStripeError classifies a non-2xx Stripe response from its
 // structured error fields, never its message. Only a 4xx is a definitive
-// refusal, and only when it is not an api_error or an idempotency conflict
-// and any PaymentIntent it carries holds no charge; a response without a
-// readable error, any other status or a PaymentIntent that may still charge is
-// CodeOutcomeUnknown.
+// refusal, and only when it is not an api_error and any PaymentIntent it
+// carries holds no charge; a response without a readable error, any other
+// status or a PaymentIntent that may still charge is CodeOutcomeUnknown.
+// createPaymentIntent answers a 4xx idempotency conflict before classifying.
 //
 // See https://docs.stripe.com/error-low-level.
 func classifyStripeError(status int, requestID string, body []byte) *ChargeError {
@@ -607,13 +632,7 @@ func classifyStripeError(status int, requestID string, body []byte) *ChargeError
 		details.PaymentIntent = parsed.Error.PaymentIntent.ID
 		details.Status = parsed.Error.PaymentIntent.Status
 	}
-	// An idempotency conflict means an earlier request with this
-	// Credential's idempotency key may still be charging it, so it is no
-	// refusal.
-	conflict := status == http.StatusConflict ||
-		details.Type == "idempotency_error" ||
-		details.Code == "idempotency_key_in_use"
-	refused := status >= 400 && status < 500 && !conflict &&
+	refused := status >= 400 && status < 500 &&
 		details.Type != "api_error" &&
 		(details.Status == "" || notChargedStatuses[details.Status])
 	var code ChargeErrorCode
