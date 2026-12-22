@@ -311,6 +311,17 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 				return result, &ReconciliationError{Credential: last, Cause: cause}
 			}
+			if last != nil && data.Problem["type"] == string(mpp.ErrorTypePaymentOutcomeUnknown) {
+				// payment-outcome-unknown answering a sent Credential means it
+				// may have settled: paying any Challenge, or sending the
+				// Credential again, could pay twice, so the answer is final,
+				// as in the HTTP Transport.
+				cause := err
+				if cause == nil {
+					cause = errors.New("mpp: tool result answered the sent credential with payment-outcome-unknown")
+				}
+				return result, &ReconciliationError{Credential: last, Cause: cause}
+			}
 			// payment-expired answering a sent Credential does not say
 			// whether it settled: servers check expiry before the payment, so
 			// a call that was paid and is sent again after the Challenge
