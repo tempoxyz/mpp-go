@@ -1006,6 +1006,19 @@ func (i *Intent) validateTransaction(
 		if err := i.rejectUsedCredential(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), "sponsored transaction already used"); err != nil {
 			return err
 		}
+		// Unless it already settled (answered above as a replay) or this
+		// server already broadcast it for this challenge, whose outcome was
+		// unknown and which broadcastTransaction recovers under the rules it
+		// was first sent with, its memo must name the challenge now.
+		if serverMemoUnbound(request, credential.Challenge.Digest, credential.Challenge.Realm, credential.Challenge.ID) {
+			own, err := i.isOwnSponsoredBroadcast(ctx, clientTxHash, credential.Challenge.ID)
+			if err != nil {
+				return err
+			}
+			if !own {
+				return errMemoNotBound()
+			}
+		}
 		var policy FeePayerPolicy
 		if i.usesHostedFeePayer() {
 			// A hosted fee payer picks the fee token; only an explicit
@@ -1109,8 +1122,10 @@ func (i *Intent) validateTransaction(
 		// in broadcastTransaction that refuses a transaction someone else
 		// submitted first. A transaction this server already broadcast for
 		// this challenge, whose outcome was unknown, is recovered under the
-		// rules it was first sent with.
-		if included == nil && !validated.challengeBound && request.MethodDetails.Memo == "" {
+		// rules it was first sent with. A methodDetails.memo on a challenge
+		// with a body digest must be that attribution memo itself.
+		unbound := !validated.challengeBound && request.MethodDetails.Memo == ""
+		if included == nil && (unbound || serverMemoUnbound(request, credential.Challenge.Digest, credential.Challenge.Realm, credential.Challenge.ID)) {
 			own, err := i.isOwnBroadcast(ctx, hash.Hex(), credential.Challenge.ID)
 			if err != nil {
 				return err
@@ -2032,6 +2047,18 @@ func (i *Intent) isOwnBroadcast(ctx context.Context, hash, challengeID string) (
 	return exists && recorded == challengeID, nil
 }
 
+// isOwnSponsoredBroadcast reports whether this server recorded broadcasting
+// the sponsored transaction with sender-signed hash clientHash for
+// challengeID (recordBroadcast).
+func (i *Intent) isOwnSponsoredBroadcast(ctx context.Context, clientHash, challengeID string) (bool, error) {
+	recorded, exists, err := i.store.Get(ctx, broadcastSponsoredStoreKey(clientHash))
+	if err != nil {
+		return false, err
+	}
+	recordedChallenge, hash, ok := strings.Cut(recorded, " ")
+	return exists && ok && recordedChallenge == challengeID && hash != "", nil
+}
+
 func (i *Intent) rejectIncludedTransaction(ctx context.Context, rpc tempo.RPCClient, hash, challengeID string) (map[string]any, error) {
 	response, err := rpc.SendRequest(ctx, "eth_getTransactionReceipt", hash)
 	if err != nil || response.CheckError() != nil {
@@ -2335,8 +2362,8 @@ func expectedPushTransfers(request tempo.ChargeRequest) []expectedTransfer {
 // credential answering a challenge with the given body digest. A challenge
 // with a body digest binds the body only through a transaction that names it,
 // so its primary transfer must carry the challenge's attribution memo, as
-// mppx requires. A configured methodDetails.memo, which clients pay in place
-// of the attribution memo, is still matched exactly.
+// mppx requires. A configured methodDetails.memo is still matched exactly;
+// serverMemoUnbound refuses one that is not this attribution memo.
 func expectedTransactionTransfers(request tempo.ChargeRequest, digest string) []expectedTransfer {
 	transfers := expectedTransfers(request)
 	if digest != "" && request.MethodDetails.Memo == "" {
@@ -2507,6 +2534,18 @@ func hasChallengeNonce(challenge mpp.ChallengeEcho) bool {
 		_, ok = challenge.Opaque[challengemeta.LegacyNonceKey]
 	}
 	return ok
+}
+
+// serverMemoUnbound reports whether a challenge with a body digest sets a
+// methodDetails.memo other than its own attribution memo. Such a challenge
+// binds its body only through a transaction that names it, so a memo shared
+// by the route cannot stand in for the attribution memo, as in mppx.
+func serverMemoUnbound(request tempo.ChargeRequest, digest, realm, challengeID string) bool {
+	memo := request.MethodDetails.Memo
+	if digest == "" || memo == "" {
+		return false
+	}
+	return !tempo.VerifyAttributionServer(memo, realm) || !tempo.VerifyAttributionChallenge(memo, challengeID)
 }
 
 // errMemoNotBound rejects a payment whose transfer carries an attribution
