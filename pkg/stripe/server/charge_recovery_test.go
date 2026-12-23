@@ -525,41 +525,42 @@ func TestChargeKeepsEachCredentialToItsOwnRecord(t *testing.T) {
 	}
 }
 
-// faultyStore wraps a MemoryStore and fails the operations its hooks pick.
+// faultyStore wraps a MemoryStore and fails the Updates whose change its
+// hook picks, after writing the change when the hook says it commits.
 type faultyStore struct {
 	*tempo.MemoryStore
-	mu        sync.Mutex
-	failPut   func(key string) bool
-	failClaim func(key string) (fail, commit bool)
+	failUpdate func(change store.Change) (fail, commit bool)
 }
 
 func (s *faultyStore) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
-	s.mu.Lock()
-	hook := s.failClaim
-	s.mu.Unlock()
-	if hook != nil {
-		if fail, commit := hook(key); fail {
-			if commit {
-				_, _ = s.MemoryStore.Update(ctx, key, fn)
-			}
-			return nil, errors.New("store unavailable")
+	var fail bool
+	result, err := s.MemoryStore.Update(ctx, key, func(current string, ok bool) (store.Change, error) {
+		change, err := fn(current, ok)
+		if err != nil {
+			return change, err
 		}
+		var commit bool
+		if fail, commit = s.failUpdate(change); fail && !commit {
+			return store.Change{}, nil
+		}
+		return change, nil
+	})
+	if fail {
+		return nil, errors.New("store unavailable")
 	}
-	return s.MemoryStore.Update(ctx, key, fn)
+	return result, err
 }
 
-func (s *faultyStore) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
-	if s.failPut != nil && s.failPut(key) {
-		return errors.New("store unavailable")
-	}
-	return s.MemoryStore.Put(ctx, key, value, options...)
+// writes reports whether change writes a record of type recordType.
+func writes(change store.Change, recordType string) bool {
+	return change.Op == store.ChangeSet && strings.Contains(change.Value, `"type":"`+recordType+`"`)
 }
 
 func TestChargeDoesNotChargeWhenRecordCannotBeWritten(t *testing.T) {
 	t.Parallel()
 	fake := newScriptedStripe(t)
-	store := &faultyStore{MemoryStore: tempo.NewMemoryStore(), failClaim: func(string) (bool, bool) { return true, false }}
-	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
+	faulty := &faultyStore{MemoryStore: tempo.NewMemoryStore(), failUpdate: func(store.Change) (bool, bool) { return true, false }}
+	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = faulty })
 	params := server.ChargeParams{Amount: "1.00"}
 	header, _ := credentialFor(t, payments, params, "spt_123")
 	_, err := submit(payments, params, header)
@@ -571,8 +572,10 @@ func TestChargeDoesNotChargeWhenRecordCannotBeWritten(t *testing.T) {
 func TestChargeWithoutWritableStoreAnswersUnknownWithoutRetryAfter(t *testing.T) {
 	t.Parallel()
 	fake := newScriptedStripe(t)
-	store := &faultyStore{MemoryStore: tempo.NewMemoryStore(), failPut: func(string) bool { return true }}
-	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
+	faulty := &faultyStore{MemoryStore: tempo.NewMemoryStore(), failUpdate: func(change store.Change) (bool, bool) {
+		return writes(change, "mppx:stripe:pending"), false
+	}}
+	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = faulty })
 	params := server.ChargeParams{Amount: "1.00"}
 	header, _ := credentialFor(t, payments, params, "spt_123")
 	fake.script(reply{drop: true})
@@ -594,33 +597,30 @@ func TestChargeRecoversSuccessWhoseClaimFails(t *testing.T) {
 			fake := newScriptedStripe(t)
 			// The claim's write fails once, after landing when commit is set.
 			var failures int
-			store := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
-			store.failClaim = func(key string) (bool, bool) {
-				if strings.HasSuffix(key, ":served") && failures < 1 {
+			faulty := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
+			faulty.failUpdate = func(change store.Change) (bool, bool) {
+				if writes(change, "mppx:stripe:served") && failures < 1 {
 					failures++
 					return true, test.commit
 				}
 				return false, false
 			}
-			payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
+			payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = faulty })
 			params := server.ChargeParams{Amount: "1.00"}
 			header, _ := credentialFor(t, payments, params, "spt_123")
 
-			fake.script(reply{drop: true}, succeeded(true))
+			fake.script(reply{drop: true}, succeeded(true), succeeded(true))
 			_, err := submit(payments, params, header)
 			requireUnknown(t, err)
-			result, err := submit(payments, params, header)
-			if test.commit {
-				// Reading the claim back shows this request won it.
-				requireReceipt(t, result, err)
-			} else {
-				// The charge is left pending with its PaymentIntent, which
-				// the next copy reads.
-				assert.Equal(t, int64(2), requireUnknown(t, err))
-				fake.scriptRetrieve(succeeded(false))
-				result, err = submit(payments, params, header)
+			// Recovering, the charge stays pending, so a copy can be sent at once.
+			_, err = submit(payments, params, header)
+			assert.Equal(t, int64(2), requireUnknown(t, err))
+			if !test.commit {
+				// The next copy gets Stripe's result again and is served.
+				result, err := submit(payments, params, header)
 				requireReceipt(t, result, err)
 			}
+			// A served record refuses any later copy.
 			_, err = submit(payments, params, header)
 			assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
 		})
@@ -854,33 +854,32 @@ func TestChargeRejectsDeclinedCredentialSentAgain(t *testing.T) {
 	assert.Len(t, fake.recorded(http.MethodPost), 2)
 }
 
-func TestChargeRecordsPendingWhenFreshClaimFails(t *testing.T) {
+func TestChargeWaitsOutLeaseWhenFreshClaimFails(t *testing.T) {
 	t.Parallel()
 	fake := newScriptedStripe(t)
 	var failures int
-	store := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
-	store.failClaim = func(key string) (bool, bool) {
-		if strings.HasSuffix(key, ":served") && failures < 1 {
+	faulty := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
+	faulty.failUpdate = func(change store.Change) (bool, bool) {
+		if writes(change, "mppx:stripe:served") && failures < 1 {
 			failures++
 			return true, false
 		}
 		return false, false
 	}
-	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
+	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = faulty })
 	params := server.ChargeParams{Amount: "1.00"}
 	header, _ := credentialFor(t, payments, params, "spt_123")
 
-	// The charge succeeded but its claim could not be written: it is left
-	// pending with its PaymentIntent, so a resend is served at once instead
-	// of after the reservation's lease.
+	// The charge succeeded but its claim could not be written: the record
+	// stays reserved, and a copy is recovered once the reservation's lease
+	// runs out.
 	fake.script(succeeded(false))
 	_, err := submit(payments, params, header)
-	assert.Equal(t, int64(2), requireUnknown(t, err), "Retry-After")
-	fake.scriptRetrieve(succeeded(false))
-	result, err := submit(payments, params, header)
-	requireReceipt(t, result, err)
+	assert.Equal(t, int64(90), requireUnknown(t, err), "Retry-After")
+	_, err = submit(payments, params, header)
+	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+	assert.Contains(t, err.Error(), "Payment is already being processed")
 	assert.Len(t, fake.recorded(http.MethodPost), 1)
-	assert.Len(t, fake.recorded(http.MethodGet), 1)
 }
 
 func TestChargeRefusesSPTThatCannotBeSent(t *testing.T) {
