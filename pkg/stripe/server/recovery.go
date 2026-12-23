@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -26,8 +27,8 @@ import (
 // PutIfAbsentUntil and tempo.ExpiringPutStore's PutUntil keeps each record
 // only until it expires; otherwise, or when those writes fail (redisstore's
 // need Redis 6.2), records stay until the key is written again or the
-// Store's own cleanup runs, and so does the marker a request writes to delete
-// an expired record (kept for a day otherwise).
+// Store's own cleanup runs, and so do the markers a request writes to delete
+// an expired record.
 type Store interface {
 	// Get loads a value.
 	Get(ctx context.Context, key string) (value string, ok bool, err error)
@@ -67,6 +68,9 @@ const (
 	recordGrace = time.Minute
 	// idempotencyWindow is how long Stripe keeps an idempotency key's result.
 	idempotencyWindow = 24 * time.Hour
+	// clearLease is how long a request's claim to delete an expired record
+	// stands. Past it, another request may claim the record instead.
+	clearLease = 10 * time.Second
 )
 
 // chargeRecord is a Credential's charge record as stored, in mppx's JSON
@@ -140,10 +144,11 @@ func servedKey(key string) string {
 }
 
 // expiredKey is the key whose PutIfAbsent lets one request delete an expired
-// record, value, stored at key.
-func expiredKey(key, value string) string {
+// record, value, stored at key: the claim of the given attempt, the next one
+// taken once the previous claim's lease ran out.
+func expiredKey(key, value string, attempt int) string {
 	sum := sha256.Sum256([]byte(value))
-	return key + ":expired:" + hex.EncodeToString(sum[:])
+	return key + ":expired:" + hex.EncodeToString(sum[:]) + ":" + strconv.Itoa(attempt)
 }
 
 // recordExpiry is when a charge record expires: a minute after the
@@ -278,21 +283,43 @@ func (i *Intent) reserve(ctx context.Context, key string, expires time.Time, str
 	return nil, mpp.ErrInternalPayment().WithCause(errors.New("stripe charge: the charge record kept changing"))
 }
 
-// clearExpired claims the expired record value stored at key for owner, with
-// a PutIfAbsent of its expiredKey kept for idempotencyWindow, so that only
-// one request deletes it. A claim whose write did not report success but
-// stored owner is still won.
+// clearExpired reports whether owner may delete the expired record value
+// stored at key: it claims the record with a PutIfAbsent of its expiredKey,
+// so that only one request deletes it, and the record must still be stored
+// once claimed. A claim stands for clearLease: one whose request stopped
+// before deleting the record, or whose delete failed, gives way to the next
+// attempt's claim once its lease runs out. A claim whose write did not report
+// success but stored owner is still won.
 func (i *Intent) clearExpired(ctx context.Context, key, value, owner string) (bool, error) {
-	marker := expiredKey(key, value)
-	cleared, err := i.putIfAbsent(ctx, marker, owner, time.Now().Add(idempotencyWindow))
-	if err != nil || cleared {
-		return cleared, err
+	for attempt := 0; ; attempt++ {
+		marker := expiredKey(key, value, attempt)
+		lease := time.Now().Add(clearLease)
+		claim := chargeRecord{Expires: lease.UnixMilli(), Lease: lease.UnixMilli(), Owner: owner, Type: recordReserved}
+		claimed, err := i.putIfAbsent(ctx, marker, claim.encode(), lease)
+		if err != nil {
+			return false, err
+		}
+		if !claimed {
+			current, exists, err := i.store.Get(ctx, marker)
+			if err != nil || !exists {
+				return false, err
+			}
+			held, live := parseRecord(current, time.Now())
+			if !live {
+				continue
+			}
+			if held.Owner != owner {
+				return false, nil
+			}
+		}
+		// A request that read the record before another deleted it and
+		// stored a newer one must not delete that one.
+		current, exists, err := i.store.Get(ctx, key)
+		if err != nil {
+			return false, err
+		}
+		return exists && current == value, nil
 	}
-	current, exists, err := i.store.Get(ctx, marker)
-	if err != nil {
-		return false, err
-	}
-	return exists && current == owner, nil
 }
 
 // release deletes a Credential's record once Stripe has definitively not
