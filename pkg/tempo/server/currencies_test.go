@@ -330,6 +330,7 @@ func TestDefaultFeePayerPoliciesUnchanged(t *testing.T) {
 		MaxFeePerGas:         big.NewInt(100_000_000_000),
 		MaxPriorityFeePerGas: big.NewInt(100_000_000_000),
 		MaxTotalFee:          big.NewInt(50_000_000_000_000_000),
+		defaultMaxTotalFee:   true,
 	}
 	assert.Equal(t, map[string]FeePayerPolicy{
 		"0x20C0000000000000000000000000000000000000": want,

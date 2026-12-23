@@ -63,3 +63,52 @@ func TestFeePayerPolicyKeyAuthorizationGas(t *testing.T) {
 	require.ErrorContains(t, validateFeePayerTransaction(tx, "", policy), "gas exceeds sponsor policy", "other transactions keep the default cap")
 	require.Equal(t, uint64(4_922_387), sponsoredSimulationGas(tx, policy), "never below the declared gas")
 }
+
+func TestFeePayerPolicyKeyAuthorizationFeeBudget(t *testing.T) {
+	t.Parallel()
+
+	tx := func(gas uint64, maxFeePerGas int64) *tempotx.Tx {
+		return &tempotx.Tx{
+			Gas:              gas,
+			MaxFeePerGas:     big.NewInt(maxFeePerGas),
+			KeyAuthorization: []interface{}{[]byte{1}, []byte{2}, []byte{3}},
+		}
+	}
+	policy := defaultFeePayerPolicy()
+
+	require.Equal(t, uint64(15_000_000), feePayerKeyAuthorizationMaxGas)
+	require.Equal(t, "375000000000000000", feePayerKeyAuthorizationMaxTotalFee.String(), "the same budget per unit of gas as the default")
+
+	// Mainnet Tempo ID key install: 9,735,096 estimated, 9,742,696 signed by the client.
+	require.NoError(t, validateFeePayerTransaction(tx(9_742_696, 1), "", policy))
+	require.NoError(t, validateFeePayerTransaction(tx(9_742_696, 24_000_000_000), "", policy))
+	require.Equal(t, uint64(9_742_696+sponsoredSimulationGasBuffer), sponsoredSimulationGas(tx(9_742_696, 24_000_000_000), policy))
+	// 15M gas at 25 gwei is the scaled budget.
+	require.NoError(t, validateFeePayerTransaction(tx(15_000_000, 25_000_000_000), "", policy))
+	require.ErrorContains(t, validateFeePayerTransaction(tx(15_000_000, 25_000_000_001), "", policy), "total fee budget exceeds sponsor policy")
+	require.ErrorContains(t, validateFeePayerTransaction(tx(15_000_001, 1), "", policy), "gas exceeds sponsor policy")
+
+	// Without a keyAuthorization the default budget is unchanged.
+	plain := tx(2_000_000, 25_000_000_001)
+	plain.KeyAuthorization = nil
+	require.ErrorContains(t, validateFeePayerTransaction(plain, "", policy), "total fee budget exceeds sponsor policy")
+
+	// Resolve policies as the sponsored Verify paths do: another override
+	// keeps the scaled default, and an explicit MaxTotalFee replaces it.
+	resolve := func(config *FeePayerPolicy) FeePayerPolicy {
+		intent, err := NewIntent(IntentConfig{
+			Store:            tempo.NewMemoryStore(),
+			AllowedFeeTokens: []string{tempotx.AlphaUSDAddress.Hex()},
+			FeePayerPolicy:   config,
+		})
+		require.NoError(t, err)
+		resolved, err := intent.feePayerPolicyFor(tempotx.AlphaUSDAddress.Hex())
+		require.NoError(t, err)
+		return resolved
+	}
+	scaled := resolve(&FeePayerPolicy{MaxFeePerGas: big.NewInt(50_000_000_000)})
+	require.NoError(t, validateFeePayerTransaction(tx(9_742_696, 24_000_000_000), "", scaled))
+	explicit := resolve(&FeePayerPolicy{MaxTotalFee: new(big.Int).Set(feePayerMaxTotalFee)})
+	require.ErrorContains(t, validateFeePayerTransaction(tx(9_742_696, 24_000_000_000), "", explicit), "total fee budget exceeds sponsor policy")
+	require.Equal(t, uint64(9_742_696), sponsoredSimulationGas(tx(9_742_696, 24_000_000_000), explicit), "never below the declared gas")
+}

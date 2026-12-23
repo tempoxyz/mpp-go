@@ -70,8 +70,8 @@ func sponsoredSimulationGas(tx *tempotx.Tx, policy FeePayerPolicy) uint64 {
 	if tx.Gas <= math.MaxUint64-sponsoredSimulationGasBuffer && tx.Gas+sponsoredSimulationGasBuffer < gas {
 		gas = tx.Gas + sponsoredSimulationGasBuffer
 	}
-	if tx.MaxFeePerGas != nil && tx.MaxFeePerGas.Sign() > 0 && policy.MaxTotalFee != nil {
-		budget := new(big.Int).Quo(policy.MaxTotalFee, tx.MaxFeePerGas)
+	if maxTotalFee := feePayerMaxTotalFeeFor(tx, policy); tx.MaxFeePerGas != nil && tx.MaxFeePerGas.Sign() > 0 && maxTotalFee != nil {
+		budget := new(big.Int).Quo(maxTotalFee, tx.MaxFeePerGas)
 		if budget.IsUint64() && budget.Uint64() < gas {
 			gas = budget.Uint64()
 		}
