@@ -113,9 +113,11 @@ type transportConfig struct {
 //     may already have been made, so the error is not reported as a decline,
 //     and an ErrPaymentDeclined returned then is an error, not a 402.
 //
-// It is not called when a 402 offers again the challenge the last request
-// answered: the transport resends that request's credential instead, unless
-// the 402 carries an invalid-payload problem.
+// It is not called when the transport sends the last request's credential
+// again: after a payment-expired answer to it, a response to a paid HEAD
+// request without a problem, or a push credential, when the 402 offers again
+// the challenge it answers. Any other 402 that offers that challenge again,
+// such as a verification failure, gets a new credential, as in mppx.
 type OnChallengeFunc func(
 	ctx context.Context,
 	challenge *mpp.Challenge,
@@ -213,7 +215,8 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	request := baseRequest
 	// sentCredential identifies the Challenge sentCred answers: the
 	// Credential the last request carried, which is the only one a later
-	// round may send again, as in mppx's client Fetch.
+	// round may send again (after payment-expired, a paid HEAD request or a
+	// push Credential), as in mppx's client Fetch.
 	var sentCredential credentialKey
 	// digest is the request body's digest, read once for every offer of
 	// every round that binds one.
@@ -400,8 +403,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
 				continue
 			}
-			resend := sent && sentCred != nil && !invalidPayload && newCredentialKey(candidate.challenge.ToEcho()) == sentCredential
-			if payable && !resend {
+			if payable {
 				// A request that cannot be sent again pays nothing, so it
 				// fails before any offer is approved.
 				if t.spending.enabled() && !replayable(baseRequest) {
@@ -457,13 +459,16 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			// and expired.
 			return resp, nil
 		}
-		// The Challenge the last request answered is offered again: send the
-		// same Credential, without paying again, as mppx does. Any other
-		// Challenge gets a new Credential, and so does the same Challenge
-		// after an invalid-payload problem: the server rejected the
-		// Credential itself, so sending it again cannot succeed.
+		// When this round may not pay (see unknownHead, expired and pushed),
+		// the Challenge the last request answered, offered again, gets the
+		// same Credential. Otherwise, as in mppx, every round gets a new
+		// Credential, even for that same Challenge: a 402 such as
+		// verification-failed rejected the Credential, so sending it again
+		// would only get the same answer (a Stripe charge's resent
+		// Credential is answered as already processed). An invalid-payload
+		// problem rejects the Credential itself, so it is never sent again.
 		var cred *mpp.Credential
-		if sent && sentCred != nil && key == sentCredential && !invalidPayload {
+		if !payable && sent && sentCred != nil && key == sentCredential && !invalidPayload {
 			cred = sentCred
 		}
 		if cred == nil && sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable) {
@@ -1037,9 +1042,9 @@ func (t *Transport) orderCandidates(ctx context.Context, ranked []challengeCandi
 
 // responseProblem returns the decoded problem of a 402 response body, or nil
 // when it is not problem details. It restores the body it reads, so the
-// response can still be returned to the caller. An invalid-payload problem
-// makes the Transport create a new credential for a re-offered challenge;
-// other 402 responses resend the credential to avoid paying twice.
+// response can still be returned to the caller. The problem type decides
+// whether the Transport may pay again (not after invalid-challenge) or may
+// only send the same credential again (after payment-expired).
 func responseProblem(resp *http.Response) *mpp.PaymentError {
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/problem+json" || resp.Body == nil {

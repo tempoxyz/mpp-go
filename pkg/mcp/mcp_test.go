@@ -239,10 +239,10 @@ func TestRejectedCredentialKeepsVerificationFailedCode(t *testing.T) {
 	assert.EqualValues(t, 402, data.Problem["status"])
 	assert.Equal(t, string(mpp.ErrorTypeVerificationFailed), data.Problem["type"])
 	assert.Equal(t, data.Challenges[0].ID, data.Problem["challengeId"])
-	// The client retries at most three times and, like the HTTP Transport,
-	// resends the Credential it created instead of paying again.
+	// The client retries at most three times and, like mppx's MCP client and
+	// the HTTP Transport, signs a new Credential for each rejected one.
 	assert.Equal(t, []string{"A", "A", "A"}, method.recorded())
-	assert.Equal(t, []string{"A"}, payer.credentials())
+	assert.Equal(t, []string{"A", "A", "A"}, payer.credentials())
 }
 
 func TestMalformedCredentialUsesInvalidParamsCode(t *testing.T) {
