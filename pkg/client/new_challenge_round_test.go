@@ -23,8 +23,8 @@ import (
 // nothing) offered before the real charge, then, when the payer has no credit,
 // a credit_insufficient 402 that offers only the real charge under a new ID.
 // As in mppx's client Fetch retry rounds, the Transport pays the new
-// Challenge, resends the same Credential when the Challenge it answered is
-// offered again and stops at its retry limit.
+// Challenge, signs a new Credential when the Challenge it answered is offered
+// again and stops at its retry limit.
 
 const (
 	roundRealm = "api.example.com"
@@ -295,10 +295,10 @@ func TestNewChallengeRound_ProofAcceptedWithCredit(t *testing.T) {
 	}
 }
 
-// A 402 that re-offers the Challenge just answered never gets a second
-// payment: at most the same Credential is resent, up to the retry limit, and
+// A 402 that rejects a Credential and re-offers the Challenge it answered gets
+// a new Credential for it each round, as in mppx, up to the retry limit, and
 // the server's final 402 is returned.
-func TestNewChallengeRound_SameChallengeIsNotPaidAgain(t *testing.T) {
+func TestNewChallengeRound_RejectedChallengeGetsNewCredential(t *testing.T) {
 	proof, charge, next := roundChallenge("0", "1"), roundChallenge("10000", "1"), roundChallenge("10000", "2")
 	for _, tc := range []struct {
 		name     string
@@ -308,14 +308,14 @@ func TestNewChallengeRound_SameChallengeIsNotPaidAgain(t *testing.T) {
 	}{
 		{
 			name:     "proof re-offered",
-			wantPaid: []string{proof.ID},
+			wantPaid: []string{proof.ID, proof.ID, proof.ID},
 			handle: func(_ *mpp.Credential, w http.ResponseWriter) {
 				writeChallenges(w, verificationFailedProblem, proof)
 			},
 		},
 		{
 			name:     "new real charge re-offered",
-			wantPaid: []string{proof.ID, next.ID},
+			wantPaid: []string{proof.ID, next.ID, next.ID},
 			handle: func(credential *mpp.Credential, w http.ResponseWriter) {
 				if credential.Challenge.ID == proof.ID {
 					writeChallenges(w, creditInsufficientProblem, next)
@@ -339,14 +339,13 @@ func TestNewChallengeRound_SameChallengeIsNotPaidAgain(t *testing.T) {
 			require.NoError(t, err, "a rejected Credential returns the server's 402")
 			assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
 			assert.Contains(t, readBody(t, resp), "verification-failed")
-			assert.Equal(t, tc.wantPaid, method.paidIDs(), "each Challenge is paid at most once")
+			assert.Equal(t, tc.wantPaid, method.paidIDs(), "one signing per Credential sent")
 
 			requests := server.requests()
-			assert.Len(t, requests, defaultMaxPaymentRetries+1, "resends stop at the retry limit")
-			last := tc.wantPaid[len(tc.wantPaid)-1]
-			for _, request := range requests[len(tc.wantPaid)+1:] {
+			assert.Len(t, requests, defaultMaxPaymentRetries+1, "rounds stop at the retry limit")
+			for i, request := range requests[1:] {
 				require.NotNil(t, request.credential)
-				assert.Equal(t, last, request.credential.Challenge.ID, "only the same Credential is resent")
+				assert.Equal(t, tc.wantPaid[i], request.credential.Challenge.ID)
 			}
 		})
 	}
@@ -567,19 +566,24 @@ func TestNewChallengeRound_RetriesPreserveRequest(t *testing.T) {
 	}
 }
 
-// A 402 that offers again the Challenge just answered gets the same
-// Credential again, as in mppx: exactly one signing for any problem but
-// invalid-payload, and display fields such as the description do not make it
-// a new Challenge. Sends stop at the retry limit.
-func TestNewChallengeRound_SameChallengeResendsSameCredential(t *testing.T) {
+// A 402 that offers again the Challenge just answered gets a new Credential
+// for it each round, as in mppx, except after payment-expired, which only
+// that same Credential may answer: it is sent again without signing, and
+// display fields such as the description do not make it a new Challenge.
+// Sends stop at the retry limit.
+func TestNewChallengeRound_SameChallengeOffersAgain(t *testing.T) {
 	charge := roundChallenge("10000", "1")
 	reoffered := *charge
 	reoffered.Description = "Pay again"
-	for name, problem := range map[string]string{
-		"verification-failed": verificationFailedProblem,
-		"payment-expired":     `{"type":"https://paymentauth.org/problems/payment-expired","status":402}`,
-		"no problem":          "",
+	for name, tc := range map[string]struct {
+		problem string
+		resend  bool
+	}{
+		"verification-failed": {problem: verificationFailedProblem},
+		"payment-expired":     {problem: `{"type":"https://paymentauth.org/problems/payment-expired","status":402}`, resend: true},
+		"no problem":          {},
 	} {
+		problem := tc.problem
 		t.Run(name, func(t *testing.T) {
 			for _, entry := range roundEntryPoints {
 				t.Run(entry, func(t *testing.T) {
@@ -596,21 +600,28 @@ func TestNewChallengeRound_SameChallengeResendsSameCredential(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode, "the last 402 is the result")
 					_ = readBody(t, resp)
-					assert.Equal(t, []string{charge.ID}, method.paidIDs(), "exactly one signing")
-
 					requests := server.requests()
 					require.Len(t, requests, 1+defaultMaxPaymentRetries, "at most three Credentials are sent")
-					sent := requests[1].header.Get("Authorization")
-					require.NotEmpty(t, sent)
+					if tc.resend {
+						assert.Equal(t, []string{charge.ID}, method.paidIDs(), "exactly one signing")
+						sent := requests[1].header.Get("Authorization")
+						require.NotEmpty(t, sent)
+						for _, request := range requests[1:] {
+							assert.Equal(t, sent, request.header.Get("Authorization"), "the same Credential is resent")
+						}
+						return
+					}
+					assert.Equal(t, []string{charge.ID, charge.ID, charge.ID}, method.paidIDs(), "one signing per Credential sent")
 					for _, request := range requests[1:] {
-						assert.Equal(t, sent, request.header.Get("Authorization"), "the same Credential is resent")
+						require.NotNil(t, request.credential)
+						assert.Equal(t, charge.ID, request.credential.Challenge.ID)
 					}
 				})
 			}
 		})
 	}
 
-	t.Run("accepted on resend", func(t *testing.T) {
+	t.Run("accepted with a new Credential", func(t *testing.T) {
 		server := &roundServer{handle: func(n int, credential *mpp.Credential, w http.ResponseWriter) {
 			switch {
 			case credential == nil:
@@ -625,10 +636,8 @@ func TestNewChallengeRound_SameChallengeResendsSameCredential(t *testing.T) {
 		resp, err := newTestTransport([]Method{method}, server).RoundTrip(newRoundRequest(t))
 		require.NoError(t, err)
 		assert.Equal(t, "paid", readBody(t, resp))
-		assert.Equal(t, []string{charge.ID}, method.paidIDs())
-		requests := server.requests()
-		require.Len(t, requests, 3)
-		assert.Equal(t, requests[1].header.Get("Authorization"), requests[2].header.Get("Authorization"))
+		assert.Equal(t, []string{charge.ID, charge.ID}, method.paidIDs(), "the rejected Credential is not sent again")
+		require.Len(t, server.requests(), 3)
 	})
 }
 
@@ -733,7 +742,7 @@ func TestNewChallengeRound_InvalidPayloadSignsNewCredential(t *testing.T) {
 		}
 	})
 
-	t.Run("other problem after invalid-payload resends", func(t *testing.T) {
+	t.Run("other problem after invalid-payload signs again", func(t *testing.T) {
 		server := &roundServer{handle: func(n int, credential *mpp.Credential, w http.ResponseWriter) {
 			switch {
 			case credential == nil:
@@ -750,16 +759,13 @@ func TestNewChallengeRound_InvalidPayloadSignsNewCredential(t *testing.T) {
 		resp, err := newTestTransport([]Method{method}, server).RoundTrip(newRoundRequest(t))
 		require.NoError(t, err)
 		assert.Equal(t, "paid", readBody(t, resp))
-		assert.Equal(t, []string{charge.ID, charge.ID}, method.paidIDs())
-		requests := server.requests()
-		require.Len(t, requests, 4)
-		assert.Equal(t, requests[2].header.Get("Authorization"), requests[3].header.Get("Authorization"), "the new Credential is resent")
+		assert.Equal(t, []string{charge.ID, charge.ID, charge.ID}, method.paidIDs())
+		require.Len(t, server.requests(), 4)
 	})
 }
 
-// Only the Challenge the last request answered is resent: a Challenge
-// answered in an earlier round and offered again gets a new Credential, as
-// in mppx.
+// A Challenge answered in an earlier round and offered again gets a new
+// Credential, as in mppx.
 func TestNewChallengeRound_EarlierChallengeGetsNewCredential(t *testing.T) {
 	first, second := roundChallenge("10000", "1"), roundChallenge("10000", "2")
 	server := &roundServer{handle: func(n int, credential *mpp.Credential, w http.ResponseWriter) {

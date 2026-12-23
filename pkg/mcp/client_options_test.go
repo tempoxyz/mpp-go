@@ -87,6 +87,11 @@ func TestMCPClientDefersToOriginValidator(t *testing.T) {
 
 }
 
+// proofsPerCall is how many proofs a call signs when the server keeps
+// offering the same Challenge: a new one each round, as in mppx, up to the
+// MCP client's three payment attempts.
+const proofsPerCall = 3
+
 func TestProofTrustIsScopedToSession(t *testing.T) {
 	payer := &validatingProofMethod{trusted: "victim.example"}
 	c := newClient()
@@ -108,10 +113,10 @@ func TestProofTrustIsScopedToSession(t *testing.T) {
 	assert.Empty(t, payer.credentials())
 	_, err = callPremium(ctx, trusted, nil)
 	require.Error(t, err) // the mock keeps offering its challenge
-	assert.Len(t, payer.credentials(), 1)
+	assert.Len(t, payer.credentials(), proofsPerCall, "a new proof each round")
 	_, err = callPremium(ctx, untrusted, nil)
 	require.ErrorContains(t, err, "untrusted proof session")
-	assert.Len(t, payer.credentials(), 1)
+	assert.Len(t, payer.credentials(), proofsPerCall)
 }
 
 func TestCachedProofRechecksSessionTrust(t *testing.T) {
@@ -222,11 +227,11 @@ func TestProofIsImplicitlyBoundToSessionEndpoint(t *testing.T) {
 	owner := connectHTTPS(t, zeroTempoChallengeServer(t, "example.com"), c, "https://example.com/mcp")
 	_, err = callPremium(ctx, owner, nil)
 	require.Error(t, err) // the mock keeps offering its challenge
-	assert.Len(t, payer.credentials(), 1)
+	assert.Len(t, payer.credentials(), proofsPerCall, "a new proof each round")
 
 	_, err = callPremium(ctx, relay, nil)
 	require.ErrorContains(t, err, "refusing to sign Tempo proof")
-	assert.Len(t, payer.credentials(), 1)
+	assert.Len(t, payer.credentials(), proofsPerCall)
 }
 
 func TestTrustedProofRealmMatchesSessionEndpointOrigin(t *testing.T) {
@@ -241,7 +246,7 @@ func TestTrustedProofRealmMatchesSessionEndpointOrigin(t *testing.T) {
 	session = connectHTTPS(t, zeroTempoChallengeServer(t, "MPP Payment"), mcpclient.Wrap(newClient(), mcpclient.Config{Methods: []client.Method{trusted}}), "https://example.com/")
 	_, err = callPremium(context.Background(), session, nil)
 	require.Error(t, err)
-	assert.Len(t, trusted.credentials(), 1)
+	assert.Len(t, trusted.credentials(), proofsPerCall)
 }
 
 func TestProofWithoutOriginValidatorUsesSessionEndpoint(t *testing.T) {
@@ -255,7 +260,7 @@ func TestProofWithoutOriginValidatorUsesSessionEndpoint(t *testing.T) {
 	session = connectHTTPS(t, zeroTempoChallengeServer(t, "example.com"), c, "https://example.com/")
 	_, err = callPremium(context.Background(), session, nil)
 	require.Error(t, err)
-	assert.Len(t, payer.credentials(), 1)
+	assert.Len(t, payer.credentials(), proofsPerCall)
 }
 
 // A re-offer that keeps a cached proof's ID but changes its amount must not
@@ -395,7 +400,7 @@ func TestOriginlessTrustedRealmIgnoresRedirectFollowingSession(t *testing.T) {
 	local := connect(t, zeroTempoChallengeServer(t, "stdio.example"), c)
 	_, err = callPremium(context.Background(), local, nil)
 	require.Error(t, err)
-	assert.Len(t, payer.credentials(), 1)
+	assert.Len(t, payer.credentials(), proofsPerCall)
 }
 
 func TestConnectKeepsTransportAndAddsRedirectGuard(t *testing.T) {

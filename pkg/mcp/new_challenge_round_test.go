@@ -27,7 +27,7 @@ import (
 // credit signs to pay nothing) offered before the real charge, then, without
 // credit, a credit_insufficient payment-required error offering only the real
 // charge under a new ID. As in mppx's client Fetch retry rounds, the client
-// pays the new Challenge, resends the same Credential when the Challenge it
+// pays the new Challenge, signs a new Credential when the Challenge it
 // answered is offered again and stops at its retry limit.
 
 // roundChallenge returns a tempo/charge Challenge; nonce makes Challenges
@@ -207,22 +207,22 @@ func TestMCPNewChallengeRound_ProofAcceptedWithCredit(t *testing.T) {
 	require.Len(t, server.received(), 2)
 }
 
-// A re-offered Challenge gets the same Credential again, never a second
-// payment, until the retry limit returns the server's error.
-func TestMCPNewChallengeRound_SameChallengeIsNotPaidAgain(t *testing.T) {
+// A Challenge re-offered with verification-failed gets a new Credential each
+// round, as in mppx, until the retry limit returns the server's error.
+func TestMCPNewChallengeRound_RejectedChallengeGetsNewCredential(t *testing.T) {
 	proof, charge, next := roundChallenge(realm, "0", "1"), roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
 	for name, tc := range map[string]struct {
 		wantPaid []string
 		handle   func(challengeID string) error
 	}{
 		"proof re-offered": {
-			wantPaid: []string{proof.ID},
+			wantPaid: []string{proof.ID, proof.ID, proof.ID},
 			handle: func(string) error {
 				return paymentRequiredError(t, string(mpp.ErrorTypeVerificationFailed), proof)
 			},
 		},
 		"new real charge re-offered": {
-			wantPaid: []string{proof.ID, next.ID},
+			wantPaid: []string{proof.ID, next.ID, next.ID},
 			handle: func(challengeID string) error {
 				if challengeID == proof.ID {
 					return paymentRequiredError(t, creditInsufficientType, next)
@@ -246,13 +246,12 @@ func TestMCPNewChallengeRound_SameChallengeIsNotPaidAgain(t *testing.T) {
 			wireErr, data := paymentData(t, err)
 			assert.EqualValues(t, mpp.MCPPaymentRequiredCode, wireErr.Code)
 			assert.Equal(t, string(mpp.ErrorTypeVerificationFailed), data.Problem["type"])
-			assert.Equal(t, tc.wantPaid, payer.paidIDs(), "each Challenge is paid at most once")
+			assert.Equal(t, tc.wantPaid, payer.paidIDs(), "one signing per Credential sent")
 
 			calls := server.received()
 			require.Len(t, calls, 4, "one unpaid call and three paid retries")
-			last := tc.wantPaid[len(tc.wantPaid)-1]
-			for _, call := range calls[len(tc.wantPaid)+1:] {
-				assert.Equal(t, last, call.challengeID, "only the same Credential is resent")
+			for i, call := range calls[1:] {
+				assert.Equal(t, tc.wantPaid[i], call.challengeID)
 			}
 		})
 	}
@@ -428,14 +427,15 @@ func paymentError(t *testing.T, code int64, httpStatus int, problemType string, 
 }
 
 // A payment-required answer that offers again the Challenge just answered
-// gets the same Credential again, as in mppx: exactly one signing for any
-// problem but invalid-payload, and
-// display fields such as the description do not make it a new Challenge.
-// At most three Credentials are sent.
-func TestMCPNewChallengeRound_SameChallengeResendsSameCredential(t *testing.T) {
+// gets a new Credential each round, as in mppx's MCP client, except after
+// payment-expired, which only that same Credential may answer: it is sent
+// again without signing, and display fields such as the description do not
+// make it a new Challenge. At most three Credentials are sent.
+func TestMCPNewChallengeRound_SameChallengeOffersAgain(t *testing.T) {
 	charge := roundChallenge(realm, "10000", "1")
 	reoffered := *charge
 	reoffered.Description = "Pay again"
+	resent := map[string]bool{"payment expired": true}
 	for name, answer := range map[string]func(t *testing.T) error{
 		"payment required": func(t *testing.T) error {
 			return paymentError(t, mpp.MCPPaymentRequiredCode, 402, string(mpp.ErrorTypeVerificationFailed), &reoffered)
@@ -464,11 +464,15 @@ func TestMCPNewChallengeRound_SameChallengeResendsSameCredential(t *testing.T) {
 			_, err := callPremium(context.Background(), session, nil)
 			var wireErr *jsonrpc.Error
 			require.ErrorAs(t, err, &wireErr, "the last payment-required answer is the result")
-			assert.Equal(t, []string{charge.ID}, payer.paidIDs(), "exactly one signing")
+			if resent[name] {
+				assert.Equal(t, []string{charge.ID}, payer.paidIDs(), "exactly one signing")
+			} else {
+				assert.Equal(t, []string{charge.ID, charge.ID, charge.ID}, payer.paidIDs(), "one signing per Credential sent")
+			}
 			calls := server.received()
 			require.Len(t, calls, 4, "one unpaid call and at most three Credentials")
 			for _, call := range calls[1:] {
-				assert.Equal(t, charge.ID, call.challengeID, "the same Credential is resent")
+				assert.Equal(t, charge.ID, call.challengeID)
 			}
 		})
 	}
@@ -777,7 +781,7 @@ func TestMCPNewChallengeRound_InvalidPayloadSignsNewCredential(t *testing.T) {
 		})
 	}
 
-	t.Run("other problem after invalid-payload resends", func(t *testing.T) {
+	t.Run("other problem after invalid-payload signs again", func(t *testing.T) {
 		server := &roundServer{}
 		payer := &roundPayer{}
 		srv := server.serve(func(n int, _ string) error {
@@ -796,13 +800,13 @@ func TestMCPNewChallengeRound_InvalidPayloadSignsNewCredential(t *testing.T) {
 		result, err := callPremium(context.Background(), session, nil)
 		require.NoError(t, err)
 		require.False(t, result.IsError)
-		assert.Equal(t, []string{charge.ID, charge.ID}, payer.paidIDs(), "the new Credential is resent, not signed again")
+		assert.Equal(t, []string{charge.ID, charge.ID, charge.ID}, payer.paidIDs(), "one signing per Credential sent")
 		assert.Len(t, server.received(), 4)
 	})
 }
 
-// Only the Challenge the last call answered is resent: one answered in an
-// earlier round and offered again gets a new Credential, as in mppx.
+// A Challenge answered in an earlier round and offered again gets a new
+// Credential, as in mppx.
 func TestMCPNewChallengeRound_EarlierChallengeGetsNewCredential(t *testing.T) {
 	first, second := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
 	server := &roundServer{}

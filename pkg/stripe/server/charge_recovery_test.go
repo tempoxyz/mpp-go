@@ -829,7 +829,7 @@ func TestChargeAnswersIdempotencyMismatchWhenRecoveringWithoutRetryAfter(t *test
 	requireReceipt(t, result, err)
 }
 
-func TestChargeReportsDeclineWhenSameCredentialIsSentAgain(t *testing.T) {
+func TestChargeRejectsDeclinedCredentialSentAgain(t *testing.T) {
 	t.Parallel()
 	fake := newScriptedStripe(t)
 	payments := recoveryServer(t, fake, nil)
@@ -839,15 +839,18 @@ func TestChargeReportsDeclineWhenSameCredentialIsSentAgain(t *testing.T) {
 	replayedDecline := decline
 	replayedDecline.replayed = true
 	fake.script(decline, replayedDecline)
-	for range 2 {
-		_, err := submit(payments, params, header)
-		require.Error(t, err)
-		assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
-		assert.False(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
-		var chargeErr *stripecharge.ChargeError
-		require.ErrorAs(t, err, &chargeErr)
-		assert.Equal(t, stripecharge.CodeCardDeclined, chargeErr.Code)
-	}
+	_, err := submit(payments, params, header)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
+	var chargeErr *stripecharge.ChargeError
+	require.ErrorAs(t, err, &chargeErr)
+	assert.Equal(t, stripecharge.CodeCardDeclined, chargeErr.Code)
+	// As in mppx, Stripe's replayed decline answers the earlier request: the
+	// Credential is being used again.
+	_, err = submit(payments, params, header)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+	assert.Equal(t, "credential_replayed", mpp.ErrorCode(err))
 	assert.Len(t, fake.recorded(http.MethodPost), 2)
 }
 

@@ -206,7 +206,8 @@ func TestTransport_RoundTrip_StopsAtDefaultPaymentRetryLimit(t *testing.T) {
 	assert.Equal(t, defaultMaxPaymentRetries, method.calls)
 }
 
-func TestTransport_RoundTrip_ReusesCredentialForRepeatedChallenge(t *testing.T) {
+// A repeated Challenge gets a new Credential each round, as in mppx.
+func TestTransport_RoundTrip_SignsNewCredentialForRepeatedChallenge(t *testing.T) {
 	var challenge *mpp.Challenge
 	var authorizations []string
 	callCount := 0
@@ -234,9 +235,8 @@ func TestTransport_RoundTrip_ReusesCredentialForRepeatedChallenge(t *testing.T) 
 	defer resp.Body.Close()
 
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, 1, method.calls)
+	assert.Equal(t, 2, method.calls)
 	require.Len(t, authorizations, 2)
-	assert.Equal(t, authorizations[0], authorizations[1])
 }
 
 func TestTransport_RoundTrip_UsesAdvertisedPaymentAuthorizationHeader(t *testing.T) {

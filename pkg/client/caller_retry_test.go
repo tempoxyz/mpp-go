@@ -19,9 +19,9 @@ func TestTransportCallerCredentialRetry(t *testing.T) {
 		different          bool
 		payments, requests int
 	}{
-		{name: "receipt recovery", payments: 0, requests: 2},
-		// An invalid-payload problem rejects the Credential itself, so the
-		// same Challenge offered again gets a new one.
+		// As in mppx, the caller's Credential is not sent again: the same
+		// Challenge offered again gets a new one, whatever the problem.
+		{name: "same challenge", payments: 1, requests: 2},
 		{name: "invalid payload", problem: "invalid-payload", payments: 1, requests: 2},
 		{name: "different challenge", different: true, payments: 1, requests: 2},
 		{name: "unknown outcome", problem: "payment-outcome-unknown", payments: 0, requests: 1},
