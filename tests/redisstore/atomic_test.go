@@ -115,14 +115,11 @@ func TestStoreLapsedMarkerReadsAsMissing(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st, server := newTestStore(t)
-	// miniredis drops keys only on FastForward, so Redis still holds the
-	// marker after its own expires, as it does until the end of the EXAT
-	// second.
-	claimed, err := store.TryClaim(ctx, st, "k", time.Now().Add(20*time.Millisecond))
-	require.NoError(t, err)
-	require.True(t, claimed)
-	time.Sleep(30 * time.Millisecond)
-	require.True(t, server.Exists("k"))
+	// Redis can still hold a marker after its own expires, as it does until
+	// the end of the EXAT second.
+	expires := time.Now().Add(-time.Second).UnixMilli()
+	require.NoError(t, server.Set("k", `{"expires":`+strconv.FormatInt(expires, 10)+`,"type":"mppx:replay"}`))
+	server.SetTTL("k", time.Hour)
 
 	_, ok, err := st.Get(ctx, "k")
 	require.NoError(t, err)
