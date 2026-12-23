@@ -218,5 +218,64 @@ Each type has one canonical Parse/Format pair:
 The live tests are a nested module, `tests/` (`github.com/tempoxyz/mpp-go/tests`, with `replace` to the library), so testcontainers-go stays out of the library's `go.mod`. They use the `integration` build tag:
 
 ```bash
-cd tests && go test -race -tags integration
-[stdout cut after its first 49152 bytes: the command printed 55405 bytes in all, stdout and stderr together, and /tmp/nanocode/38168116-c48f-7e04-9a93-78e7dbc8d98a/tasks/bnre95rut.output holds them]
+cd tests && go test -race -tags integration ./...                    # Docker only
+TEMPO_RPC_URL=http://localhost:8545 go test -tags integration ./...  # running node (compose, Moderato)
+```
+
+- Without `TEMPO_RPC_URL`, `TestMain` starts the base Tempo test container, `tests/tempotest` (`Start`, or `Run(tb)` in one test): a thin wrapper over the Tempo team's published `ghcr.io/tempoxyz/tempo-localnet` image (see [tempoxyz/tempo docs/localnet.md](https://github.com/tempoxyz/tempo/blob/main/docs/localnet.md)), run with the image and command of the `tempo-node` service in `docker-compose.yml` (the single source of truth for the pinned digest; `TEMPO_LOCALNET_IMAGE` overrides it), on a loopback port, terminated at the end. It funds one shared payer once; tests using it run sequentially.
+- The image's Docker `HEALTHCHECK` reports healthy only after the localnet's setup completes, so `tempotest.Start` waits for it (`wait.ForHealthCheck`) and `docker compose up -d --wait` does too.
+- Then check a node with `internal/localnet.WaitReady` (the examples' `devnet.WaitForRPC`, `tempotest.Start` and `TestMain` for a `TEMPO_RPC_URL` node do), not `eth_chainId` alone: a fresh localnet answers RPC while its latest block is genesis, at timestamp 0, and rejects the faucet's and clients' expiring-nonce transactions (`valid_before ... too far in the future`) until it builds a block at the current time. `WaitReady` requires the latest block within 10s of the clock.
+- They cover the HTTP charge flows, each framework adapter (net/http, chi, gin, echo, fiber), a paid MCP tool call, `redisstore.Store` replay protection against a real Redis container, and the examples: `examples/*/smoke_test.go` (also tagged `integration`) run each example's server and client, driven by `TestIntegrationExamples` as a child `go test ./examples/...`.
+- `tests/redisstore` and `tests/sqlstore` hold the `redisstore` and `sqlstore` tests that need miniredis or the SQLite and Postgres drivers, so the library's `go.mod` does not require them. They have no build tag and need nothing external (set `MPP_TEST_POSTGRES_DSN` to also run on Postgres, `MPP_TEST_REDIS_ADDR` on a Redis server the test may flush): `cd tests && go test -race ./redisstore/... ./sqlstore/...`. CI runs them on both Go versions of the Test job with `-shuffle=on`, and lints them in the Lint job.
+- `.github/workflows/smoke-cross-sdk.yml` pays the Go example server with the pinned mppx CLI and a small mppx server (`.github/smoke-cross-sdk/`) with the Go client.
+
+<!-- BEGIN MPP SHARED: synced from tempoxyz/mpp-tools agents/shared.md. Edit it there; changes here are overwritten. -->
+
+## MPP
+
+Conventions every MPP repository shares, pulled together from their AGENTS.md files. Synced from [`agents/shared.md`](https://github.com/tempoxyz/mpp-tools/blob/main/agents/shared.md) in tempoxyz/mpp-tools: edit it there. The sections above it are this repository's own and win where they are more specific.
+
+### This file
+
+- Keep it to `# <repository>` and a short paragraph, then `## Commands`, `## Layout`, `## Conventions`, then only the sections this repository needs, then this section.
+- Write rules an agent can act on: commands, paths, constraints. Leave out background, history and anything the code, specs or README already say.
+- When you learn a convention the hard way, add it to the section it belongs to in the same pull request.
+
+### Code
+
+- Make the smallest change that does the job and follow the surrounding code. Start concrete; extract an abstraction only once several real uses share it.
+- Keep the public API narrow. Add rather than remove or rename, and mark what you replace as deprecated before deleting it.
+- Document every exported item (JSDoc, rustdoc, docstrings, Go doc comments). Comments say why, not what.
+- Match mppx, the reference SDK: its names (Challenge, Credential, Receipt, Method), defaults, errors and behavior, unless the language forces otherwise; say why when it does.
+- The IETF drafts in tempoxyz/mpp-specs (paymentauth.org) are the source of truth for the protocol, and mppx settles what they leave open. Link them instead of restating them.
+- Add no dependency without a reason the pull request states. Prefer the standard library and what the repository already uses.
+- Never log or commit keys, credentials, signatures, authorization headers or raw upstream errors.
+- Tempo chain IDs: mainnet `4217`, Moderato testnet `42431`. Never `98865`.
+
+### Tooling
+
+Use each language's standard toolchain, run through the commands in `## Commands`, and keep it clean with warnings as errors:
+
+- TypeScript: pnpm, strict `tsc`, ESM with `.js` relative imports, the repository's configured formatter and linter, Vitest.
+- Python: uv, ruff (format and lint), a strict type checker (pyright or ty), pytest or unittest.
+- Rust: cargo, `cargo fmt`, `cargo clippy -D warnings`, `cargo test`.
+- Go: `gofmt`, `go vet`, golangci-lint, `go test -race`.
+- Swift: SwiftPM, `swift test -Xswiftc -warnings-as-errors`.
+- Run the checks that cover your change before opening a pull request, and add tests for behavior that matters, next to the existing ones.
+- Pin GitHub Actions by full commit SHA. Workflows start with `tempoxyz/gh-actions/actions/secure-runner` and get write tokens from GitHub STS policies in `.github/sts/`, never stored secrets.
+
+### Changes
+
+- Commits and pull request titles use Conventional Commits: `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, optionally scoped.
+- Never edit `CHANGELOG.md` by hand. Record a release note the way `## Conventions` says (changeset, `.changelog/` fragment, or none when a workflow writes it).
+- Keep changelog entries concise and in the past tense: at most two sentences on what changed for users. Leave design details and edge cases to the pull request.
+- Before 1.0, bump `patch` for everything except a breaking public API change, which is `minor`.
+- Don't edit README files unless asked.
+- Never force-push.
+
+### Docs and prose
+
+- Active voice, present tense, second person. Sentence-case headings. No filler (just, simply, easily) and no Latin abbreviations.
+- Capitalize Challenge, Credential and Receipt as MPP concepts. Say stablecoins, not crypto, and USDC.e for bridged USDC on Tempo. Write `mppx` in lowercase.
+
+<!-- END MPP SHARED -->

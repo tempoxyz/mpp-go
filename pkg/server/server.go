@@ -94,7 +94,9 @@ type ValidateFunc func(
 	request map[string]any,
 ) (*Validation, error)
 
-// BroadcastFunc finalizes a validated credential and may mutate payment state.
+// BroadcastFunc completes a payment and may mutate payment state. With a
+// Validate hook it receives a credential Validate accepted; without one it must
+// perform every check the method needs itself.
 type BroadcastFunc func(
 	ctx context.Context,
 	credential *mpp.Credential,
@@ -109,7 +111,7 @@ type IntentHooks struct {
 	// does not support Mpp.ValidateCredential.
 	Validate ValidateFunc
 	// Broadcast completes the payment and returns its Receipt. It is
-	// required.
+	// required. Without Validate, it must perform every check itself.
 	Broadcast BroadcastFunc
 }
 
