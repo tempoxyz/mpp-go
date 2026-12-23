@@ -82,10 +82,10 @@ func TestTransportRegeneratesInvalidPayloadWithFixedExpiry(t *testing.T) {
 	}
 }
 
-// A 402 that offers again the Challenge just answered gets the same
-// Credential, as in mppx's client Fetch, unless its problem is invalid-payload:
-// the server rejected that Credential, so a new one is created.
-func TestTransportInvalidPayloadResponseClassification(t *testing.T) {
+// A 402 that offers again the Challenge just answered gets a new Credential,
+// as in mppx's client Fetch, whatever its problem: the server rejected the
+// Credential, so sending it again would get the same answer.
+func TestTransportReofferedChallengeGetsNewCredential(t *testing.T) {
 	const invalid = `{"type":"https://paymentauth.org/problems/invalid-payload"}`
 	for _, tc := range []struct {
 		name, contentType, body string
@@ -93,12 +93,12 @@ func TestTransportInvalidPayloadResponseClassification(t *testing.T) {
 	}{
 		{"invalid payload", "application/problem+json", invalid, 2},
 		{"content type parameters", "application/problem+json; charset=utf-8", invalid, 2},
-		{"other problem", "application/problem+json", `{"type":"https://paymentauth.org/problems/verification-failed"}`, 1},
-		{"missing type", "application/problem+json", `{}`, 1},
-		{"malformed", "application/problem+json", `{"type":`, 1},
-		{"wrong content type", "text/plain", invalid, 1},
-		{"missing content type", "", invalid, 1},
-		{"oversized", "application/problem+json", strings.Repeat(" ", 64<<10) + invalid, 1},
+		{"verification failed", "application/problem+json", `{"type":"https://paymentauth.org/problems/verification-failed"}`, 2},
+		{"missing type", "application/problem+json", `{}`, 2},
+		{"malformed", "application/problem+json", `{"type":`, 2},
+		{"wrong content type", "text/plain", invalid, 2},
+		{"missing content type", "", invalid, 2},
+		{"oversized", "application/problem+json", strings.Repeat(" ", 64<<10) + invalid, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			challenge := mpptest.NewChallenge("secret", "example.com", "tempo", "payment", nil)
@@ -125,7 +125,9 @@ func TestTransportInvalidPayloadResponseClassification(t *testing.T) {
 	}
 }
 
-func TestTransportReusesNoncedCredentialAfterTransientFailure(t *testing.T) {
+// As in mppx, a Credential rejected with verification-failed is not sent
+// again: the Challenge offered again gets a new one.
+func TestTransportSignsNewCredentialAfterVerificationFailure(t *testing.T) {
 	attempts := 0
 	intent, err := server.NewIntent("charge", server.IntentHooks{Verify: func(_ context.Context, _ *mpp.Credential, _ map[string]any) (*mpp.Receipt, error) {
 		attempts++
@@ -144,6 +146,6 @@ func TestTransportReusesNoncedCredentialAfterTransientFailure(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, 200, resp.StatusCode)
-	assert.Equal(t, 1, method.calls)
+	assert.Equal(t, 2, method.calls)
 	assert.Equal(t, 2, attempts)
 }

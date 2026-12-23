@@ -1,5 +1,14 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.14.0`
+
+### Minor Changes
+
+- Added `pkg/store`, mppx's shared `Store` interface with TTL puts, atomic `Update` and replay claims, implemented by `MemoryStore`, `redisstore` and `sqlstore`, which store values put with a TTL in mppx's `mppx:expiring` record and keep values put without one or written by `Update` forever, as mppx does; `tempo.Store` and related types became aliases of it. Breaking: `Store.Put` took a variadic `store.PutOptions`, so custom stores must add the parameter. (by @brendanjryan, [#424](https://github.com/tempoxyz/mpp-go/pull/424))
+- Breaking: `redisstore.Store` now needs a Redis user and any proxy in front of it to allow EVAL and EVALSHA, which `Update` runs for the Tempo charge's broadcast records and lost-response recovery. Replay claims on an unused key are a plain `SET NX`, and claims the Tempo charge keeps forever get no Redis expiry, so `volatile-*` eviction policies never drop them. (by @brendanjryan, [#424](https://github.com/tempoxyz/mpp-go/pull/424))
+- Breaking: the base `store.Store` (and `tempo.Store`) now has only mppx's `Get`, `Put` and `Delete`: removed `PutIfAbsent`, `store.ExpiringStore` and `tempo.ExpiringStore` with `PutIfAbsentUntil` (claim replay keys with `store.TryClaim` and `store.ReleaseClaim`, and use `AtomicStore.Update` for other read-modify-writes), `tempo.ExpiringPutStore` with the `PutUntil` method of `MemoryStore`, `redisstore.Store` and `sqlstore.Store` (call `Put` with `store.PutOptions{TTL: ...}`), and `redisstore.New`'s ignored `ttl` parameter (call `redisstore.New(client)`). The Tempo charge server's `Config.Store` and `IntentConfig.Store` must now implement `tempo.AtomicStore` (every built-in store does), and it claims replay keys with `store.TryClaim`, as mppx's charge server does; replay keys written by earlier releases still count as used. The Stripe charge server's `Config.Store` is a `store.AtomicStore`. (by @brendanjryan, [#424](https://github.com/tempoxyz/mpp-go/pull/424))
+- Added `Config.Store` to the Stripe charge server, which records each Credential's charge so that sending the same Credential again after an unknown outcome recovers Stripe's result and pays for the request once. A recovered charge sent the `mpp_sdk` metadata its first create was sent with. (by @brendanjryan, [#431](https://github.com/tempoxyz/mpp-go/pull/431))
+
 ## `github.com/tempoxyz/mpp-go@0.13.12`
 
 ### Patch Changes

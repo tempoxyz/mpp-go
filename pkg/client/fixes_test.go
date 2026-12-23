@@ -592,7 +592,7 @@ func TestTransport_ExpiredTransportCredentialAfterCallerCredentialDoesNotAuthori
 	assert.Equal(t, 2, rounds)
 }
 
-func TestTransport_ReselectedCallerCredentialRetainsExpiryProtection(t *testing.T) {
+func TestTransport_ReofferedCallerCredentialIsReplacedAndExpiryIsFinal(t *testing.T) {
 	for _, header := range []string{mpp.HeaderAuthorization, mpp.HeaderPaymentAuthorization} {
 		t.Run(header, func(t *testing.T) {
 			original := challengeForURL(t, "http://api.example.com", "tempo", nil)
@@ -609,17 +609,18 @@ func TestTransport_ReselectedCallerCredentialRetainsExpiryProtection(t *testing.
 				body := ""
 				switch rounds {
 				case 1:
-					// The caller's Challenge offered again: its Credential
-					// is resent, not replaced.
 					assert.Equal(t, authorization, req.Header.Get(header))
 					h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(original))
 				case 2:
-					assert.Equal(t, authorization, req.Header.Get(header))
+					// The caller's Challenge offered again gets a new
+					// Credential, as in mppx, not the caller's again.
+					require.NotEmpty(t, req.Header.Get(header))
+					assert.NotEqual(t, authorization, req.Header.Get(header))
 					h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(&fresh))
 					h.Set("Content-Type", "application/problem+json")
 					body = `{"type":"https://paymentauth.org/problems/payment-expired","status":402}`
 				default:
-					t.Error("authorized another payment after the caller credential expired")
+					t.Error("authorized another payment after the sent credential expired")
 					return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader("ok")), Request: req}, nil
 				}
 				return &http.Response{StatusCode: http.StatusPaymentRequired, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
@@ -632,7 +633,7 @@ func TestTransport_ReselectedCallerCredentialRetainsExpiryProtection(t *testing.
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
-			assert.Zero(t, method.calls)
+			assert.Equal(t, 1, method.calls)
 			assert.Equal(t, 2, rounds)
 		})
 	}

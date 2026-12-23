@@ -252,11 +252,12 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		config := w.config.Load()
 		// last is the Credential the last call carried, by the caller or by
 		// this middleware, and lastKey the Challenge it answers. As in
-		// mppx's client Fetch and the HTTP Transport, a payment-required
-		// answer that offers that same Challenge again gets the same
-		// Credential, without paying again; any other Challenge gets a new
-		// Credential. After an invalid-payload problem the rejected
-		// Credential is never sent again: the Challenge gets a new one.
+		// mppx's MCP client and the HTTP Transport, last is sent again only
+		// when the call may not pay again (a push Credential was sent, or
+		// payment-expired answered it) and the answer offers that same
+		// Challenge; any other payment-required answer gets a new
+		// Credential, even for that same Challenge. After an invalid-payload
+		// problem the rejected Credential is never sent again.
 		var last *mpp.Credential
 		var lastKey credentialKey
 		// sentPush is the last push credential (a Tempo hash or zone
@@ -345,11 +346,14 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if cause == nil {
 				cause = errors.New("mpp: tool result requires payment")
 			}
-			resend := last
-			if invalidPayload {
-				// The server rejected the Credential itself: sending it
-				// again cannot succeed, so a new one is created.
-				resend = nil
+			// As in mppx, a Credential the server rejected, such as with
+			// verification-failed, is not sent again: the Challenge gets a
+			// new one. Only a call that may not pay again resends it, and
+			// never after invalid-payload, which rejects the Credential
+			// itself.
+			var resend *mpp.Credential
+			if (sentPush != nil || expired) && !invalidPayload {
+				resend = last
 			}
 			paid, key, credential, unpayable, payErr := config.pay(ctx, session, params, data, resend, lastKey, cause, sentPush != nil || expired)
 			if payErr != nil && sentPush != nil {
