@@ -47,8 +47,7 @@ type OriginValidator interface {
 
 // ErrPaymentDeclined is returned, wrapped, when a payment is declined before
 // a Credential is created: by an OnChallengeFunc that returns an error of its
-// own, or by the MCP client's OnChallenge or OnPaymentRequired hook. Check it with
-// errors.Is.
+// own, or by the MCP client's OnChallenge hook. Check it with errors.Is.
 //
 // An OnChallengeFunc returns it (or an error wrapping it) to decline a
 // payment without failing the request: the HTTP Transport, Client and

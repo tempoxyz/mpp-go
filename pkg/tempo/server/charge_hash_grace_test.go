@@ -252,17 +252,14 @@ func TestHashCredentialGraceThroughMpp(t *testing.T) {
 	assert.Equal(t, hashGraceTxHash, result.Receipt.Reference)
 }
 
-// CredentialGrace replaces the deprecated ZoneCredentialGrace, which still
-// sets it; CredentialGrace wins when both are set.
-func TestCredentialGraceDeprecatedAlias(t *testing.T) {
+// Config.CredentialGrace sets the intent's grace and marks issued Challenges.
+func TestCredentialGraceConfig(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		config Config
 		want   time.Duration
 	}{
-		"new":     {config: Config{CredentialGrace: time.Minute}, want: time.Minute},
-		"old":     {config: Config{ZoneCredentialGrace: 2 * time.Minute}, want: 2 * time.Minute},
-		"both":    {config: Config{CredentialGrace: time.Minute, ZoneCredentialGrace: 2 * time.Minute}, want: time.Minute},
+		"set":     {config: Config{CredentialGrace: time.Minute}, want: time.Minute},
 		"default": {},
 	} {
 		s := newHashGraceSetup(t, tc.config)
@@ -272,11 +269,10 @@ func TestCredentialGraceDeprecatedAlias(t *testing.T) {
 	}
 }
 
-// A relay verifies credentials itself, so it can't honor the grace under
-// either name.
+// A relay verifies credentials itself, so it can't honor the grace.
 func TestCredentialGraceRejectedWithRelay(t *testing.T) {
 	t.Parallel()
-	for _, config := range []Config{{CredentialGrace: time.Minute}, {ZoneCredentialGrace: time.Minute}} {
+	for _, config := range []Config{{CredentialGrace: time.Minute}} {
 		config.Currencies = []string{testCurrency}
 		config.Recipient = testRecipient
 		config.ChainID = tempo.ChainIDModerato

@@ -40,7 +40,7 @@ func (m *testMethod) Name() string { return "test" }
 
 func (m *testMethod) Intents() map[string]server.Intent {
 	intent, err := server.NewIntent("charge", server.IntentHooks{
-		Verify: func(_ context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
+		Broadcast: func(_ context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
 			currency, _ := request["currency"].(string)
 			m.mu.Lock()
 			m.payments = append(m.payments, currency)
@@ -367,10 +367,9 @@ func TestApprovalHook(t *testing.T) {
 	var asked []string
 	c := mcpclient.Wrap(newClient(), mcpclient.Config{
 		Methods: []client.Method{payer},
-		//lint:ignore SA1019 the deprecated hook still runs
-		OnPaymentRequired: func(_ context.Context, challenge *mpp.Challenge) (bool, error) { //nolint:staticcheck // the deprecated hook still runs
+		OnChallenge: func(_ context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
 			asked = append(asked, challenge.ID)
-			return false, nil
+			return nil, mcpclient.ErrPaymentDeclined
 		},
 	})
 	session := connect(t, newServer(chargeHandler(newPayment(t, method))), c)
@@ -381,16 +380,14 @@ func TestApprovalHook(t *testing.T) {
 	assert.Empty(t, payer.credentials())
 
 	// A per-call nil hook pays without asking.
-	//lint:ignore SA1019 the deprecated hook still runs
-	ctx := mcpclient.WithOnPaymentRequired(context.Background(), nil) //nolint:staticcheck // the deprecated hook still runs
+	ctx := mcpclient.WithOnChallenge(context.Background(), nil)
 	_, err = callPremium(ctx, session, nil)
 	require.NoError(t, err)
 	assert.Len(t, asked, 1)
 
 	hookErr := errors.New("wallet locked")
-	//lint:ignore SA1019 the deprecated hook still runs
-	ctx = mcpclient.WithOnPaymentRequired(context.Background(), func(context.Context, *mpp.Challenge) (bool, error) { //nolint:staticcheck // the deprecated hook still runs
-		return false, hookErr
+	ctx = mcpclient.WithOnChallenge(context.Background(), func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		return nil, hookErr
 	})
 	_, err = callPremium(ctx, session, nil)
 	require.ErrorIs(t, err, hookErr)
@@ -479,7 +476,7 @@ type invalidPayloadMethod struct{ testMethod }
 
 func (m *invalidPayloadMethod) Intents() map[string]server.Intent {
 	intent, err := server.NewIntent("charge", server.IntentHooks{
-		Verify: func(_ context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
+		Broadcast: func(_ context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
 			if credential.Payload["token"] == "stale" {
 				return nil, mpp.ErrInvalidPayload("stale transaction")
 			}

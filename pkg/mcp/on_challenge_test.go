@@ -149,35 +149,6 @@ func TestOnChallengePerCallOverride(t *testing.T) {
 	assert.Len(t, payer.credentials(), 2)
 }
 
-func TestOnChallengeTakesPrecedenceOverOnPaymentRequired(t *testing.T) {
-	payer := &testClientMethod{token: "valid"}
-	approvals := 0
-	session, _ := onChallengeSession(t, mcpclient.Config{
-		Methods: []client.Method{payer},
-		OnChallenge: func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
-			return nil, nil
-		},
-		//lint:ignore SA1019 the deprecated hook still runs
-		OnPaymentRequired: func(context.Context, *mpp.Challenge) (bool, error) { //nolint:staticcheck // the deprecated hook still runs
-			approvals++
-			return false, nil
-		},
-	})
-	_, err := callPremium(context.Background(), session, nil)
-	require.NoError(t, err)
-	assert.Zero(t, approvals)
-
-	// A per-call approval hook overrides the configured OnChallenge.
-	//lint:ignore SA1019 the deprecated hook still runs
-	ctx := mcpclient.WithOnPaymentRequired(context.Background(), func(context.Context, *mpp.Challenge) (bool, error) { //nolint:staticcheck // the deprecated hook still runs
-		approvals++
-		return false, nil
-	})
-	_, err = callPremium(ctx, session, nil)
-	require.ErrorIs(t, err, mcpclient.ErrPaymentDeclined)
-	assert.Equal(t, 1, approvals)
-}
-
 func TestOnChallengeConvertsFromHTTPHook(t *testing.T) {
 	var hook client.OnChallengeFunc = func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
 		return nil, nil
@@ -293,9 +264,8 @@ func TestInnermostPerCallHookWins(t *testing.T) {
 	session, _ := onChallengeSession(t, mcpclient.Config{Methods: []client.Method{payer}})
 
 	ctx := mcpclient.WithOnChallenge(context.Background(), nil)
-	//lint:ignore SA1019 tests the deprecated per-call hook
-	ctx = mcpclient.WithOnPaymentRequired(ctx, func(context.Context, *mpp.Challenge) (bool, error) { //nolint:staticcheck // tests the deprecated per-call hook
-		return false, nil
+	ctx = mcpclient.WithOnChallenge(ctx, func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		return nil, mcpclient.ErrPaymentDeclined
 	})
 	_, err := callPremium(ctx, session, nil)
 	require.ErrorIs(t, err, mcpclient.ErrPaymentDeclined)

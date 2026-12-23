@@ -56,14 +56,6 @@ func (e *ReconciliationError) Unwrap() error {
 	return errors.Join(ErrPaymentReconciliationRequired, e.Cause)
 }
 
-// OnPaymentRequired approves a payment before a Credential is created for
-// challenge. Returning false declines it.
-//
-// Deprecated: Use OnChallenge, as mppx deprecated onPaymentRequired: return
-// an error wrapping ErrPaymentDeclined to decline, or (nil, nil) to pay. It
-// still runs, as an OnChallenge hook.
-type OnPaymentRequired func(ctx context.Context, challenge *mpp.Challenge) (bool, error)
-
 // OnChallenge is called before the selected Challenge is paid, as mppx's
 // McpClient.wrap onChallenge. It has the semantics and signature of
 // client.OnChallengeFunc, which the HTTP client takes with
@@ -108,12 +100,8 @@ type Config struct {
 	// Methods are the payment methods the client can pay with.
 	Methods []mppclient.Method
 	// OnChallenge, when set, runs before every payment and can supply the
-	// Credential or decline. It takes precedence over OnPaymentRequired.
+	// Credential or decline.
 	OnChallenge OnChallenge
-	// OnPaymentRequired, when set, approves every payment before it is made.
-	//
-	// Deprecated: Use OnChallenge. It still runs when OnChallenge is nil.
-	OnPaymentRequired OnPaymentRequired
 	// OrderChallenges, when set, filters and sorts payable Challenges.
 	OrderChallenges OrderChallenges
 	// ValidateTempoProofSession, when set, also authorizes the session for a
@@ -128,7 +116,7 @@ type Config struct {
 	// refused proofs. It cannot authorize a Streamable HTTP session whose
 	// client follows cross-origin redirects, which is always refused; compare the
 	// session pointer with sessions you connected yourself, never with a name
-	// or realm the peer sent. WithOnPaymentRequired does not bypass it, and the
+	// or realm the peer sent. WithOnChallenge does not bypass it, and the
 	// method's OriginValidator still runs with the session's origin.
 	ValidateTempoProofSession func(context.Context, *mcp.ClientSession, string) error
 	// PaymentPreferences ranks Challenges by "method/intent" q-values.
@@ -175,16 +163,6 @@ func Wrap(c *mcp.Client, config Config) *mcp.Client {
 	return c
 }
 
-// WithOnPaymentRequired returns a context whose tool calls use fn instead of
-// the configured hooks (Config.OnChallenge and Config.OnPaymentRequired). A
-// nil fn pays without asking. It replaces any per-call hook ctx already
-// carries, as WithOnChallenge does: the innermost override wins.
-//
-// Deprecated: Use WithOnChallenge.
-func WithOnPaymentRequired(ctx context.Context, fn OnPaymentRequired) context.Context {
-	return context.WithValue(ctx, onChallengeKey{}, onChallengeOverride{fn: fromApproval(fn)})
-}
-
 type onChallengeKey struct{}
 
 type onChallengeOverride struct {
@@ -192,52 +170,21 @@ type onChallengeOverride struct {
 }
 
 // WithOnChallenge returns a context whose tool calls use fn instead of the
-// configured hooks (Config.OnChallenge and Config.OnPaymentRequired), as
-// mppx's per-call onChallenge option. A nil fn pays without asking, as mppx's
-// null. It replaces any per-call hook ctx already carries, including one set
-// with WithOnPaymentRequired.
+// configured Config.OnChallenge, as mppx's per-call onChallenge option. A nil
+// fn pays without asking, as mppx's null. It replaces any per-call hook ctx
+// already carries: the innermost override wins.
 func WithOnChallenge(ctx context.Context, fn OnChallenge) context.Context {
 	return context.WithValue(ctx, onChallengeKey{}, onChallengeOverride{fn: fn})
 }
 
-// onChallenge returns the hook a tool call runs, the first one set of: the
-// call's innermost WithOnChallenge or WithOnPaymentRequired,
-// Config.OnChallenge and Config.OnPaymentRequired, as in mppx. A deprecated
-// approval hook runs as an OnChallenge hook.
+// onChallenge returns the hook a tool call runs: the call's innermost
+// WithOnChallenge, else Config.OnChallenge, as in mppx.
 func (config *Config) onChallenge(ctx context.Context) OnChallenge {
 	if override, ok := ctx.Value(onChallengeKey{}).(onChallengeOverride); ok {
 		return override.fn
 	}
-	if config.OnChallenge != nil {
-		return config.OnChallenge
-	}
-	return fromApproval(config.OnPaymentRequired)
+	return config.OnChallenge
 }
-
-// fromApproval runs a deprecated approval hook as an OnChallenge hook: its
-// errors are returned as they are, and false declines.
-func fromApproval(approve OnPaymentRequired) OnChallenge {
-	if approve == nil {
-		return nil
-	}
-	return func(ctx context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
-		approved, err := approve(ctx, challenge)
-		if err != nil {
-			return nil, approvalError{err: err}
-		}
-		if !approved {
-			return nil, ErrPaymentDeclined
-		}
-		return nil, nil
-	}
-}
-
-// approvalError is an error a deprecated approval hook returned, which the
-// tool call returns unchanged, as before OnChallenge.
-type approvalError struct{ err error }
-
-func (e approvalError) Error() string { return e.err.Error() }
-func (e approvalError) Unwrap() error { return e.err }
 
 func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -588,10 +535,7 @@ func createCredential(ctx context.Context, hook OnChallenge, selected mppclient.
 		mu.Lock()
 		created, createdErr := created, createdErr
 		mu.Unlock()
-		var approval approvalError
 		switch {
-		case errors.As(err, &approval):
-			return nil, approval.err
 		case created && createdErr != nil && err == createdErr: //nolint:errorlint // identity: the hook returned the method's error unchanged
 			// A payment-method failure the hook forwarded unchanged. A hook
 			// error that only wraps it may add a decline or a payment-required

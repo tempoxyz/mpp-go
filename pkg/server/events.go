@@ -20,7 +20,7 @@ func init() {
 }
 
 // Events are hooks a handler calls as payments progress, like mppx's
-// onChallengeCreated, onPaymentSuccess and onPaymentFailed. Every hook is
+// challenge.created, payment.success and payment.failed events. Every hook is
 // optional and runs synchronously on the request's goroutine, so keep it
 // fast and do not block in it. Hooks observe the flow; they cannot change
 // its outcome: a hook that panics is recovered and the panic is ignored, so

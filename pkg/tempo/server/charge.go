@@ -135,10 +135,6 @@ type IntentConfig struct {
 	// Replay keys outlast it: they are kept forever, or with ExpireReplayKeys
 	// until ten minutes after the longest grace (MaxCredentialGrace) ends.
 	CredentialGrace time.Duration
-	// ZoneCredentialGrace sets CredentialGrace when CredentialGrace is zero.
-	//
-	// Deprecated: Use CredentialGrace, which also covers hash credentials.
-	ZoneCredentialGrace time.Duration
 	// PrepareBroadcast receives a transaction credential's exact final
 	// serialized bytes before broadcast (the co-signed envelope for a
 	// sponsored transaction), for example to persist a broadcast fence, as
@@ -163,20 +159,6 @@ type IntentConfig struct {
 // how long after a challenge's expiry a Zone client stops resuming its
 // withdrawal.
 const MaxCredentialGrace = zone.RedemptionGrace
-
-// MaxZoneCredentialGrace is MaxCredentialGrace.
-//
-// Deprecated: Use MaxCredentialGrace.
-const MaxZoneCredentialGrace = MaxCredentialGrace
-
-// resolveCredentialGrace returns the configured credential grace:
-// credentialGrace when set, else the deprecated zoneCredentialGrace.
-func resolveCredentialGrace(credentialGrace, zoneCredentialGrace time.Duration) time.Duration {
-	if credentialGrace != 0 {
-		return credentialGrace
-	}
-	return zoneCredentialGrace
-}
 
 // Intent verifies Tempo charge Credentials and returns Receipts.
 type Intent struct {
@@ -323,7 +305,7 @@ func newIntent(config IntentConfig) (*Intent, error) {
 		}
 		feePayerSigner = resolved
 	}
-	credentialGrace := resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace)
+	credentialGrace := config.CredentialGrace
 	if credentialGrace < 0 || credentialGrace > MaxCredentialGrace {
 		return nil, fmt.Errorf("tempo server: CredentialGrace must be between 0 and %s", MaxCredentialGrace)
 	}

@@ -279,8 +279,7 @@ receipt, err := payment.BroadcastCredential(ctx, credential)
 
 `ValidateCredential` requires a `server.ValidatingIntent` and must not consume
 replay state, sign fee-payer transactions, or broadcast.
-`BroadcastCredential` re-validates before settlement. `VerifyCredential`
-remains an alias for the mutating broadcast path, and legacy intents that only
+`BroadcastCredential` re-validates before settlement. Intents that only
 implement `Verify` continue to work for paid routes and broadcasts.
 
 The built-in Tempo charge intent implements the split lifecycle locally. Tempo

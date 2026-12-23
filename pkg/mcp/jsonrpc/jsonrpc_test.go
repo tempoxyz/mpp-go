@@ -28,7 +28,7 @@ func (m *testMethod) Name() string { return "test" }
 
 func (m *testMethod) Intents() map[string]server.Intent {
 	intent, err := server.NewIntent("charge", server.IntentHooks{
-		Verify: func(_ context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
+		Broadcast: func(_ context.Context, credential *mpp.Credential, request map[string]any) (*mpp.Receipt, error) {
 			currency, _ := request["currency"].(string)
 			m.mu.Lock()
 			m.payments = append(m.payments, currency)

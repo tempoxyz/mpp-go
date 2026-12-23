@@ -24,7 +24,7 @@ func (nilPayloadMethod) CreateCredential(_ context.Context, challenge *mpp.Chall
 }
 
 func TestTransportReportsUnformattableCredentialLocally(t *testing.T) {
-	intent, err := server.NewIntent("charge", server.IntentHooks{Verify: func(context.Context, *mpp.Credential, map[string]any) (*mpp.Receipt, error) {
+	intent, err := server.NewIntent("charge", server.IntentHooks{Broadcast: func(context.Context, *mpp.Credential, map[string]any) (*mpp.Receipt, error) {
 		t.Fatal("no credential should reach the server")
 		return nil, nil
 	}})

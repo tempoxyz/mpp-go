@@ -40,7 +40,7 @@ func TestTransportRegeneratesInvalidPayloadWithFixedExpiry(t *testing.T) {
 		for _, alwaysReject := range []bool{false, true} {
 			t.Run(fmt.Sprintf("requiresAuth=%t/alwaysReject=%t", requiresAuth, alwaysReject), func(t *testing.T) {
 				var ids, proofs []string
-				intent, err := server.NewIntent("charge", server.IntentHooks{Verify: func(_ context.Context, cred *mpp.Credential, _ map[string]any) (*mpp.Receipt, error) {
+				intent, err := server.NewIntent("charge", server.IntentHooks{Broadcast: func(_ context.Context, cred *mpp.Credential, _ map[string]any) (*mpp.Receipt, error) {
 					ids = append(ids, cred.Challenge.ID)
 					proofs = append(proofs, cred.Payload["proof"].(string))
 					if alwaysReject || cred.Payload["proof"] == "1" {
@@ -129,7 +129,7 @@ func TestTransportReofferedChallengeGetsNewCredential(t *testing.T) {
 // again: the Challenge offered again gets a new one.
 func TestTransportSignsNewCredentialAfterVerificationFailure(t *testing.T) {
 	attempts := 0
-	intent, err := server.NewIntent("charge", server.IntentHooks{Verify: func(_ context.Context, _ *mpp.Credential, _ map[string]any) (*mpp.Receipt, error) {
+	intent, err := server.NewIntent("charge", server.IntentHooks{Broadcast: func(_ context.Context, _ *mpp.Credential, _ map[string]any) (*mpp.Receipt, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, mpp.ErrVerificationFailed("receipt not visible")
