@@ -19,4 +19,10 @@
 // of charging again, for as long as Stripe keeps the key (at least 24
 // hours). Keep Challenge expiries shorter than that; the default is 5
 // minutes.
+//
+// Config.Store records each Credential's charge. A charge whose outcome is
+// unknown (no response from Stripe, a Stripe 5xx, or a PaymentIntent still
+// processing) is answered with payment-outcome-unknown and Retry-After, and
+// the same Credential sent again recovers Stripe's result and pays for its
+// request once. Share one Store across server instances.
 package chargeserver
