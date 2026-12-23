@@ -111,6 +111,30 @@ func TestStoreTryClaimSetsPXAT(t *testing.T) {
 	assert.InDelta(t, time.Hour.Seconds(), server.TTL("lapsed").Seconds(), 2)
 }
 
+func TestStoreLapsedMarkerReadsAsMissing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, server := newTestStore(t)
+	// miniredis drops keys only on FastForward, so Redis still holds the
+	// marker after its own expires, as it does until the end of the EXAT
+	// second.
+	claimed, err := store.TryClaim(ctx, st, "k", time.Now().Add(20*time.Millisecond))
+	require.NoError(t, err)
+	require.True(t, claimed)
+	time.Sleep(30 * time.Millisecond)
+	require.True(t, server.Exists("k"))
+
+	_, ok, err := st.Get(ctx, "k")
+	require.NoError(t, err)
+	assert.False(t, ok, "Get reports a lapsed marker as missing")
+	present := true
+	require.NoError(t, update(ctx, st, "k", func(_ string, ok bool) (store.Change, error) {
+		present = ok
+		return store.Change{}, nil
+	}))
+	assert.False(t, present, "Update reports a lapsed marker as missing")
+}
+
 func TestStoreUpdateExpiry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

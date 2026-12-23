@@ -1,6 +1,8 @@
 package client
 
 import (
+	"errors"
+	"net/http"
 	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -29,7 +31,10 @@ func SelectChallengeCandidates(
 	methods []Method,
 	preferences PaymentPreferences,
 ) ([]ChallengeCandidate, error) {
-	t := newTransport(methods, nil, &transportConfig{paymentPreferences: clonePaymentPreferences(preferences)})
+	// The Transport only ranks offers and sends nothing: an inner that never
+	// sends keeps an http.DefaultTransport that is itself a payment Transport
+	// from being refused as nested.
+	t := newTransport(methods, noRoundTrip{}, &transportConfig{paymentPreferences: clonePaymentPreferences(preferences)})
 	if t.configErr != nil {
 		return nil, t.configErr
 	}
@@ -46,4 +51,12 @@ func SelectChallengeCandidates(
 		}
 	}
 	return candidates, nil
+}
+
+// noRoundTrip is the inner RoundTripper of a Transport that sends nothing.
+type noRoundTrip struct{}
+
+func (noRoundTrip) RoundTrip(req *http.Request) (*http.Response, error) {
+	closeRequestBody(req)
+	return nil, errors.New("mpp: this Transport does not send requests")
 }

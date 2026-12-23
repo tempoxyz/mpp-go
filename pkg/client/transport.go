@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/bodydigest"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
 	"github.com/tempoxyz/mpp-go/pkg/internal/tempoproof"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -133,6 +135,9 @@ func newTransport(methods []Method, inner http.RoundTripper, config *transportCo
 	if err == nil {
 		err = config.spending.validate()
 	}
+	if _, nested := inner.(*Transport); nested && err == nil {
+		err = errNestedTransport
+	}
 	maxRetries := defaultMaxPaymentRetries
 	if config.maxRetries != nil {
 		maxRetries = *config.maxRetries
@@ -197,7 +202,12 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		closeRequestBody(req)
 		return nil, t.configErr
 	}
+	if enclosedBy(req) {
+		closeRequestBody(req)
+		return nil, errNestedTransport
+	}
 
+	req = withoutEnclosingMark(req)
 	req, final := withFinalPayments(req)
 	baseRequest, preferences := t.prepareRequest(req)
 	request := baseRequest
@@ -205,6 +215,9 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	// Credential the last request carried, which is the only one a later
 	// round may send again, as in mppx's client Fetch.
 	var sentCredential credentialKey
+	// digest is the request body's digest, read once for every offer of
+	// every round that binds one.
+	var digest requestDigest
 	// A credential the caller set on the request is sent with the first
 	// round, so its outcome is as unknown as one the Transport created.
 	// A Payment credential the caller set in Authorization or
@@ -226,11 +239,12 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		sentCredential = newCredentialKey(sentCred.Challenge)
 	}
 	// A 402 returned after this Transport sent its own Credential is the
-	// answer to that Credential: a Transport this one is stacked inside never
-	// saw it, so the 402 is marked for it not to pay a new Challenge. A
-	// Credential that came with the request belongs to the caller (or to an
-	// outer Transport), which handles its own answer, so its 402 is not
-	// marked.
+	// answer to that Credential. A Transport this one is nested in (through
+	// a wrapper that changes the request's target, which enclosedBy does not
+	// refuse) never saw it, so the 402 is marked for it not to pay a new
+	// Challenge. A Credential that came with the request belongs to the
+	// caller (or to an outer Transport), which handles its own answer, so its
+	// 402 is not marked.
 	defer func() {
 		if err == nil && sent && !callerPaid && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
 			final.mark(resp)
@@ -238,7 +252,19 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	}()
 
 	for retries := 0; ; retries++ {
-		resp, err = t.inner.RoundTrip(request)
+		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, enclosingTarget(request)))
+		resp, err = t.inner.RoundTrip(marked)
+		if resp != nil && resp.Request != nil {
+			// Hand callers the request without the mark, so one they send
+			// again, or derive a request from, is not refused as nested. A
+			// Response.Request the inner RoundTripper set to another request,
+			// such as a copy of the marked one, is kept without the mark.
+			if resp.Request == marked {
+				resp.Request = request
+			} else {
+				resp.Request = withoutEnclosingMark(resp.Request)
+			}
+		}
 		if err != nil {
 			if sent {
 				// The server may have settled the payment before the
@@ -262,7 +288,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			return resp, nil
 		}
 		if final.marked(resp) {
-			// A Transport stacked inside this one already sent a Credential
+			// A Transport nested inside this one already sent a Credential
 			// for this request, and this 402 answers it: paying a new
 			// Challenge could pay twice.
 			return resp, nil
@@ -382,10 +408,18 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 					drainAndClose(resp.Body)
 					return nil, fmt.Errorf("mpp: cloning request for retry: %w", errBodyNotReplayable)
 				}
+				// A Challenge that binds another body's digest was issued
+				// for another request: it is refused like an offer from
+				// another origin, before any approval or Credential.
+				if err := digest.check(baseRequest, candidate.challenge); err != nil {
+					rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
+					continue
+				}
 				// Spending options refuse before any Credential is created,
 				// so nothing is signed or paid (mppx's maxPayment and
-				// authorize). A refused offer is skipped like one from
-				// another origin, so a later offer within the limits is paid.
+				// authorize). They decide whether the selected offer is
+				// paid, not which offer is selected: as in mppx, a refusal
+				// fails the request instead of paying a later offer.
 				// A resumed payment's approval is deferred to the method,
 				// which runs it only if it pays anew, and so is that of a
 				// payment that may add a fee, which the method runs with the
@@ -394,7 +428,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				deferred, err := t.spending.approve(baseRequest.Context(), candidate.method, candidate.challenge)
 				if err != nil {
 					rejected = append(rejected, ChallengeRejection{Challenge: candidate.challenge, Err: err})
-					continue
+					break
 				}
 				authorize = deferred
 			}
@@ -1155,6 +1189,66 @@ func (t *Transport) cloneRequest(req *http.Request) (*http.Request, error) {
 
 var errBodyNotReplayable = errors.New("request body was consumed and GetBody is not set; cannot retry")
 
+// errChallengeDigestMismatch refuses a Challenge whose digest is not the
+// SHA-256 digest of the request body the Transport would pay for.
+var errChallengeDigestMismatch = errors.New("mpp: challenge digest does not match the request body")
+
+// requestDigest checks offers' body digests against a request's body, which
+// it reads and hashes at most once.
+type requestDigest struct {
+	done  bool
+	value string
+	err   error
+}
+
+// check refuses challenge when it binds a body digest that is not the digest
+// of req's body, read through GetBody so req is unchanged. A request whose
+// body cannot be read again is not checked: cloneRequest refuses to retry it
+// before any Credential is created.
+func (d *requestDigest) check(req *http.Request, challenge *mpp.Challenge) error {
+	if challenge.Digest == "" || !replayable(req) {
+		return nil
+	}
+	if !d.done {
+		d.value, d.err = bodyDigest(req)
+		d.done = true
+	}
+	if d.err != nil {
+		return d.err
+	}
+	if bodydigest.Normalize(challenge.Digest) != d.value {
+		return errChallengeDigestMismatch
+	}
+	return nil
+}
+
+// bodyDigest returns the SHA-256 digest of req's body, without colons, read
+// through GetBody. The read stops when req's context ends: the body is
+// closed, so a stalled reader does not hold RoundTrip past its deadline. The
+// body is closed exactly once, whether the context or the finished read
+// closes it.
+func bodyDigest(req *http.Request) (string, error) {
+	hash := sha256.New()
+	if req.Body != nil && req.Body != http.NoBody {
+		body, err := req.GetBody()
+		if err != nil {
+			return "", fmt.Errorf("mpp: reading request body to check challenge digest: %w", err)
+		}
+		closeBody := sync.OnceFunc(func() { _ = body.Close() })
+		stop := context.AfterFunc(req.Context(), closeBody)
+		_, err = io.Copy(hash, body)
+		stop()
+		closeBody()
+		if ctxErr := req.Context().Err(); ctxErr != nil {
+			return "", fmt.Errorf("mpp: reading request body to check challenge digest: %w", ctxErr)
+		}
+		if err != nil {
+			return "", fmt.Errorf("mpp: reading request body to check challenge digest: %w", err)
+		}
+	}
+	return "sha-256=" + base64.StdEncoding.EncodeToString(hash.Sum(nil)), nil
+}
+
 // replayable reports whether cloneRequest can copy req's body for a retry.
 func replayable(req *http.Request) bool {
 	return req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
@@ -1186,11 +1280,60 @@ func (t *Transport) parseChallenges(header http.Header) ([]mpp.Challenge, []erro
 	return challenges, errs
 }
 
+// enclosingTransportContextKey marks the context of a request a Transport
+// sends through its inner RoundTripper with that request's target
+// (enclosingTarget). The contexts hooks and methods receive do not carry it,
+// so a request they send is not nested.
+type enclosingTransportContextKey struct{}
+
+// enclosingTarget is the method, origin and path of a request a Transport
+// sent through its inner RoundTripper. A wrapper may add a query or headers
+// to that request on its way down, so only these are compared.
+func enclosingTarget(req *http.Request) string {
+	if req.URL == nil {
+		return ""
+	}
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	return method + " " + requestOrigin(req.URL) + req.URL.EscapedPath()
+}
+
+// enclosedBy reports whether req is a request an enclosing Transport sent:
+// its context carries the mark of an enclosing Transport for req's own
+// target. A request for another target (another method, origin or path)
+// that code below that Transport
+// builds from the same context, such as a handler called in process that
+// pays an upstream API, is a separate request and is not refused.
+func enclosedBy(req *http.Request) bool {
+	target, ok := req.Context().Value(enclosingTransportContextKey{}).(string)
+	return ok && target == enclosingTarget(req)
+}
+
+// withoutEnclosingMark returns req without the mark of an enclosing
+// Transport, so the contexts this Transport gives its hooks and methods, and
+// the response's request, do not carry it: a request they send is their own,
+// not a nested one.
+func withoutEnclosingMark(req *http.Request) *http.Request {
+	if req.Context().Value(enclosingTransportContextKey{}) == nil {
+		return req
+	}
+	return req.WithContext(context.WithValue(req.Context(), enclosingTransportContextKey{}, nil))
+}
+
+// errNestedTransport is returned by a Transport whose inner RoundTripper is,
+// or reaches, another payment Transport. The inner Transport would pay a 402
+// with its own methods, spending options and hooks before the outer one saw
+// it, so neither pays.
+var errNestedTransport = errors.New("mpp: a payment Transport cannot send through another payment Transport")
+
 type finalPaymentsContextKey struct{}
 
-// finalPayments is shared, through the request context, by stacked
-// Transports: it records the 402 responses that answer a Credential an inner
-// Transport sent, which an outer Transport returns without paying.
+// finalPayments is shared, through the request context, by nested
+// Transports that enclosedBy does not refuse: it records the 402 responses
+// that answer a Credential an inner Transport sent, which an outer Transport
+// returns without paying.
 type finalPayments struct {
 	mu        sync.Mutex
 	responses map[*http.Response]struct{}
@@ -1309,10 +1452,11 @@ func (t *Transport) validatePaymentOrigin(req *http.Request, candidate challenge
 	return nil
 }
 
-// ChallengesRejectedError is returned when the client refused every
-// Challenge a configured Method could pay, before creating any Credential:
-// the spending options (WithMaxPayment, WithAuthorize) or the origin checks
-// refused each one. Its message names each refused Challenge and why, as
+// ChallengesRejectedError is returned when the client pays no Challenge a
+// configured Method could pay, before creating any Credential: the origin
+// checks refused each one, or the spending options (WithMaxPayment,
+// WithAuthorize) refused the one selected. Its message names each refused
+// Challenge and why, as
 // pympp's NoMethodFoundError does. It unwraps to each refusal, so errors.Is
 // and errors.As still find ErrPaymentLimitExceeded and
 // *PaymentLimitExceededError.

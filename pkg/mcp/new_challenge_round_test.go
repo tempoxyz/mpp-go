@@ -866,3 +866,49 @@ func TestMCPNewChallengeRound_NonPaymentRequiredIsFinal(t *testing.T) {
 		})
 	}
 }
+
+// A payment-outcome-unknown answer to a sent Credential does not say whether
+// it settled: no fresh Challenge is paid and the Credential is not sent
+// again. The call ends with a ReconciliationError holding the sent
+// Credential, as the HTTP Transport returns a PaymentOutcomeUnknownError.
+func TestMCPNewChallengeRound_OutcomeUnknownCredentialIsNotReplaced(t *testing.T) {
+	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	for name, offers := range map[string][]*mpp.Challenge{
+		"fresh only":            {fresh},
+		"fresh before the same": {fresh, charge},
+		"the same":              {charge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &roundServer{}
+			payer := &roundPayer{}
+			srv := server.serve(func(_ int, challengeID string) error {
+				switch challengeID {
+				case "":
+					return paymentRequiredError(t, "", charge)
+				case charge.ID:
+					return paymentError(t, mpp.MCPPaymentRequiredCode, 402, string(mpp.ErrorTypePaymentOutcomeUnknown), offers...)
+				}
+				t.Error("paid a fresh Challenge after an unknown outcome")
+				return nil
+			})
+			var approved []string
+			config := roundConfig(payer)
+			config.OnChallenge = func(_ context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+				approved = append(approved, challenge.ID)
+				return nil, nil
+			}
+			session := connect(t, srv, mcpclient.Wrap(newClient(), config))
+
+			_, err := callPremium(context.Background(), session, nil)
+			require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+			var reconciliation *mcpclient.ReconciliationError
+			require.ErrorAs(t, err, &reconciliation)
+			assert.Equal(t, charge.ID, reconciliation.Credential.Challenge.ID, "the sent Credential is the one to reconcile")
+			_, data := paymentData(t, err)
+			assert.Equal(t, string(mpp.ErrorTypePaymentOutcomeUnknown), data.Problem["type"], "the server's answer is kept")
+			assert.Equal(t, []string{charge.ID}, payer.paidIDs(), "exactly one payment")
+			assert.Equal(t, []string{charge.ID}, approved, "the fresh Challenge is not offered for approval")
+			assert.Len(t, server.received(), 2)
+		})
+	}
+}

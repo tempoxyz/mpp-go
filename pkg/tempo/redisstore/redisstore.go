@@ -46,8 +46,9 @@ func New(client redis.Cmdable) *Store {
 
 // Get loads a value, mppx's get on Store.redis: an "mppx:expiring" record
 // (written by a Put with a TTL, here or by mppx) reads as its value, and as
-// missing once it has expired; any other value, including one written before
-// records existed, reads as stored.
+// missing once it has expired; a store.ReplayMarker reads as missing once its
+// expires has passed; any other value, including one written before records
+// existed, reads as stored.
 func (s *Store) Get(ctx context.Context, key string) (string, bool, error) {
 	stored, err := s.client.Get(ctx, key).Result()
 	if errors.Is(err, redis.Nil) {
@@ -56,8 +57,22 @@ func (s *Store) Get(ctx context.Context, key string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	value, ok := expiring.Unwrap(stored, time.Now())
+	value, ok := unwrap(stored, time.Now())
 	return value, ok, nil
+}
+
+// unwrap reads a stored value as Get returns it. A ReplayMarker whose
+// expires has passed is missing, as in MemoryStore and sqlstore: TryClaim's
+// EXAT deadline is rounded up to the second, so Redis may still hold it.
+func unwrap(stored string, now time.Time) (string, bool) {
+	value, ok := expiring.Unwrap(stored, now)
+	if !ok {
+		return "", false
+	}
+	if expiresAt, isMarker := store.MarkerExpiry(value); isMarker && !expiresAt.After(now) {
+		return "", false
+	}
+	return value, true
 }
 
 // Put stores a value, replacing any existing entry and its expiry, mppx's
@@ -208,7 +223,8 @@ var readPrimary = redis.NewScript(`return redis.call('GET', KEYS[1])`)
 
 // Update atomically applies the Change fn computes from key's current value
 // and returns its Result, mppx's AtomicStore.update. fn sees values as Get
-// returns them (an expired "mppx:expiring" record is missing). It reads key with a
+// returns them (an expired "mppx:expiring" record or a lapsed
+// store.ReplayMarker is missing). It reads key with a
 // one-line GET script and commits with a Lua compare-and-swap, so both run on
 // the key's primary, on one Redis node or a cluster (one key per script).
 // When another writer changed key in between, it calls fn again on the new
@@ -236,7 +252,7 @@ func (s *Store) update(ctx context.Context, key, at string, fn store.UpdateFunc)
 			if err != nil || !found {
 				return "", false, err
 			}
-			value, ok := expiring.Unwrap(raw, time.Now())
+			value, ok := unwrap(raw, time.Now())
 			return value, ok, nil
 		},
 		func(ctx context.Context, _ string, _ bool, change store.Change) (bool, error) {

@@ -53,9 +53,10 @@ func chargeRequest(amount, currency string, chainID int64) map[string]any {
 	}
 }
 
-// When the spending limits refuse every offer, the error names each refused
-// Challenge and why, as pympp's NoMethodFoundError does.
-func TestTransportNamesEveryRejectedChallenge(t *testing.T) {
+// When the spending limits refuse the selected offer, the error names the
+// refused Challenge and why, as pympp's NoMethodFoundError does, and later
+// offers are not considered.
+func TestTransportNamesRejectedChallenge(t *testing.T) {
 	err := rejectionResponse(t,
 		[]map[string]any{
 			chargeRequest("10000", rejectionPathUSD, 42431),
@@ -66,9 +67,7 @@ func TestTransportNamesEveryRejectedChallenge(t *testing.T) {
 	)
 	require.Error(t, err)
 	assert.Equal(t, "mpp: no offered challenge could be paid. Rejected: "+
-		"tempo.charge: currency "+rejectionPathUSD+" on eip155:42431 is not one of the client's currencies: "+rejectionOUSD+" on eip155:42431; "+
-		"tempo.charge: currency "+rejectionOUSD+" on eip155:4217 is not one of the client's currencies: "+rejectionOUSD+" on eip155:42431; "+
-		"tempo.charge: amount 2000000 base units of "+rejectionOUSD+" on eip155:42431 exceeds the client's limit of 1000000 base units",
+		"tempo.charge: currency "+rejectionPathUSD+" on eip155:42431 is not one of the client's currencies: "+rejectionOUSD+" on eip155:42431",
 		err.Error())
 	assert.ErrorIs(t, err, ErrPaymentLimitExceeded)
 	var limitErr *PaymentLimitExceededError
@@ -76,12 +75,12 @@ func TestTransportNamesEveryRejectedChallenge(t *testing.T) {
 	assert.Equal(t, "asset", limitErr.Reason)
 	var rejected *ChallengesRejectedError
 	require.ErrorAs(t, err, &rejected)
-	require.Len(t, rejected.Rejections, 3)
+	require.Len(t, rejected.Rejections, 1)
 	assert.Equal(t, rejectionPathUSD, rejected.Rejections[0].Challenge.Request["currency"])
 }
 
-// With many limits and many refused offers, each refusal lists only the
-// first few accepted assets, so the message stays bounded.
+// With many limits and many offers, the refusal lists only the first few
+// accepted assets and only the selected offer, so the message stays bounded.
 func TestTransportRejectionCapsAcceptedAssets(t *testing.T) {
 	limits := make([]AssetLimit, 0, 1000)
 	for i := range 1000 {
@@ -96,14 +95,14 @@ func TestTransportRejectionCapsAcceptedAssets(t *testing.T) {
 	require.Error(t, err)
 	var rejected *ChallengesRejectedError
 	require.ErrorAs(t, err, &rejected)
-	require.Len(t, rejected.Rejections, 50)
+	require.Len(t, rejected.Rejections, 1)
 	want := "currency " + rejectionPathUSD + " on eip155:4217 is not one of the client's currencies: " +
 		"0x0000000000000000000000000000000000000000 on eip155:42431, 0x0000000000000000000000000000000000000001 on eip155:42431, " +
 		"0x0000000000000000000000000000000000000002 on eip155:42431 and 997 more"
 	for _, r := range rejected.Rejections {
 		assert.Equal(t, want, rejectionReason(r.Err))
 	}
-	assert.Less(t, len(err.Error()), 50*400)
+	assert.Less(t, len(err.Error()), 400)
 }
 
 // A fee the payment adds is named apart from the Challenge's amount.

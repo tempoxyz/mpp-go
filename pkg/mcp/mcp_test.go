@@ -552,6 +552,12 @@ func TestUnknownSettlementStopsAutomaticMCPPayment(t *testing.T) {
 			session := connect(t, newServer(chargeHandler(newPayment(t, method))), c)
 			result, err := callPremium(context.Background(), session, nil)
 			require.Nil(t, result)
+			// The server's answer offers no Challenge: the sent Credential
+			// is still the one to reconcile.
+			require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+			var reconciliation *mcpclient.ReconciliationError
+			require.ErrorAs(t, err, &reconciliation)
+			assert.Equal(t, "valid", reconciliation.Credential.Payload["token"])
 			_, data := paymentData(t, err)
 			assert.Equal(t, status, data.HTTPStatus)
 			assert.Empty(t, data.Challenges)
