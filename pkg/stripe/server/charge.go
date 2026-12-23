@@ -398,10 +398,16 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 					release()
 				}
 				return nil, chargeFailure(challenge.ID, chargeErr)
+			case owner != "" && chargeErr.Stripe.Replayed && chargeErr.Outcome == OutcomeNotCharged:
+				// Stripe replayed its refusal of an earlier request with this
+				// Credential, such as a decline: nothing was charged, so the
+				// refusal is the answer.
+				release()
+				return nil, chargeFailure(challenge.ID, chargeErr)
 			case owner != "" && chargeErr.Stripe.Replayed:
-				// An error Stripe replayed answered an earlier request that
-				// this server did not leave pending: the Credential is being
-				// used again.
+				// Any other error Stripe replayed answered an earlier request
+				// that this server did not leave pending: the Credential is
+				// being used again.
 				release()
 				return nil, mpp.ErrCredentialReplayed("Payment has already been processed")
 			case owner != "" && idempotencyConflict(chargeErr.Stripe):
@@ -410,6 +416,13 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 				// Stripe, so this one made no charge of its own.
 				release()
 				return nil, mpp.ErrCredentialReplayed("Payment is already being processed")
+			case owner == "" && idempotencyMismatch(chargeErr.Stripe):
+				// Recovering: Stripe refused the create because its parameters
+				// differ from the earlier request's (such as PaymentIntent
+				// options resolved again), so sending the Credential again
+				// gets the same answer. The charge stays pending, and the
+				// answer has no Retry-After.
+				return nil, chargeFailure(challenge.ID, chargeErr)
 			case chargeErr.Outcome == OutcomeUnknown:
 				return nil, pending(chargeErr)
 			case owner != "":
@@ -787,6 +800,16 @@ func idempotencyConflict(details ChargeErrorDetails) bool {
 		(details.StatusCode == http.StatusConflict ||
 			details.Type == "idempotency_error" ||
 			details.Code == "idempotency_key_in_use")
+}
+
+// idempotencyMismatch reports whether Stripe refused a request because its
+// parameters differ from the earlier request with the same idempotency key:
+// a 400 idempotency_error, as opposed to a request still in flight (a 409 or
+// idempotency_key_in_use).
+func idempotencyMismatch(details ChargeErrorDetails) bool {
+	return details.StatusCode == http.StatusBadRequest &&
+		details.Type == "idempotency_error" &&
+		details.Code != "idempotency_key_in_use"
 }
 
 // validHeaderValue reports whether net/http sends value in a header: no

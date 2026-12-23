@@ -405,10 +405,11 @@ func TestChargeRejectsStripeIdempotencyConflict(t *testing.T) {
 	}
 }
 
-func TestChargeRejectsReplayedRefusal(t *testing.T) {
+func TestChargeReportsReplayedRefusal(t *testing.T) {
 	t.Parallel()
-	// Stripe replays the stored refusal of an earlier request this server did
-	// not leave pending: the Credential is being used again, as in mppx.
+	// Stripe replays the first request's stored refusal for a resent
+	// Credential: the payer still sees why it was refused, and nothing reads
+	// as a settled payment.
 	stripeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Idempotent-Replayed", "true")
 		w.Header().Set("Content-Type", "application/json")
@@ -427,8 +428,9 @@ func TestChargeRejectsReplayedRefusal(t *testing.T) {
 	payments := newServer(t, method, realm, hmacSecret)
 	_, _, err = pay(t, payments, server.ChargeParams{Amount: "1.00"}, "spt_123")
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
-	assert.Contains(t, err.Error(), "Payment has already been processed")
+	assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
+	assert.False(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+	assert.NotContains(t, err.Error(), "already been processed")
 }
 
 func TestChargeBindsCredentialExternalID(t *testing.T) {

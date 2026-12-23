@@ -817,6 +817,50 @@ func TestChargeKeepsPendingOnIdempotencyConflictWhenRecovering(t *testing.T) {
 	requireReceipt(t, result, err)
 }
 
+func TestChargeAnswersIdempotencyMismatchWhenRecoveringWithoutRetryAfter(t *testing.T) {
+	t.Parallel()
+	fake := newScriptedStripe(t)
+	payments := recoveryServer(t, fake, nil)
+	params := server.ChargeParams{Amount: "1.00"}
+	header, _ := credentialFor(t, payments, params, "spt_123")
+	// The retry's parameters differ from the first create's, so Stripe
+	// refuses it and would refuse every retry the same way.
+	fake.script(
+		reply{drop: true},
+		reply{status: http.StatusBadRequest, body: `{"error":{"type":"idempotency_error","message":"Keys for idempotent requests can only be used with the same parameters they were first used with."}}`},
+		succeeded(true),
+	)
+	_, err := submit(payments, params, header)
+	assert.Equal(t, int64(2), requireUnknown(t, err), "Retry-After")
+	_, err = submit(payments, params, header)
+	assert.Equal(t, int64(-1), requireUnknown(t, err), "no Retry-After")
+	// The charge stays pending, so a retry Stripe answers recovers it.
+	result, err := submit(payments, params, header)
+	requireReceipt(t, result, err)
+}
+
+func TestChargeReportsDeclineWhenSameCredentialIsSentAgain(t *testing.T) {
+	t.Parallel()
+	fake := newScriptedStripe(t)
+	payments := recoveryServer(t, fake, nil)
+	params := server.ChargeParams{Amount: "1.00"}
+	header, _ := credentialFor(t, payments, params, "spt_123")
+	decline := reply{status: http.StatusPaymentRequired, body: `{"error":{"type":"card_error","code":"card_declined"}}`}
+	replayedDecline := decline
+	replayedDecline.replayed = true
+	fake.script(decline, replayedDecline)
+	for range 2 {
+		_, err := submit(payments, params, header)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, mpp.ErrorTypeVerificationFailed), "err = %v", err)
+		assert.False(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
+		var chargeErr *stripecharge.ChargeError
+		require.ErrorAs(t, err, &chargeErr)
+		assert.Equal(t, stripecharge.CodeCardDeclined, chargeErr.Code)
+	}
+	assert.Len(t, fake.recorded(http.MethodPost), 2)
+}
+
 // noExpiryStore is a Store whose expiring writes fail, as redisstore's do on
 // Redis before 6.2.
 type noExpiryStore struct {
