@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.13.12`
+
+### Patch Changes
+
+- The HTTP Transport now fails with a `*ChallengesRejectedError` (unwrapping to `*PaymentLimitExceededError` or the `WithAuthorize` error) when `WithMaxPayment` or `WithAuthorize` refuses the selected offer, instead of paying a later offer, as mppx does. (by @brendanjryan, [#441](https://github.com/tempoxyz/mpp-go/pull/441))
+
 ## `github.com/tempoxyz/mpp-go@0.13.11`
 
 ### Patch Changes
