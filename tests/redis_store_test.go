@@ -38,7 +38,7 @@ func TestIntegrationRedisStoreReplayAcrossReplicas(t *testing.T) {
 
 	newReplica := func() *httptest.Server {
 		intent, err := chargeserver.NewIntent(chargeserver.IntentConfig{
-			Store:  redisstore.New(rdb, time.Hour),
+			Store:  redisstore.New(rdb),
 			RPCURL: rpcURL,
 		})
 		require.NoError(t, err)

@@ -17,6 +17,7 @@ import (
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/stripe"
 )
 
@@ -85,8 +86,10 @@ type Config struct {
 	// sent again gets Stripe's stored result for the first request and, once
 	// the PaymentIntent succeeded, pays for that request once. Share one
 	// Store across server instances so a retry can land on any of them. It
-	// defaults to an in-memory store for this Method.
-	Store Store
+	// is an atomic store, as mppx's charge store: every built-in store
+	// (store.MemoryStore, redisstore, sqlstore) is one. It defaults to an
+	// in-memory store for this Method.
+	Store store.AtomicStore
 }
 
 // ConnectSettlement are the server-side Stripe Connect parameters of a
@@ -183,9 +186,9 @@ func New(config Config) (*Method, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: defaultTimeout}
 	}
-	store := config.Store
-	if store == nil {
-		store = newMemoryStore()
+	recordStore := config.Store
+	if recordStore == nil {
+		recordStore = store.NewMemoryStore()
 	}
 	var metadata map[string]string
 	if config.Metadata != nil {
@@ -201,7 +204,7 @@ func New(config Config) (*Method, error) {
 			httpClient:     httpClient,
 			resolveConnect: config.ResolveConnect,
 			secretKey:      config.SecretKey,
-			store:          store,
+			store:          recordStore,
 		},
 		currency:           config.Currency,
 		decimals:           config.Decimals,
@@ -263,7 +266,7 @@ type Intent struct {
 	httpClient     *http.Client
 	resolveConnect func(ctx context.Context, credential *mpp.Credential, request stripe.ChargeRequest) (*ConnectSettlement, error)
 	secretKey      string
-	store          Store
+	store          store.AtomicStore
 }
 
 // Name returns "charge".

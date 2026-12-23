@@ -20,6 +20,7 @@ import (
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/stripe"
 	stripeclient "github.com/tempoxyz/mpp-go/pkg/stripe/client"
 	stripecharge "github.com/tempoxyz/mpp-go/pkg/stripe/server"
@@ -527,41 +528,31 @@ func TestChargeKeepsEachCredentialToItsOwnRecord(t *testing.T) {
 // faultyStore wraps a MemoryStore and fails the operations its hooks pick.
 type faultyStore struct {
 	*tempo.MemoryStore
-	mu          sync.Mutex
-	failPut     func(key string) bool
-	failClaim   func(key string) (fail, commit bool)
-	putIfAbsent int
+	mu        sync.Mutex
+	failPut   func(key string) bool
+	failClaim func(key string) (fail, commit bool)
 }
 
-func (s *faultyStore) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
-	return s.PutIfAbsentUntil(ctx, key, value, time.Now().Add(time.Hour))
-}
-
-func (s *faultyStore) PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error) {
+func (s *faultyStore) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
 	s.mu.Lock()
-	s.putIfAbsent++
 	hook := s.failClaim
 	s.mu.Unlock()
 	if hook != nil {
 		if fail, commit := hook(key); fail {
 			if commit {
-				_, _ = s.MemoryStore.PutIfAbsentUntil(ctx, key, value, expiresAt)
+				_, _ = s.MemoryStore.Update(ctx, key, fn)
 			}
-			return false, errors.New("store unavailable")
+			return nil, errors.New("store unavailable")
 		}
 	}
-	return s.MemoryStore.PutIfAbsentUntil(ctx, key, value, expiresAt)
+	return s.MemoryStore.Update(ctx, key, fn)
 }
 
-func (s *faultyStore) Put(ctx context.Context, key, value string) error {
-	return s.PutUntil(ctx, key, value, time.Now().Add(time.Hour))
-}
-
-func (s *faultyStore) PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error {
+func (s *faultyStore) Put(ctx context.Context, key, value string, options ...store.PutOptions) error {
 	if s.failPut != nil && s.failPut(key) {
 		return errors.New("store unavailable")
 	}
-	return s.MemoryStore.PutUntil(ctx, key, value, expiresAt)
+	return s.MemoryStore.Put(ctx, key, value, options...)
 }
 
 func TestChargeDoesNotChargeWhenRecordCannotBeWritten(t *testing.T) {
@@ -601,12 +592,11 @@ func TestChargeRecoversSuccessWhoseClaimFails(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			fake := newScriptedStripe(t)
-			// The claim's expiring write fails, and so does its PutIfAbsent
-			// fallback unless the first write landed.
+			// The claim's write fails once, after landing when commit is set.
 			var failures int
 			store := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
 			store.failClaim = func(key string) (bool, bool) {
-				if strings.HasSuffix(key, ":served") && failures < 2 && (!test.commit || failures != 1) {
+				if strings.HasSuffix(key, ":served") && failures < 1 {
 					failures++
 					return true, test.commit
 				}
@@ -864,48 +854,13 @@ func TestChargeRejectsDeclinedCredentialSentAgain(t *testing.T) {
 	assert.Len(t, fake.recorded(http.MethodPost), 2)
 }
 
-// noExpiryStore is a Store whose expiring writes fail, as redisstore's do on
-// Redis before 6.2.
-type noExpiryStore struct {
-	*tempo.MemoryStore
-}
-
-func (s *noExpiryStore) PutUntil(context.Context, string, string, time.Time) error {
-	return errors.New("ERR syntax error")
-}
-
-func (s *noExpiryStore) PutIfAbsentUntil(context.Context, string, string, time.Time) (bool, error) {
-	return false, errors.New("ERR syntax error")
-}
-
-func TestChargeFallsBackWhenExpiringWritesFail(t *testing.T) {
-	t.Parallel()
-	fake := newScriptedStripe(t)
-	store := &noExpiryStore{MemoryStore: tempo.NewMemoryStore()}
-	payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
-	params := server.ChargeParams{Amount: "1.00"}
-	header, challengeID := credentialFor(t, payments, params, "spt_123")
-
-	fake.script(reply{drop: true}, succeeded(true))
-	_, err := submit(payments, params, header)
-	assert.Equal(t, int64(2), requireUnknown(t, err), "Retry-After")
-	value, exists, err := store.Get(context.Background(), recordKey(challengeID, "spt_123"))
-	require.NoError(t, err)
-	require.True(t, exists)
-	assert.Contains(t, value, `"type":"mppx:stripe:pending"`)
-	result, err := submit(payments, params, header)
-	requireReceipt(t, result, err)
-	_, err = submit(payments, params, header)
-	assert.True(t, errors.Is(err, mpp.ErrorTypeInvalidChallenge), "err = %v", err)
-}
-
 func TestChargeRecordsPendingWhenFreshClaimFails(t *testing.T) {
 	t.Parallel()
 	fake := newScriptedStripe(t)
 	var failures int
 	store := &faultyStore{MemoryStore: tempo.NewMemoryStore()}
 	store.failClaim = func(key string) (bool, bool) {
-		if strings.HasSuffix(key, ":served") && failures < 2 {
+		if strings.HasSuffix(key, ":served") && failures < 1 {
 			failures++
 			return true, false
 		}

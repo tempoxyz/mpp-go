@@ -40,7 +40,7 @@ func TestVerifierRequiresExplicitReplayStore(t *testing.T) {
 }
 
 func TestTypedNilReplayStoresRejectedBeforeChallenge(t *testing.T) {
-	for _, store := range []tempo.Store{nil, (*tempo.MemoryStore)(nil), (*redisstore.Store)(nil)} {
+	for _, store := range []tempo.AtomicStore{nil, (*tempo.MemoryStore)(nil), (*redisstore.Store)(nil)} {
 		intent, err := NewIntent(IntentConfig{Store: store})
 		require.ErrorContains(t, err, "replay Store is required")
 		require.Nil(t, intent)

@@ -12,41 +12,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sync"
 	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/stripe"
 )
-
-// Store keeps each Credential's charge record, so the same Credential sent
-// again after an unknown outcome recovers Stripe's result. Its methods are
-// those of tempo.Store, so tempo.MemoryStore, redisstore.Store and
-// sqlstore.Store satisfy it. A Store that also has tempo.ExpiringStore's
-// PutIfAbsentUntil and tempo.ExpiringPutStore's PutUntil keeps each record
-// only until it expires; otherwise, or when those writes fail (redisstore's
-// need Redis 6.2), records stay until the key is written again or the
-// Store's own cleanup runs.
-type Store interface {
-	// Get loads a value.
-	Get(ctx context.Context, key string) (value string, ok bool, err error)
-	// Put stores a value, replacing any existing entry.
-	Put(ctx context.Context, key, value string) error
-	// PutIfAbsent atomically stores a value only when the key is unused.
-	PutIfAbsent(ctx context.Context, key, value string) (bool, error)
-	// Delete removes a value.
-	Delete(ctx context.Context, key string) error
-}
-
-// expiringStore is tempo.ExpiringStore's optional method.
-type expiringStore interface {
-	PutIfAbsentUntil(ctx context.Context, key, value string, expiresAt time.Time) (bool, error)
-}
-
-// expiringPutStore is tempo.ExpiringPutStore's optional method.
-type expiringPutStore interface {
-	PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error
-}
 
 // Charge record types, as mppx's stripe charge records.
 const (
@@ -132,7 +103,7 @@ func chargeKey(challengeID, spt string) string {
 	return "mppx:stripe:charge:0x" + hex.EncodeToString(sum[:])
 }
 
-// servedKey is the key whose PutIfAbsent claims a Credential's success for
+// servedKey is the key whose putIfAbsent claims a Credential's success for
 // one request.
 func servedKey(key string) string {
 	return key + ":served"
@@ -170,27 +141,37 @@ func newOwner() (string, error) {
 	return hex.EncodeToString(id[:]), nil
 }
 
-// put stores a record until expires when the Store can, and otherwise, or
-// when that write fails (redisstore's SET EXAT needs Redis 6.2), with Put, as
-// the Tempo server writes its records.
+// put stores a record with a TTL ending at expires, as mppx's put with
+// ttlMs, or without one when expires has passed.
 func (i *Intent) put(ctx context.Context, key, value string, expires time.Time) error {
-	if s, ok := i.store.(expiringPutStore); ok {
-		if err := s.PutUntil(ctx, key, value, expires); err == nil {
-			return nil
-		}
-	}
-	return i.store.Put(ctx, key, value)
+	return i.store.Put(ctx, key, value, recordTTL(expires)...)
 }
 
-// putIfAbsent is put's PutIfAbsent. A failed expiring write that landed
-// anyway makes the fallback report false, so callers read the key back.
+// putIfAbsent stores a record only when key is unused, in one store.Update,
+// and reports whether it did. A record it stores is then given its TTL with
+// put; if that write fails, the record keeps its own expiry, which every
+// reader checks.
 func (i *Intent) putIfAbsent(ctx context.Context, key, value string, expires time.Time) (bool, error) {
-	if s, ok := i.store.(expiringStore); ok {
-		if stored, err := s.PutIfAbsentUntil(ctx, key, value, expires); err == nil {
-			return stored, nil
+	stored, err := store.Update[bool](ctx, i.store, key, func(_ string, exists bool) (store.Change, error) {
+		if exists {
+			return store.Change{Result: false}, nil
 		}
+		return store.Change{Op: store.ChangeSet, Value: value, Result: true}, nil
+	})
+	if err != nil || !stored {
+		return stored, err
 	}
-	return i.store.PutIfAbsent(ctx, key, value)
+	_ = i.put(ctx, key, value, expires)
+	return true, nil
+}
+
+// recordTTL returns the Put options that expire a record at expires, or none
+// when expires has passed.
+func recordTTL(expires time.Time) []store.PutOptions {
+	if ttl := time.Until(expires); ttl > 0 {
+		return []store.PutOptions{{TTL: ttl}}
+	}
+	return nil
 }
 
 // reserve reserves a Credential's charge before it is sent to Stripe, as
@@ -326,7 +307,7 @@ func (i *Intent) unsettled(ctx context.Context, key string, r *reservation, sent
 }
 
 // claim claims a success for its request, once, as mppx's claim: the first
-// PutIfAbsent of the Credential's served key wins, and any later one makes
+// putIfAbsent of the Credential's served key wins, and any later one makes
 // the request a replay. A claim whose write did not report success but
 // stored this request's owner is still won. A success that arrives after its
 // record expired is still claimed, with a marker kept for recordGrace, as
@@ -443,91 +424,4 @@ func (i *Intent) retrievePaymentIntent(ctx context.Context, id, stripeAccount st
 		return "", errors.New("malformed Stripe PaymentIntent response")
 	}
 	return intent.Status, nil
-}
-
-// memoryStoreSweepInterval bounds how often memoryStore scans for expired
-// entries that were never read again.
-const memoryStoreSweepInterval = time.Minute
-
-// memoryStore is the default Store: one process's records, kept until they
-// expire.
-type memoryStore struct {
-	mu        sync.Mutex
-	values    map[string]string
-	expiries  map[string]time.Time
-	lastSweep time.Time
-}
-
-func newMemoryStore() *memoryStore {
-	return &memoryStore{values: map[string]string{}, expiries: map[string]time.Time{}}
-}
-
-func (s *memoryStore) Get(_ context.Context, key string) (string, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.evictLocked(key, time.Now())
-	value, ok := s.values[key]
-	return value, ok, nil
-}
-
-func (s *memoryStore) Put(ctx context.Context, key, value string) error {
-	return s.PutUntil(ctx, key, value, time.Time{})
-}
-
-func (s *memoryStore) PutUntil(_ context.Context, key, value string, expiresAt time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.setLocked(key, value, expiresAt)
-	return nil
-}
-
-func (s *memoryStore) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
-	return s.PutIfAbsentUntil(ctx, key, value, time.Time{})
-}
-
-func (s *memoryStore) PutIfAbsentUntil(_ context.Context, key, value string, expiresAt time.Time) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	if !expiresAt.IsZero() && !now.Before(expiresAt) {
-		return false, nil
-	}
-	s.evictLocked(key, now)
-	if _, ok := s.values[key]; ok {
-		return false, nil
-	}
-	s.setLocked(key, value, expiresAt)
-	return true, nil
-}
-
-func (s *memoryStore) Delete(_ context.Context, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.values, key)
-	delete(s.expiries, key)
-	return nil
-}
-
-// setLocked stores value until expiresAt (never when zero).
-func (s *memoryStore) setLocked(key, value string, expiresAt time.Time) {
-	now := time.Now()
-	if now.Sub(s.lastSweep) >= memoryStoreSweepInterval {
-		s.lastSweep = now
-		for k := range s.expiries {
-			s.evictLocked(k, now)
-		}
-	}
-	s.values[key] = value
-	if expiresAt.IsZero() {
-		delete(s.expiries, key)
-	} else {
-		s.expiries[key] = expiresAt
-	}
-}
-
-func (s *memoryStore) evictLocked(key string, now time.Time) {
-	if expiresAt, ok := s.expiries[key]; ok && !now.Before(expiresAt) {
-		delete(s.values, key)
-		delete(s.expiries, key)
-	}
 }

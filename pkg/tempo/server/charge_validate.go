@@ -18,6 +18,7 @@ import (
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/zone"
 )
@@ -595,15 +596,20 @@ func (i *Intent) validateTransaction(
 
 // rejectUsedCredential reads replay state without claiming it, so replays are
 // rejected before any check that depends on chain state or signatures.
+// Any value counts as used, as for store.TryClaim, except a replay marker
+// whose expiry has passed.
 func (i *Intent) rejectUsedCredential(ctx context.Context, key, reason string) error {
-	_, exists, err := i.store.Get(ctx, key)
+	value, exists, err := i.store.Get(ctx, key)
 	if err != nil {
 		return err
 	}
-	if exists {
-		return mpp.ErrCredentialReplayed(reason)
+	if !exists {
+		return nil
 	}
-	return nil
+	if expiresAt, isMarker := store.MarkerExpiry(value); isMarker && !expiresAt.After(time.Now()) {
+		return nil
+	}
+	return mpp.ErrCredentialReplayed(reason)
 }
 
 // validateChallengeExpiry requires credential's challenge to carry a
