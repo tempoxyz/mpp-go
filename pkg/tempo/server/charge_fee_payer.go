@@ -21,8 +21,10 @@ var feePayerMaxGas = uint64(2_000_000)
 
 // feePayerKeyAuthorizationMaxGas is the sponsor gas cap for a transaction
 // that carries an inline keyAuthorization, as in mppx: installing a scoped
-// access key writes its limits and permissions on first use.
-var feePayerKeyAuthorizationMaxGas = uint64(8_000_000)
+// access key writes its limits and permissions on first use, at about 250,000
+// gas per storage slot. A Tempo ID key (2 limits, 4 targets, 8 selectors, 1
+// recipient) estimates at 9,735,096 gas on mainnet.
+var feePayerKeyAuthorizationMaxGas = uint64(15_000_000)
 
 // feePayerMaxGasFor returns the sponsor gas cap for tx:
 // feePayerKeyAuthorizationMaxGas when it carries a keyAuthorization, else
@@ -39,6 +41,26 @@ var feePayerMaxFeePerGas = big.NewInt(100_000_000_000)
 var feePayerMaxPriorityFeePerGas = big.NewInt(100_000_000_000)
 
 var feePayerMaxTotalFee = big.NewInt(50_000_000_000_000_000)
+
+// feePayerKeyAuthorizationMaxTotalFee is the default total fee budget for a
+// transaction that carries a keyAuthorization: feePayerMaxTotalFee scaled
+// from feePayerMaxGas to feePayerKeyAuthorizationMaxGas, so its larger gas
+// cap keeps the same budget per unit of gas, as in mppx.
+var feePayerKeyAuthorizationMaxTotalFee = new(big.Int).Quo(
+	new(big.Int).Mul(feePayerMaxTotalFee, new(big.Int).SetUint64(feePayerKeyAuthorizationMaxGas)),
+	new(big.Int).SetUint64(feePayerMaxGas),
+)
+
+// feePayerMaxTotalFeeFor returns the total fee budget policy allows tx:
+// feePayerKeyAuthorizationMaxTotalFee when tx carries a keyAuthorization and
+// the policy keeps the default MaxTotalFee, else policy.MaxTotalFee. An
+// explicit MaxTotalFee replaces both defaults.
+func feePayerMaxTotalFeeFor(tx *tempotx.Tx, policy FeePayerPolicy) *big.Int {
+	if tx.KeyAuthorization != nil && policy.defaultMaxTotalFee {
+		return feePayerKeyAuthorizationMaxTotalFee
+	}
+	return policy.MaxTotalFee
+}
 
 var feeControllerAddress = common.HexToAddress("0xfeec000000000000000000000000000000000000")
 
@@ -67,6 +89,11 @@ type FeePayerPolicy struct {
 	// RejectKeyAuthorization rejects sponsored transactions that install a new
 	// access key (carry a keyAuthorization). The default allows them.
 	RejectKeyAuthorization bool
+
+	// defaultMaxTotalFee is set when MaxTotalFee is the default, which a
+	// transaction carrying a keyAuthorization scales with its gas cap
+	// (feePayerMaxTotalFeeFor).
+	defaultMaxTotalFee bool
 }
 
 // resolveFeePayerPolicies returns the per-token sponsorship policies and the
@@ -122,6 +149,7 @@ func resolveSponsorPolicy(config IntentConfig) FeePayerPolicy {
 		}
 		if config.FeePayerPolicy.MaxTotalFee != nil {
 			policy.MaxTotalFee = new(big.Int).Set(config.FeePayerPolicy.MaxTotalFee)
+			policy.defaultMaxTotalFee = false
 		}
 		policy.RejectKeyAuthorization = config.FeePayerPolicy.RejectKeyAuthorization
 	}
@@ -147,6 +175,7 @@ func (i *Intent) sponsorPolicyFor(feeToken common.Address) (FeePayerPolicy, erro
 			MaxPriorityFeePerGas:   new(big.Int).Set(policy.MaxPriorityFeePerGas),
 			MaxTotalFee:            new(big.Int).Set(policy.MaxTotalFee),
 			RejectKeyAuthorization: policy.RejectKeyAuthorization,
+			defaultMaxTotalFee:     policy.defaultMaxTotalFee,
 		}, nil
 	}
 	return i.feePayerPolicyFor(feeToken.Hex())
@@ -180,6 +209,7 @@ func normalizeFeePayerPolicies(configured map[string]FeePayerPolicy) (map[string
 			MaxPriorityFeePerGas:   new(big.Int).Set(policy.MaxPriorityFeePerGas),
 			MaxTotalFee:            new(big.Int).Set(policy.MaxTotalFee),
 			RejectKeyAuthorization: policy.RejectKeyAuthorization,
+			defaultMaxTotalFee:     policy.defaultMaxTotalFee,
 		}
 	}
 	return policies, nil
@@ -200,6 +230,7 @@ func defaultFeePayerPolicy() FeePayerPolicy {
 		MaxFeePerGas:         new(big.Int).Set(feePayerMaxFeePerGas),
 		MaxPriorityFeePerGas: new(big.Int).Set(feePayerMaxPriorityFeePerGas),
 		MaxTotalFee:          new(big.Int).Set(feePayerMaxTotalFee),
+		defaultMaxTotalFee:   true,
 	}
 }
 
@@ -304,6 +335,7 @@ func (i *Intent) feePayerPolicyFor(currency string) (FeePayerPolicy, error) {
 		MaxPriorityFeePerGas:   new(big.Int).Set(policy.MaxPriorityFeePerGas),
 		MaxTotalFee:            new(big.Int).Set(policy.MaxTotalFee),
 		RejectKeyAuthorization: policy.RejectKeyAuthorization,
+		defaultMaxTotalFee:     policy.defaultMaxTotalFee,
 	}, nil
 }
 
@@ -332,7 +364,7 @@ func validateFeePayerTransaction(tx *tempotx.Tx, challengeExpires string, policy
 		}
 	}
 	maxTotalFee := new(big.Int).Mul(new(big.Int).SetUint64(tx.Gas), tx.MaxFeePerGas)
-	if maxTotalFee.Cmp(policy.MaxTotalFee) > 0 {
+	if maxTotalFee.Cmp(feePayerMaxTotalFeeFor(tx, policy)) > 0 {
 		return mpp.ErrInvalidPayload("fee payer transaction total fee budget exceeds sponsor policy")
 	}
 	if tx.ValidBefore != 0 {
