@@ -23,7 +23,7 @@ type unformattableReceiptMethod struct{ settled *int }
 func (unformattableReceiptMethod) Name() string { return "tempo" }
 
 func (m unformattableReceiptMethod) Intents() map[string]server.Intent {
-	intent, err := server.NewIntent("charge", server.IntentHooks{Verify: func(context.Context, *mpp.Credential, map[string]any) (*mpp.Receipt, error) {
+	intent, err := server.NewIntent("charge", server.IntentHooks{Broadcast: func(context.Context, *mpp.Credential, map[string]any) (*mpp.Receipt, error) {
 		*m.settled++
 		return &mpp.Receipt{Status: "success", Reference: "0xreceipt", Timestamp: time.Now()}, nil
 	}})

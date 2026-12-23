@@ -166,12 +166,6 @@ func TestMppCredentialLifecycle(t *testing.T) {
 	assert.Equal(t, "0xsplit", receipt.Reference)
 	assert.Equal(t, 2, intent.validateCalls)
 	assert.Equal(t, 1, intent.broadcastCalls)
-
-	receipt, err = payment.VerifyCredential(context.Background(), credential)
-	require.NoError(t, err)
-	assert.Equal(t, "0xsplit", receipt.Reference)
-	assert.Equal(t, 3, intent.validateCalls)
-	assert.Equal(t, 2, intent.broadcastCalls)
 }
 
 func TestMppCredentialLifecycleUsesPublicInterfaces(t *testing.T) {
@@ -229,9 +223,6 @@ func TestNewIntentSynthesizesVerify(t *testing.T) {
 
 func TestNewIntentValidatesHookShape(t *testing.T) {
 	t.Parallel()
-	verify := func(context.Context, *mpp.Credential, map[string]any) (*mpp.Receipt, error) {
-		return mpp.Success("tempo", "0xlegacy"), nil
-	}
 	validate := func(context.Context, *mpp.Credential, map[string]any) (*Validation, error) {
 		return &Validation{}, nil
 	}
@@ -244,13 +235,11 @@ func TestNewIntentValidatesHookShape(t *testing.T) {
 		hooks     IntentHooks
 		wantError bool
 	}{
-		{name: "verify", intent: "charge", hooks: IntentHooks{Verify: verify}},
+		{name: "broadcast only", intent: "charge", hooks: IntentHooks{Broadcast: broadcast}},
 		{name: "split", intent: "charge", hooks: IntentHooks{Validate: validate, Broadcast: broadcast}},
-		{name: "missing name", hooks: IntentHooks{Verify: verify}, wantError: true},
+		{name: "missing name", hooks: IntentHooks{Broadcast: broadcast}, wantError: true},
 		{name: "missing hooks", intent: "charge", wantError: true},
 		{name: "validate only", intent: "charge", hooks: IntentHooks{Validate: validate}, wantError: true},
-		{name: "broadcast only", intent: "charge", hooks: IntentHooks{Broadcast: broadcast}, wantError: true},
-		{name: "mixed", intent: "charge", hooks: IntentHooks{Verify: verify, Validate: validate, Broadcast: broadcast}, wantError: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

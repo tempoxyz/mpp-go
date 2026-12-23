@@ -65,7 +65,7 @@ func TestMiddlewarePaymentErrors(t *testing.T) {
 							}
 							return mpp.Success("tempo", "receipt-1"), nil
 						}
-						hooks := server.IntentHooks{Verify: verify}
+						hooks := server.IntentHooks{Broadcast: verify}
 						if split {
 							hooks = server.IntentHooks{
 								Validate: func(context.Context, *mpp.Credential, map[string]any) (*server.Validation, error) {
@@ -165,7 +165,7 @@ func TestMiddlewarePaymentErrors(t *testing.T) {
 func TestChargeKeepsCauseOfInternalPaymentError(t *testing.T) {
 	cause := fmt.Errorf("replay store: %w", context.Canceled)
 	intent, err := server.NewIntent("charge", server.IntentHooks{
-		Verify: func(context.Context, *mpp.Credential, map[string]any) (*mpp.Receipt, error) { return nil, cause },
+		Broadcast: func(context.Context, *mpp.Credential, map[string]any) (*mpp.Receipt, error) { return nil, cause },
 	})
 	require.NoError(t, err)
 	payment, err := server.New(paymentErrorMethod{intent}, "api.example.com", "test-secret-key-minimum-32-byte-secret")

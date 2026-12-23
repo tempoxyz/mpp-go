@@ -72,9 +72,6 @@ type VerifyResult struct {
 	// recovered is set when Receipt is that of an earlier settlement of the
 	// same Credential for the same request, recovered without settling again.
 	recovered bool
-	// verifyFailed is set when the method rejected the Credential, so Charge
-	// may rebuild the retry Challenge (ChallengeRebuilder).
-	verifyFailed bool
 }
 
 // IsChallenge reports whether the result is a Challenge the client must
@@ -320,14 +317,14 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 			// A replayed credential (invalid-challenge) and an invalid
 			// payload get a fresh Challenge.
 			if pe.Type == mpp.ErrorTypeInvalidPayload || pe.Type == mpp.ErrorTypeInvalidChallenge {
-				return failedVerifyResult(challenge, pe)
+				return challengeResultError(challenge, pe)
 			}
-			return failedVerifyResult(echoedChallenge, pe)
+			return challengeResultError(echoedChallenge, pe)
 		}
 		// An intent may reject a credential with the bare ErrVerification
 		// sentinel: keep that a 402 verification failure with a fixed detail.
 		if errors.Is(err, mpp.ErrVerification) {
-			return failedVerifyResult(echoedChallenge, mpp.ErrVerificationFailed(mpp.ErrVerification.Error()).WithCause(err))
+			return challengeResultError(echoedChallenge, mpp.ErrVerificationFailed(mpp.ErrVerification.Error()).WithCause(err))
 		}
 		// Errors that are not payment errors are unexpected processing failures:
 		// report them without their internal details instead of as a rejected
@@ -344,11 +341,6 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 
 func challengeResultError(challenge *mpp.Challenge, err error) (*VerifyResult, error) {
 	return &VerifyResult{Challenge: challenge}, err
-}
-
-// failedVerifyResult answers a Credential the method rejected with challenge.
-func failedVerifyResult(challenge *mpp.Challenge, err error) (*VerifyResult, error) {
-	return &VerifyResult{Challenge: challenge, verifyFailed: true}, err
 }
 
 func verifyBodyDigest(challengeID, digest string, body any) error {

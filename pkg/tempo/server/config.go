@@ -84,10 +84,6 @@ type Config struct {
 	// after their challenge expires, for payments that settled before it; see
 	// IntentConfig.CredentialGrace. It is zero by default.
 	CredentialGrace time.Duration
-	// ZoneCredentialGrace sets CredentialGrace when CredentialGrace is zero.
-	//
-	// Deprecated: Use CredentialGrace, which also covers hash credentials.
-	ZoneCredentialGrace time.Duration
 	// PrepareBroadcast receives a transaction credential's exact final bytes
 	// before broadcast; see IntentConfig.PrepareBroadcast. It can't be
 	// combined with Relay.
@@ -119,7 +115,7 @@ func New(config Config) (*Method, error) {
 	}
 	// A relay verifies credentials itself, without the check that a late
 	// hash or zone credential settled before its challenge expired.
-	if config.Relay != nil && resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace) != 0 {
+	if config.Relay != nil && config.CredentialGrace != 0 {
 		return nil, fmt.Errorf("tempo server: CredentialGrace is not supported with Relay")
 	}
 	// A relay broadcasts credentials itself, so the local broadcast that
@@ -163,7 +159,7 @@ func New(config Config) (*Method, error) {
 			HostedFeePayer:     config.HostedFeePayer,
 			Store:              config.Store,
 			ExpireReplayKeys:   config.ExpireReplayKeys,
-			CredentialGrace:    resolveCredentialGrace(config.CredentialGrace, config.ZoneCredentialGrace),
+			CredentialGrace:    config.CredentialGrace,
 
 			PrepareBroadcast:        config.PrepareBroadcast,
 			SimulateBeforeBroadcast: config.SimulateBeforeBroadcast,
