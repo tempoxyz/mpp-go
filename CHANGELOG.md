@@ -1,5 +1,13 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.14.1`
+
+### Patch Changes
+
+- The Stripe charge server now writes each step of a Credential's charge record (reserve, release, pending, served) as one atomic `Update` of the record's key, as mppx does. A success is recorded as served in the same key instead of a separate `:served` key, a reservation whose lease ran out is rewritten as pending, an expired record is replaced by a new reservation, and the default in-memory store deletes pending and reserved records once they expire. (by @brendanjryan, [#446](https://github.com/tempoxyz/mpp-go/pull/446))
+- Changed the Stripe charge server to answer a Credential whose refusal Stripe replays for an earlier request, such as a decline, as a replayed Credential (invalid-challenge, "Payment has already been processed") instead of a verification failure, as mppx does.
+- Changed the HTTP client Transport and the MCP client to create a new Credential when a 402 offers again the Challenge the last request answered, as mppx's clients do, instead of sending the rejected Credential again. A Credential is still sent again only after payment-expired, for a push Credential, or (over HTTP) for a paid HEAD request. A declined Stripe card paid through the client now ends as `stripe.card_declined` instead of a replayed Credential. (by @brendanjryan, [#445](https://github.com/tempoxyz/mpp-go/pull/445))
+
 ## `github.com/tempoxyz/mpp-go@0.14.0`
 
 ### Minor Changes
