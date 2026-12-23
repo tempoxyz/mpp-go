@@ -87,8 +87,12 @@ type Config struct {
 	// the PaymentIntent succeeded, pays for that request once. Share one
 	// Store across server instances so a retry can land on any of them. It
 	// is an atomic store, as mppx's charge store: every built-in store
-	// (store.MemoryStore, redisstore, sqlstore) is one. It defaults to an
-	// in-memory store for this Method.
+	// (store.MemoryStore, redisstore, sqlstore) is one. Records stop counting
+	// a minute after the Challenge expires; a served record is written with
+	// that expiry, a refused charge's record is deleted, and a pending record
+	// that is never retried stays in a Store other than the default one until
+	// that Store reclaims it. It defaults to an in-memory store for this
+	// Method.
 	Store store.AtomicStore
 }
 
@@ -205,6 +209,7 @@ func New(config Config) (*Method, error) {
 			resolveConnect: config.ResolveConnect,
 			secretKey:      config.SecretKey,
 			store:          recordStore,
+			defaultStore:   config.Store == nil,
 		},
 		currency:           config.Currency,
 		decimals:           config.Decimals,
@@ -267,6 +272,9 @@ type Intent struct {
 	resolveConnect func(ctx context.Context, credential *mpp.Credential, request stripe.ChargeRequest) (*ConnectSettlement, error)
 	secretKey      string
 	store          store.AtomicStore
+	// defaultStore is whether store is the in-memory default, whose expired
+	// records the Intent deletes itself.
+	defaultStore bool
 }
 
 // Name returns "charge".
@@ -360,7 +368,7 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 		metadata["mpp_sdk"] = *reserved.sdk
 	}
 	pending := func(err *ChargeError) error {
-		return i.unsettled(storeCtx, key, reserved, sentSDK, challenge, err)
+		return i.unsettled(storeCtx, key, reserved, stripeAccount, sentSDK, challenge, err)
 	}
 	release := func() { i.release(storeCtx, key, owner) }
 
