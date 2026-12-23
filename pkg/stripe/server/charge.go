@@ -272,8 +272,8 @@ func (i *Intent) Name() string { return stripe.IntentCharge }
 // Verify charges the Credential's Shared Payment Token for request, the
 // Challenge's verified request. It fails with invalid-payload for a missing
 // spt or a source the Challenge does not bind, invalid-challenge when the
-// Credential's externalId differs from the request's or Stripe replays the
-// PaymentIntent for an earlier request, and payment-action-required when the
+// Credential's externalId differs from the request's or Stripe replays its
+// answer to an earlier request, and payment-action-required when the
 // PaymentIntent needs the buyer's action.
 //
 // A failed charge is caused by a *ChargeError (reach it with errors.As) whose
@@ -398,16 +398,10 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 					release()
 				}
 				return nil, chargeFailure(challenge.ID, chargeErr)
-			case owner != "" && chargeErr.Stripe.Replayed && chargeErr.Outcome == OutcomeNotCharged:
-				// Stripe replayed its refusal of an earlier request with this
-				// Credential, such as a decline: nothing was charged, so the
-				// refusal is the answer.
-				release()
-				return nil, chargeFailure(challenge.ID, chargeErr)
 			case owner != "" && chargeErr.Stripe.Replayed:
-				// Any other error Stripe replayed answered an earlier request
-				// that this server did not leave pending: the Credential is
-				// being used again.
+				// As in mppx, an error Stripe replayed, such as a decline,
+				// answered an earlier request that this server did not leave
+				// pending: the Credential is being used again.
 				release()
 				return nil, mpp.ErrCredentialReplayed("Payment has already been processed")
 			case owner != "" && idempotencyConflict(chargeErr.Stripe):
