@@ -65,117 +65,17 @@ func TestUnsettledRebuildsLostRecordOnTheChargesAccount(t *testing.T) {
 	assert.Equal(t, "pi_123", record["paymentIntent"])
 }
 
-// pausingStore runs pause once, after the Get it is set for has read the
-// key, as if that request stalled there.
-type pausingStore struct {
-	*memoryStore
-	pause func()
-}
-
-func (s *pausingStore) Get(ctx context.Context, key string) (string, bool, error) {
-	value, exists, err := s.memoryStore.Get(ctx, key)
-	if pause := s.pause; pause != nil {
-		s.pause = nil
-		pause()
-	}
-	return value, exists, err
-}
-
-func TestReserveKeepsRecordStoredAfterTheExpiredOneItRead(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := &pausingStore{memoryStore: newMemoryStore()}
-	i := &Intent{store: store}
-	expired := chargeRecord{Expires: time.Now().Add(-time.Second).UnixMilli(), Type: recordPending}
-	require.NoError(t, store.Put(ctx, "key", expired.encode()))
-	expires := time.Now().Add(time.Hour)
-	// While this copy of the Credential stalls after reading the expired
-	// record, another copy deletes it, reserves the charge and leaves it
-	// pending with its PaymentIntent.
-	store.pause = func() {
-		other, err := i.reserve(ctx, "key", expires, "", "sdk")
-		require.NoError(t, err)
-		require.NotEmpty(t, other.owner)
-		pending := chargeRecord{Expires: expires.UnixMilli(), PaymentIntent: "pi_123", SDK: other.sdk, Type: recordPending}
-		require.NoError(t, store.Put(ctx, "key", pending.encode()))
-	}
-	r, err := i.reserve(ctx, "key", expires, "", "sdk")
-	require.NoError(t, err)
-	assert.Empty(t, r.owner, "recovers the pending charge")
-	assert.Equal(t, "pi_123", r.paymentIntent)
-	record := storedRecord(t, store, "key")
-	assert.Equal(t, recordPending, record["type"])
-	assert.Equal(t, "pi_123", record["paymentIntent"])
-}
-
-func TestReserveReplacesAnExpiredRecord(t *testing.T) {
+func TestReserveAnswersAnExpiredRecordAsExpired(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := newMemoryStore()
-	i := &Intent{store: store}
-	expired := chargeRecord{Expires: time.Now().Add(-time.Second).UnixMilli(), Type: recordServed}
-	require.NoError(t, store.Put(ctx, "key", expired.encode()))
-	r, err := i.reserve(ctx, "key", time.Now().Add(time.Hour), "", "sdk")
-	require.NoError(t, err)
-	assert.NotEmpty(t, r.owner)
-	assert.Equal(t, recordReserved, storedRecord(t, store, "key")["type"])
-}
-
-// failingDeleteStore fails its first Delete.
-type failingDeleteStore struct {
-	*memoryStore
-	failed bool
-}
-
-func (s *failingDeleteStore) Delete(ctx context.Context, key string) error {
-	if !s.failed {
-		s.failed = true
-		return errors.New("store unavailable")
-	}
-	return s.memoryStore.Delete(ctx, key)
-}
-
-func TestReserveReplacesAnExpiredRecordAfterAFailedDeleteOnceItsClaimLapses(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := &failingDeleteStore{memoryStore: newMemoryStore()}
 	i := &Intent{store: store}
 	expired := chargeRecord{Expires: time.Now().Add(-time.Second).UnixMilli(), Type: recordPending}.encode()
 	require.NoError(t, store.Put(ctx, "key", expired))
-	expires := time.Now().Add(time.Hour)
-	_, err := i.reserve(ctx, "key", expires, "", "sdk")
-	require.Error(t, err, "the delete failed")
-	// While the failed request's claim stands, no other request deletes the
-	// record.
-	_, err = i.reserve(ctx, "key", expires, "", "sdk")
-	require.Error(t, err)
-	assert.Equal(t, expired, storedValue(t, store, "key"))
-	// Once its lease runs out, the next request claims the record instead.
-	marker := expiredKey("key", expired, 0)
-	lapsed := chargeRecord{Expires: time.Now().Add(-time.Second).UnixMilli(), Lease: time.Now().Add(-time.Second).UnixMilli(), Owner: "other", Type: recordReserved}
-	require.NoError(t, store.Put(ctx, marker, lapsed.encode()))
-	r, err := i.reserve(ctx, "key", expires, "", "sdk")
-	require.NoError(t, err)
-	assert.NotEmpty(t, r.owner)
-	assert.Equal(t, recordReserved, storedRecord(t, store, "key")["type"])
-}
-
-func TestClearExpiredLeavesANewerRecordAfterAClaimLapses(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	store := newMemoryStore()
-	i := &Intent{store: store}
-	expired := chargeRecord{Expires: time.Now().Add(-time.Second).UnixMilli(), Type: recordPending}.encode()
-	// Another request claimed the expired record, deleted it and stored a
-	// newer one, and its claim has since lapsed.
-	lapsed := chargeRecord{Expires: time.Now().Add(-time.Second).UnixMilli(), Lease: time.Now().Add(-time.Second).UnixMilli(), Owner: "other", Type: recordReserved}
-	require.NoError(t, store.Put(ctx, expiredKey("key", expired, 0), lapsed.encode()))
-	newer := chargeRecord{Expires: time.Now().Add(time.Hour).UnixMilli(), PaymentIntent: "pi_123", Type: recordPending}.encode()
-	require.NoError(t, store.Put(ctx, "key", newer))
-	// A request that read the expired record before then claims it.
-	cleared, err := i.clearExpired(ctx, "key", expired, "owner")
-	require.NoError(t, err)
-	assert.False(t, cleared)
+	challengeExpires := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	_, err := i.reserve(ctx, "key", challengeExpires, "", "sdk")
+	assert.True(t, errors.Is(err, mpp.ErrorTypePaymentExpired), "err = %v", err)
+	assert.Equal(t, expired, storedValue(t, store, "key"), "the record is left as stored")
 }
 
 func storedValue(t *testing.T, store Store, key string) string {

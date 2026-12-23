@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"sync"
 	"time"
 
@@ -27,8 +26,7 @@ import (
 // PutIfAbsentUntil and tempo.ExpiringPutStore's PutUntil keeps each record
 // only until it expires; otherwise, or when those writes fail (redisstore's
 // need Redis 6.2), records stay until the key is written again or the
-// Store's own cleanup runs, and so do the markers a request writes to delete
-// an expired record.
+// Store's own cleanup runs.
 type Store interface {
 	// Get loads a value.
 	Get(ctx context.Context, key string) (value string, ok bool, err error)
@@ -68,9 +66,6 @@ const (
 	recordGrace = time.Minute
 	// idempotencyWindow is how long Stripe keeps an idempotency key's result.
 	idempotencyWindow = 24 * time.Hour
-	// clearLease is how long a request's claim to delete an expired record
-	// stands. Past it, another request may claim the record instead.
-	clearLease = 10 * time.Second
 )
 
 // chargeRecord is a Credential's charge record as stored, in mppx's JSON
@@ -143,14 +138,6 @@ func servedKey(key string) string {
 	return key + ":served"
 }
 
-// expiredKey is the key whose PutIfAbsent lets one request delete an expired
-// record, value, stored at key: the claim of the given attempt, the next one
-// taken once the previous claim's lease ran out.
-func expiredKey(key, value string, attempt int) string {
-	sum := sha256.Sum256([]byte(value))
-	return key + ":expired:" + hex.EncodeToString(sum[:]) + ":" + strconv.Itoa(attempt)
-}
-
 // recordExpiry is when a charge record expires: a minute after the
 // Challenge does, but no later than Stripe keeps the idempotency key.
 func recordExpiry(challengeExpires string, now time.Time) time.Time {
@@ -214,8 +201,10 @@ func (i *Intent) putIfAbsent(ctx context.Context, key, value string, expires tim
 // which could erase a PaymentIntent its request records meanwhile. A
 // Credential already served is a replay, one reserved by a request still in
 // flight is already being processed, and a Store error stops the charge
-// before Stripe sees it.
-func (i *Intent) reserve(ctx context.Context, key string, expires time.Time, stripeAccount, sdk string) (*reservation, error) {
+// before Stripe sees it. A record that expired is answered as an expired
+// payment and left for the Store's expiry or a later write to remove.
+func (i *Intent) reserve(ctx context.Context, key, challengeExpires, stripeAccount, sdk string) (*reservation, error) {
+	expires := recordExpiry(challengeExpires, time.Now())
 	owner, err := newOwner()
 	if err != nil {
 		return nil, mpp.ErrInternalPayment().WithCause(err)
@@ -229,8 +218,7 @@ func (i *Intent) reserve(ctx context.Context, key string, expires time.Time, str
 		StripeAccount: stripeAccount,
 		Type:          recordReserved,
 	}.encode()
-	// A record that expired is deleted, by the one request that claims it,
-	// and the reservation tried again.
+	// A record removed before it could be read is reserved again.
 	for range 3 {
 		reserved, err := i.putIfAbsent(ctx, key, value, expires)
 		if err != nil {
@@ -249,19 +237,7 @@ func (i *Intent) reserve(ctx context.Context, key string, expires time.Time, str
 		now := time.Now()
 		record, live := parseRecord(current, now)
 		if !live {
-			// Another copy of the Credential may have read the same record,
-			// deleted it and stored a newer one: only the request that claims
-			// this record deletes it, and the others read the key again.
-			cleared, err := i.clearExpired(ctx, key, current, owner)
-			if err != nil {
-				return nil, mpp.ErrInternalPayment().WithCause(err)
-			}
-			if cleared {
-				if err := i.store.Delete(ctx, key); err != nil {
-					return nil, mpp.ErrInternalPayment().WithCause(err)
-				}
-			}
-			continue
+			return nil, mpp.ErrPaymentExpired(challengeExpires)
 		}
 		recordExpires := time.UnixMilli(record.Expires)
 		switch record.Type {
@@ -281,45 +257,6 @@ func (i *Intent) reserve(ctx context.Context, key string, expires time.Time, str
 		}
 	}
 	return nil, mpp.ErrInternalPayment().WithCause(errors.New("stripe charge: the charge record kept changing"))
-}
-
-// clearExpired reports whether owner may delete the expired record value
-// stored at key: it claims the record with a PutIfAbsent of its expiredKey,
-// so that only one request deletes it, and the record must still be stored
-// once claimed. A claim stands for clearLease: one whose request stopped
-// before deleting the record, or whose delete failed, gives way to the next
-// attempt's claim once its lease runs out. A claim whose write did not report
-// success but stored owner is still won.
-func (i *Intent) clearExpired(ctx context.Context, key, value, owner string) (bool, error) {
-	for attempt := 0; ; attempt++ {
-		marker := expiredKey(key, value, attempt)
-		lease := time.Now().Add(clearLease)
-		claim := chargeRecord{Expires: lease.UnixMilli(), Lease: lease.UnixMilli(), Owner: owner, Type: recordReserved}
-		claimed, err := i.putIfAbsent(ctx, marker, claim.encode(), lease)
-		if err != nil {
-			return false, err
-		}
-		if !claimed {
-			current, exists, err := i.store.Get(ctx, marker)
-			if err != nil || !exists {
-				return false, err
-			}
-			held, live := parseRecord(current, time.Now())
-			if !live {
-				continue
-			}
-			if held.Owner != owner {
-				return false, nil
-			}
-		}
-		// A request that read the record before another deleted it and
-		// stored a newer one must not delete that one.
-		current, exists, err := i.store.Get(ctx, key)
-		if err != nil {
-			return false, err
-		}
-		return exists && current == value, nil
-	}
 }
 
 // release deletes a Credential's record once Stripe has definitively not

@@ -339,7 +339,7 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	// request instead of a new charge.
 	challenge := credential.Challenge
 	key := chargeKey(challenge.ID, payload.SPT)
-	reserved, err := i.reserve(ctx, key, recordExpiry(challenge.Expires, time.Now()), stripeAccount, metadata["mpp_sdk"])
+	reserved, err := i.reserve(ctx, key, challenge.Expires, stripeAccount, metadata["mpp_sdk"])
 	if err != nil {
 		return nil, err
 	}
