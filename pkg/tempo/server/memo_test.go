@@ -139,7 +139,7 @@ func TestChargeFlow_PrimaryAttributionMemoIsRequiredForUnsponsoredPull(t *testin
 		hash, err := tempotx.ComputeHash(serialized)
 		require.NoError(t, err)
 		store := tempo.NewMemoryStore()
-		_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash.Hex()), credential.Challenge.ID)
+		err = store.Put(ctx, broadcastStoreKey(hash.Hex()), credential.Challenge.ID)
 		require.NoError(t, err)
 		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc})
 		require.NoError(t, err)
@@ -157,7 +157,7 @@ func TestChargeFlow_PrimaryAttributionMemoIsRequiredForUnsponsoredPull(t *testin
 		hash, err = tempotx.ComputeHash(serialized)
 		require.NoError(t, err)
 		store = tempo.NewMemoryStore()
-		_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash.Hex()), "another-challenge")
+		err = store.Put(ctx, broadcastStoreKey(hash.Hex()), "another-challenge")
 		require.NoError(t, err)
 		intent, err = NewIntent(IntentConfig{Store: store, RPC: rpc})
 		require.NoError(t, err)
@@ -266,7 +266,7 @@ func TestChargeFlow_MethodDetailsMemoCannotReplaceAttributionWithBodyDigest(t *t
 		hash, err := tempotx.ComputeHash(serialized)
 		require.NoError(t, err)
 		store := tempo.NewMemoryStore()
-		_, err = store.PutIfAbsent(ctx, broadcastStoreKey(hash.Hex()), credential.Challenge.ID)
+		err = store.Put(ctx, broadcastStoreKey(hash.Hex()), credential.Challenge.ID)
 		require.NoError(t, err)
 		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc})
 		require.NoError(t, err)
@@ -292,7 +292,7 @@ func TestChargeFlow_MethodDetailsMemoCannotReplaceAttributionWithBodyDigest(t *t
 		store := tempo.NewMemoryStore()
 		// An earlier attempt broadcast it for this challenge, and its
 		// outcome was unknown.
-		_, err = store.PutIfAbsent(ctx, broadcastSponsoredStoreKey(clientTxHash), credential.Challenge.ID+" "+testReceiptHash)
+		err = store.Put(ctx, broadcastSponsoredStoreKey(clientTxHash), credential.Challenge.ID+" "+testReceiptHash)
 		require.NoError(t, err)
 		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc, FeePayerPrivateKey: feePayerKey})
 		require.NoError(t, err)
@@ -303,7 +303,7 @@ func TestChargeFlow_MethodDetailsMemoCannotReplaceAttributionWithBodyDigest(t *t
 
 		// Another challenge's record does not count.
 		other := tempo.NewMemoryStore()
-		_, err = other.PutIfAbsent(ctx, broadcastSponsoredStoreKey(clientTxHash), "other-challenge "+testReceiptHash)
+		err = other.Put(ctx, broadcastSponsoredStoreKey(clientTxHash), "other-challenge "+testReceiptHash)
 		require.NoError(t, err)
 		intent, err = NewIntent(IntentConfig{Store: other, RPC: rpc, FeePayerPrivateKey: feePayerKey})
 		require.NoError(t, err)
@@ -327,7 +327,7 @@ func TestChargeFlow_MethodDetailsMemoCannotReplaceAttributionWithBodyDigest(t *t
 		clientTxHash, err := sponsoredTransactionHash(tx, sender)
 		require.NoError(t, err)
 		store := tempo.NewMemoryStore()
-		_, err = store.PutIfAbsent(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), credential.Challenge.ID)
+		err = store.Put(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), credential.Challenge.ID)
 		require.NoError(t, err)
 		intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc, FeePayerPrivateKey: feePayerKey})
 		require.NoError(t, err)
@@ -517,6 +517,7 @@ func TestReplayClaimsPersistWithoutChallengeBoundMemo(t *testing.T) {
 		// The payment names no challenge, so it could pay a later one once
 		// its key expired: the key is kept without an expiry.
 		assert.Empty(t, store.expiries)
+		assert.Contains(t, store.forever, tempo.ChargeStoreKey(receipt.Reference))
 		_, exists, err := store.Get(ctx, tempo.ChargeStoreKey(receipt.Reference))
 		require.NoError(t, err)
 		assert.True(t, exists)

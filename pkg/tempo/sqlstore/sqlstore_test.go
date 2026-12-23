@@ -14,7 +14,7 @@ import (
 )
 
 // Store must satisfy the stores the Tempo charge verifier accepts.
-var _ tempo.ExpiringStore = (*Store)(nil)
+var _ tempo.AtomicStore = (*Store)(nil)
 
 // The tests that need a SQLite or Postgres driver are in the tests module
 // (tests/sqlstore), so this module does not require the drivers.
@@ -64,5 +64,3 @@ func TestStoreTableCreationWaitHonorsContext(t *testing.T) {
 	require.NoError(t, <-done)
 	require.NoError(t, store.ensureTable(ctx), "a created table needs no lock")
 }
-
-var _ tempo.ExpiringPutStore = (*Store)(nil)

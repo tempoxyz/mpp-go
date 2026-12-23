@@ -20,9 +20,9 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/tempo/sqlstore"
 )
 
-// postgresDSNEnv names the environment variable with a Postgres DSN to also
+// postgresDSNEnv names the environment variable with a sqlstore.Postgres DSN to also
 // run the tests against, such as postgres://postgres:pg@localhost:5432/mpp_go.
-// Without it, the tests run on SQLite only.
+// Without it, the tests run on sqlstore.SQLite only.
 const postgresDSNEnv = "MPP_TEST_POSTGRES_DSN"
 
 var tableCounter atomic.Int64
@@ -41,7 +41,7 @@ func backends(t *testing.T) []backend {
 		dialect: sqlstore.SQLite,
 		open: func(t *testing.T) (*sql.DB, string) {
 			t.Helper()
-			path := filepath.Join(t.TempDir(), "store.db")
+			path := filepath.Join(t.TempDir(), "db")
 			db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(10000)")
 			require.NoError(t, err)
 			t.Cleanup(func() { db.Close() })
@@ -87,24 +87,33 @@ func forEachBackend(t *testing.T, fn func(t *testing.T, store *sqlstore.Store, d
 	}
 }
 
+// createTable makes st create its table, as its first operation does.
+func createTable(t *testing.T, st *sqlstore.Store) {
+	t.Helper()
+	_, _, err := st.Get(context.Background(), "missing")
+	require.NoError(t, err)
+}
+
+// millis is t in milliseconds since the Unix epoch, as the expires column
+// holds it.
+func millis(t time.Time) float64 {
+	return float64(t.UnixMicro()) / 1000
+}
+
 // insertExpired writes key with an expiry in the past, as a claim that has
 // lapsed.
-func insertExpired(t *testing.T, store *sqlstore.Store, db *sql.DB, table, key, value string) {
+func insertExpired(t *testing.T, store *sqlstore.Store, db *sql.DB, table string, key, value string) {
 	t.Helper()
 	insertExpiredAt(t, store, db, table, key, value, time.Now().Add(-time.Second))
 }
 
-// insertExpiredAt writes key with the expiry expiresAt, in milliseconds since
-// the Unix epoch as the store writes it. The SQLite and Postgres drivers both
-// bind $1, $2, ... positionally.
-func insertExpiredAt(t *testing.T, store *sqlstore.Store, db *sql.DB, table, key, value string, expiresAt time.Time) {
+// insertExpiredAt writes key with the expiry expiresAt.
+func insertExpiredAt(t *testing.T, store *sqlstore.Store, db *sql.DB, table string, key, value string, expiresAt time.Time) {
 	t.Helper()
-	// Get creates the table.
-	_, _, err := store.Get(context.Background(), key)
-	require.NoError(t, err)
-	_, err = db.ExecContext(context.Background(),
+	createTable(t, store)
+	_, err := db.ExecContext(context.Background(),
 		"INSERT INTO "+table+" (key, value, expires) VALUES ($1, $2, $3)",
-		key, value, float64(expiresAt.UnixMicro())/1000)
+		key, value, millis(expiresAt))
 	require.NoError(t, err)
 }
 
@@ -136,7 +145,7 @@ func TestNew(t *testing.T) {
 
 func TestStoreOperations(t *testing.T) {
 	t.Parallel()
-	forEachBackend(t, func(t *testing.T, store *sqlstore.Store, _ *sql.DB, _ string) {
+	forEachBackend(t, func(t *testing.T, store *sqlstore.Store, db *sql.DB, table string) {
 		ctx := context.Background()
 
 		value, ok, err := store.Get(ctx, "missing")
@@ -155,16 +164,6 @@ func TestStoreOperations(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "replaced", value)
 
-		inserted, err := store.PutIfAbsent(ctx, "once", "first")
-		require.NoError(t, err)
-		assert.True(t, inserted)
-		inserted, err = store.PutIfAbsent(ctx, "once", "second")
-		require.NoError(t, err)
-		assert.False(t, inserted)
-		value, _, err = store.Get(ctx, "once")
-		require.NoError(t, err)
-		assert.Equal(t, "first", value)
-
 		require.NoError(t, store.Delete(ctx, "k"))
 		_, ok, err = store.Get(ctx, "k")
 		require.NoError(t, err)
@@ -173,66 +172,18 @@ func TestStoreOperations(t *testing.T) {
 	})
 }
 
-func TestStorePutIfAbsentUntil(t *testing.T) {
-	t.Parallel()
-	forEachBackend(t, func(t *testing.T, store *sqlstore.Store, _ *sql.DB, _ string) {
-		ctx := context.Background()
-
-		ok, err := store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(-time.Second))
-		require.NoError(t, err)
-		assert.False(t, ok, "an expiry in the past must not claim")
-		_, found, err := store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.False(t, found)
-
-		// The window leaves room for a slow backend under -race: a claim
-		// whose expiry passed before the insert ran would not be made.
-		until := time.Now().Add(time.Second)
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "v", until)
-		require.NoError(t, err)
-		require.True(t, ok)
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "other", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		assert.False(t, ok, "an unexpired claim must not be replaced")
-		ok, err = store.PutIfAbsent(ctx, "k", "other")
-		require.NoError(t, err)
-		assert.False(t, ok, "PutIfAbsent must respect an unexpired claim")
-		value, found, err := store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.True(t, found)
-		assert.Equal(t, "v", value)
-
-		time.Sleep(time.Until(until) + 50*time.Millisecond)
-		_, found, err = store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.False(t, found, "Get must report an expired claim as missing")
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "again", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		assert.True(t, ok, "an expired claim can be claimed again")
-		value, _, err = store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.Equal(t, "again", value)
-	})
-}
-
-func TestStorePutIfAbsentReplacesExpiredClaim(t *testing.T) {
+func TestStoreTryClaimReplacesExpiredEntry(t *testing.T) {
 	t.Parallel()
 	forEachBackend(t, func(t *testing.T, store *sqlstore.Store, db *sql.DB, table string) {
 		ctx := context.Background()
 		insertExpired(t, store, db, table, "k", "stale")
 
-		ok, err := store.PutIfAbsent(ctx, "k", "persistent")
+		ok, err := store.TryClaim(ctx, "k", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		assert.True(t, ok)
-
-		// The new entry never expires.
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "other", time.Now().Add(time.Hour))
+		ok, err = store.TryClaim(ctx, "k", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		assert.False(t, ok)
-		value, found, err := store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.True(t, found)
-		assert.Equal(t, "persistent", value)
 	})
 }
 
@@ -246,7 +197,7 @@ func TestStorePutClearsExpiry(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Equal(t, "kept", value)
-		ok, err := store.PutIfAbsentUntil(ctx, "k", "v", time.Now().Add(time.Hour))
+		ok, err := store.TryClaim(ctx, "k", time.Now().Add(time.Hour))
 		require.NoError(t, err)
 		assert.False(t, ok, "Put's entry never expires")
 	})
@@ -257,9 +208,7 @@ func TestStorePurgeExpired(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, store *sqlstore.Store, db *sql.DB, table string) {
 		ctx := context.Background()
 		require.NoError(t, store.Put(ctx, "permanent", "1"))
-		ok, err := store.PutIfAbsentUntil(ctx, "live", "2", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		require.True(t, ok)
+		insertExpiredAt(t, store, db, table, "live", "2", time.Now().Add(time.Hour))
 		insertExpiredAt(t, store, db, table, "stale", "3", time.Now().Add(-sqlstore.DefaultPurgeGrace-time.Minute))
 		// Expired, but within the grace period that covers clock skew between
 		// processes: PurgeExpired keeps it, Get reports it missing.
@@ -317,13 +266,11 @@ func TestStoreConcurrentClaims(t *testing.T) {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						var ok bool
-						var err error
+						var owner []string
 						if i%2 == 0 {
-							ok, err = store.PutIfAbsentUntil(ctx, key, fmt.Sprint(i), time.Now().Add(time.Hour))
-						} else {
-							ok, err = store.PutIfAbsent(ctx, key, fmt.Sprint(i))
+							owner = append(owner, fmt.Sprint(i))
 						}
+						ok, err := store.TryClaim(ctx, key, time.Now().Add(time.Hour), owner...)
 						if err != nil {
 							errs <- err
 						}
@@ -388,49 +335,9 @@ func TestStoreSkipCreateTable(t *testing.T) {
 			_, err = db.ExecContext(ctx, "CREATE TABLE "+table+
 				" (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires DOUBLE PRECISION)")
 			require.NoError(t, err)
-			ok, err := store.PutIfAbsent(ctx, "k", "v")
+			ok, err := store.TryClaim(ctx, "k", time.Now().Add(time.Hour))
 			require.NoError(t, err)
 			assert.True(t, ok)
 		})
 	}
-}
-
-func TestStorePutUntil(t *testing.T) {
-	t.Parallel()
-	forEachBackend(t, func(t *testing.T, store *sqlstore.Store, db *sql.DB, table string) {
-		ctx := context.Background()
-
-		require.Error(t, store.PutUntil(ctx, "k", "v", time.Now().Add(-time.Second)))
-		_, found, err := store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.False(t, found)
-
-		require.NoError(t, store.Put(ctx, "k", "old"))
-		until := time.Now().Add(time.Second)
-		require.NoError(t, store.PutUntil(ctx, "k", "v", until))
-		value, found, err := store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.True(t, found)
-		assert.Equal(t, "v", value)
-		var expires sql.NullFloat64
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT expires FROM "+table+" WHERE key = $1", "k").Scan(&expires))
-		assert.True(t, expires.Valid, "the expiry is written to the expires column")
-		ok, err := store.PutIfAbsent(ctx, "k", "other")
-		require.NoError(t, err)
-		assert.False(t, ok, "PutIfAbsent must respect a live value")
-
-		time.Sleep(time.Until(until) + 50*time.Millisecond)
-		_, found, err = store.Get(ctx, "k")
-		require.NoError(t, err)
-		assert.False(t, found, "Get must report an expired value as missing")
-		ok, err = store.PutIfAbsentUntil(ctx, "k", "claim", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		assert.True(t, ok, "a key whose value expired can be claimed")
-
-		// A later Put replaces the expiry.
-		require.NoError(t, store.PutUntil(ctx, "p", "first", time.Now().Add(time.Hour)))
-		require.NoError(t, store.Put(ctx, "p", "second"))
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT expires FROM "+table+" WHERE key = $1", "p").Scan(&expires))
-		assert.False(t, expires.Valid)
-	})
 }

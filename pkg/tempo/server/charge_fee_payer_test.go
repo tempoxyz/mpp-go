@@ -351,19 +351,19 @@ func TestChargeFlow_FeePayerRetryAfterDeadline(t *testing.T) {
 	assert.Empty(t, unsentRPC.sentRawTxs)
 }
 
-// failNthPutIfAbsentStore fails its failOn-th PutIfAbsent call.
-type failNthPutIfAbsentStore struct {
-	tempo.Store
+// failNthClaimStore fails its failOn-th replay claim.
+type failNthClaimStore struct {
+	*tempo.MemoryStore
 	failOn int
 	calls  int
 }
 
-func (s *failNthPutIfAbsentStore) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
+func (s *failNthClaimStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
 	s.calls++
 	if s.calls == s.failOn {
 		return false, errors.New("store unavailable")
 	}
-	return s.Store.PutIfAbsent(ctx, key, value)
+	return s.MemoryStore.TryClaim(ctx, key, expires, owner...)
 }
 
 // A sponsored payment whose final replay claim fails after the transaction is
@@ -376,9 +376,9 @@ func TestChargeFlow_FeePayerRetryAfterFinalClaimStoreFailure(t *testing.T) {
 	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
 	require.NoError(t, err)
 
-	// Call 1 claims the sponsored transaction, calls 2 and 3 record the
-	// broadcast, call 4 claims the included transaction hash.
-	store := &failNthPutIfAbsentStore{Store: tempo.NewMemoryStore(), failOn: 4}
+	// Claim 1 is the sponsored transaction, claim 2 the included
+	// transaction hash.
+	store := &failNthClaimStore{MemoryStore: tempo.NewMemoryStore(), failOn: 2}
 	intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc, FeePayerPrivateKey: feePayerKey})
 	require.NoError(t, err)
 
@@ -657,8 +657,8 @@ func TestChargeFlow_FeePayerTransactionFailsPreflightBeforeBroadcast(t *testing.
 		"expected sender and final-envelope simulations, got %d", len(rpc.callRequests)) {
 		return
 	}
-	assert.Equal(t, 1, store.putIfAbsentCalls)
-	assert.Equal(t, 1, store.deleteCalls)
+	assert.Equal(t, 1, store.claimCalls)
+	assert.Equal(t, 1, store.releaseCalls)
 
 }
 

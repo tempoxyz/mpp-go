@@ -20,6 +20,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/zone"
 )
 
 const recoverySecret = "test-secret-key-minimum-32-byte-secret"
@@ -259,6 +260,30 @@ func TestChargeRecovery_ChallengeWithoutNonceNotRecovered(t *testing.T) {
 	assert.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
 }
 
+func TestSaveSettledExpiresWithTheRedemptionWindow(t *testing.T) {
+	ctx := context.Background()
+	recording := newRecordingStore()
+	intent, err := NewIntent(IntentConfig{Store: recording})
+	require.NoError(t, err)
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+	require.Len(t, recording.putOptions, 1)
+	require.Len(t, recording.putOptions[0], 1)
+	assert.InDelta(t, (time.Minute + zone.RedemptionGrace).Seconds(), recording.putOptions[0][0].TTL.Seconds(), 5,
+		"the record is put with a TTL ending at the redemption window, as mppx's put with ttlMs")
+	assert.Equal(t, []bool{true}, recording.putOwnExpiry, "the record keeps its own expiry, as mppx's ownExpiry")
+
+	lapsed := *credential
+	lapsed.Challenge.ID = "lapsed"
+	lapsed.Challenge.Expires = time.Now().Add(-zone.RedemptionGrace - time.Minute).UTC().Format(time.RFC3339)
+	intent.saveSettled(ctx, &lapsed, request, mpp.Success(tempo.MethodName, testReceiptHash))
+	assert.Len(t, recording.putOptions, 1, "a record past its window is not written")
+}
+
 func TestTakeSettledPaymentChecksChallengeAndRequest(t *testing.T) {
 	ctx := context.Background()
 	intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore()})
@@ -280,84 +305,146 @@ func TestTakeSettledPaymentChecksChallengeAndRequest(t *testing.T) {
 	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request))
 }
 
-// putUntilStore records the expiries PutUntil writes.
-type putUntilStore struct {
-	*tempo.MemoryStore
-	expiries map[string]time.Time
-}
-
-func (s *putUntilStore) PutUntil(ctx context.Context, key, value string, expiresAt time.Time) error {
-	s.expiries[key] = expiresAt
-	return s.MemoryStore.PutUntil(ctx, key, value, expiresAt)
-}
-
-func TestSaveSettledWritesItsExpiry(t *testing.T) {
+// A server on an earlier release, sharing the Store, recovers a settled
+// payment by claiming the record's ":used" key with PutIfAbsent and then
+// deleting the record. Taking the record claims that key too, so the
+// payment is recovered once whichever server runs first.
+func TestTakeSettledPaymentHonorsEarlierReleaseUseKey(t *testing.T) {
 	ctx := context.Background()
-	store := &putUntilStore{MemoryStore: tempo.NewMemoryStore(), expiries: map[string]time.Time{}}
-	intent, err := NewIntent(IntentConfig{Store: store, ExpireReplayKeys: true})
-	require.NoError(t, err)
 	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
-	expires := time.Now().Add(time.Minute).UTC().Truncate(time.Millisecond)
 	credential := &mpp.Credential{
-		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: expires.Format(time.RFC3339Nano)},
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
 		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
 	}
-	intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
-	key, _ := settledStoreKey(credential)
-	require.Contains(t, store.expiries, key)
-	var record settledRecord
-	value, exists, err := store.Get(ctx, key)
-	require.NoError(t, err)
-	require.True(t, exists)
-	require.NoError(t, json.Unmarshal([]byte(value), &record))
-	assert.Equal(t, record.Expires, store.expiries[key].UnixMilli(), "the Store expires the record with the record")
+	key, ok := settledStoreKey(credential)
+	require.True(t, ok)
 
-	// A record already past its expiry could never be used: nothing is written.
-	past := *credential
-	past.Challenge.ID = "past"
-	past.Challenge.Expires = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
-	intent.saveSettled(ctx, &past, request, mpp.Success(tempo.MethodName, testReceiptHash))
-	pastKey, _ := settledStoreKey(&past)
-	assert.NotContains(t, store.expiries, pastKey)
-	_, exists, err = store.Get(ctx, pastKey)
-	require.NoError(t, err)
-	assert.False(t, exists)
+	t.Run("earlier release claimed first", func(t *testing.T) {
+		st := tempo.NewMemoryStore()
+		intent, err := NewIntent(IntentConfig{Store: st})
+		require.NoError(t, err)
+		intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+		// The earlier release's claim, before it deletes the record.
+		require.NoError(t, st.Put(ctx, key+":used", credential.Challenge.ID))
+
+		assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request))
+		// The earlier release that claimed the use key deletes the record.
+		_, exists, err := st.Get(ctx, key)
+		require.NoError(t, err)
+		assert.True(t, exists, "the record is left to the earlier release")
+	})
+
+	t.Run("this release claims first", func(t *testing.T) {
+		st := tempo.NewMemoryStore()
+		intent, err := NewIntent(IntentConfig{Store: st})
+		require.NoError(t, err)
+		intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+
+		require.NotNil(t, intent.TakeSettledPayment(ctx, credential, request))
+		// An earlier release that read the record before it was deleted
+		// finds the use key taken, so its PutIfAbsent recovers nothing.
+		_, used, err := st.Get(ctx, key+":used")
+		require.NoError(t, err)
+		assert.True(t, used, "the use key is claimed")
+	})
 }
 
-// failingPutUntilStore fails every PutUntil, as Redis before 6.2 refuses SET
-// EXAT.
-type failingPutUntilStore struct {
+// A Store error on the use-key claim leaves the record in place, so a later
+// retry of the same Credential still recovers its Receipt.
+func TestTakeSettledPaymentKeepsRecordWhenUseClaimFails(t *testing.T) {
+	ctx := context.Background()
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	key, ok := settledStoreKey(credential)
+	require.True(t, ok)
+	st := &failNthClaimStore{MemoryStore: tempo.NewMemoryStore(), failOn: 1}
+	intent, err := NewIntent(IntentConfig{Store: st})
+	require.NoError(t, err)
+	intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+	saved, exists, err := st.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request), "a failed claim recovers nothing")
+	restored, exists, err := st.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, exists, "the record is kept")
+	assert.Equal(t, saved, restored)
+
+	receipt := intent.TakeSettledPayment(ctx, credential, request)
+	require.NotNil(t, receipt, "a retry recovers the Receipt")
+	assert.Equal(t, testReceiptHash, receipt.Reference)
+	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request), "the replay is used once")
+}
+
+// A use-key claim that commits but reports an error is told apart from a
+// failed one by reading the use key back: it holds this release's marker, so
+// the Receipt is still recovered, once.
+func TestTakeSettledPaymentRecoversAfterClaimCommittedWithError(t *testing.T) {
+	ctx := context.Background()
+	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
+	credential := &mpp.Credential{
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
+		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
+	}
+	key, ok := settledStoreKey(credential)
+	require.True(t, ok)
+	st := &committedClaimErrorStore{MemoryStore: tempo.NewMemoryStore()}
+	intent, err := NewIntent(IntentConfig{Store: st})
+	require.NoError(t, err)
+	intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
+
+	receipt := intent.TakeSettledPayment(ctx, credential, request)
+	require.NotNil(t, receipt, "the committed claim recovers the Receipt")
+	assert.Equal(t, testReceiptHash, receipt.Reference)
+	_, used, err := st.Get(ctx, key+":used")
+	require.NoError(t, err)
+	assert.True(t, used, "the use key is claimed")
+	assert.Nil(t, intent.TakeSettledPayment(ctx, credential, request), "the replay is used once")
+}
+
+// committedClaimErrorStore commits its first replay claim and then reports
+// an error, as when a store's reply is lost after the write.
+type committedClaimErrorStore struct {
 	*tempo.MemoryStore
 	calls int
 }
 
-func (s *failingPutUntilStore) PutUntil(context.Context, string, string, time.Time) error {
+func (s *committedClaimErrorStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
 	s.calls++
-	return errors.New("ERR syntax error")
+	claimed, err := s.MemoryStore.TryClaim(ctx, key, expires, owner...)
+	if s.calls == 1 && err == nil && claimed {
+		return false, errors.New("store reply lost")
+	}
+	return claimed, err
 }
 
-func TestSaveSettledWritesExpiryOnlyWithExpireReplayKeys(t *testing.T) {
+// Without ExpireReplayKeys the use key is claimed forever, as earlier
+// releases did, so the claim needs no expiring Store command (SET PXAT needs
+// Redis 6.2); with it, the claim expires with the record.
+func TestTakeSettledPaymentUseKeyExpiry(t *testing.T) {
 	ctx := context.Background()
 	request := paymentreplay.Request{Method: "GET", URL: "api.example.com/paid"}
-	expires := time.Now().Add(time.Minute).UTC().Truncate(time.Millisecond)
 	credential := &mpp.Credential{
-		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: expires.Format(time.RFC3339Nano)},
+		Challenge: mpp.ChallengeEcho{ID: "challenge", Expires: mpp.ExpiresIn(time.Minute)},
 		Payload:   map[string]any{"type": "hash", "hash": testReceiptHash},
 	}
-	key, _ := settledStoreKey(credential)
-
-	for _, expireReplayKeys := range []bool{false, true} {
-		store := &failingPutUntilStore{MemoryStore: tempo.NewMemoryStore()}
-		intent, err := NewIntent(IntentConfig{Store: store, ExpireReplayKeys: expireReplayKeys})
+	key, ok := settledStoreKey(credential)
+	require.True(t, ok)
+	for _, expire := range []bool{false, true} {
+		st := &expiringRecordingStore{MemoryStore: tempo.NewMemoryStore(), expiries: map[string]time.Time{}}
+		intent, err := NewIntent(IntentConfig{Store: st, ExpireReplayKeys: expire})
 		require.NoError(t, err)
 		intent.saveSettled(ctx, credential, request, mpp.Success(tempo.MethodName, testReceiptHash))
-		if expireReplayKeys {
-			assert.Equal(t, 1, store.calls)
+		require.NotNil(t, intent.TakeSettledPayment(ctx, credential, request))
+		if expire {
+			assert.Empty(t, st.forever)
+			assert.WithinDuration(t, time.Now().Add(time.Minute+zone.RedemptionGrace), st.expiries[key+":used"], 5*time.Second)
 		} else {
-			assert.Zero(t, store.calls, "without ExpireReplayKeys the record is written with Put")
+			assert.Equal(t, []string{key + ":used"}, st.forever)
 		}
-		_, exists, err := store.Get(ctx, key)
-		require.NoError(t, err)
-		assert.True(t, exists, "the record is stored with Put when PutUntil is not used or fails")
 	}
 }

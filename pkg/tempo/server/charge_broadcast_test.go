@@ -19,6 +19,7 @@ import (
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
 
@@ -609,11 +610,25 @@ func TestChargeFlow_TransactionCredentialWaitsAfterDuplicateSubmission(t *testin
 // ctxStore fails store calls whose context has ended, like a network store.
 type ctxStore struct{ *tempo.MemoryStore }
 
-func (s ctxStore) PutIfAbsent(ctx context.Context, key, value string) (bool, error) {
+func (s ctxStore) TryClaim(ctx context.Context, key string, expires time.Time, owner ...string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return s.MemoryStore.PutIfAbsent(ctx, key, value)
+	return s.MemoryStore.TryClaim(ctx, key, expires, owner...)
+}
+
+func (s ctxStore) ReleaseClaim(ctx context.Context, key, owner string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.MemoryStore.ReleaseClaim(ctx, key, owner)
+}
+
+func (s ctxStore) Update(ctx context.Context, key string, fn store.UpdateFunc) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.MemoryStore.Update(ctx, key, fn)
 }
 
 func (s ctxStore) Delete(ctx context.Context, key string) error {

@@ -19,6 +19,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	mppserver "github.com/tempoxyz/mpp-go/pkg/server"
+	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/rpccache"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/zone"
@@ -92,13 +93,18 @@ type IntentConfig struct {
 	// combined with FeePayerURL or a local FeePayerSigner.
 	HostedFeePayer *HostedFeePayer
 	// Store is required to verify payments. Use a persistent store shared by all
-	// replicas, with atomic PutIfAbsent and no eviction of replay keys.
-	// An explicit tempo.NewMemoryStore() is only suitable for single-process development.
+	// replicas, with no eviction of replay keys, such as redisstore or
+	// sqlstore. It must implement tempo.AtomicStore (an atomic Update).
+	// Replay keys are claimed with store.TryClaim and released with
+	// store.ReleaseClaim, as in mppx, so a store that implements
+	// store.Claimer must also implement store.ClaimReleaser. Replay keys
+	// earlier releases wrote with PutIfAbsent still count as claimed. An
+	// explicit tempo.NewMemoryStore() is only suitable for single-process
+	// development.
 	Store tempo.Store
 	// ExpireReplayKeys lets replay keys expire ten minutes after their
-	// challenge's expiry instead of keeping them forever. Store must implement
-	// tempo.ExpiringStore, whose PutIfAbsentUntil then replaces PutIfAbsent
-	// for replay claims. It is only safe when every credential reaches this
+	// challenge's expiry instead of keeping them forever (until mppx's
+	// largest expiry). It is only safe when every credential reaches this
 	// Intent through server.Mpp, which verifies the challenge ID's HMAC,
 	// including its expiry, before settlement: Verify and Broadcast called
 	// directly trust the credential's echoed expiry, so an expired key would
@@ -186,8 +192,8 @@ type Intent struct {
 	hostedFeePayer *HostedFeePayer
 	// sponsorPolicy is the sponsorship policy every fee token shares.
 	sponsorPolicy FeePayerPolicy
-	store         tempo.Store
-	// expireReplayKeys claims replay keys with tempo.ExpiringStore; see
+	store         tempo.AtomicStore
+	// expireReplayKeys lets replay claims expire; see
 	// IntentConfig.ExpireReplayKeys.
 	expireReplayKeys bool
 	// credentialGrace is IntentConfig.CredentialGrace.
@@ -285,11 +291,11 @@ type validatedChargeCredential struct {
 	challengeBound bool
 }
 
-func hasReplayStore(store tempo.Store) bool {
-	if store == nil {
+func hasReplayStore(s tempo.Store) bool {
+	if s == nil {
 		return false
 	}
-	value := reflect.ValueOf(store)
+	value := reflect.ValueOf(s)
 	switch value.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
 		return !value.IsNil()
@@ -321,10 +327,19 @@ func newIntent(config IntentConfig) (*Intent, error) {
 	if credentialGrace < 0 || credentialGrace > MaxCredentialGrace {
 		return nil, fmt.Errorf("tempo server: CredentialGrace must be between 0 and %s", MaxCredentialGrace)
 	}
-	store := config.Store
-	if config.ExpireReplayKeys {
-		if _, ok := store.(tempo.ExpiringStore); !ok {
-			return nil, fmt.Errorf("tempo server: ExpireReplayKeys requires a Store that implements tempo.ExpiringStore")
+	var replayStore tempo.AtomicStore
+	if config.Store != nil {
+		atomic, ok := config.Store.(tempo.AtomicStore)
+		if !ok {
+			return nil, fmt.Errorf("tempo server: the replay Store must implement tempo.AtomicStore (an atomic Update) to claim replay keys")
+		}
+		replayStore = atomic
+	}
+	// As in mppx, a store with its own TryClaim must release owned claims
+	// atomically: the verifier releases the claims of a failed settlement.
+	if _, claims := replayStore.(store.Claimer); claims {
+		if _, releases := replayStore.(store.ClaimReleaser); !releases {
+			return nil, fmt.Errorf("tempo server: Tempo charge requires a Store with atomic ReleaseClaim support when it implements TryClaim")
 		}
 	}
 	feePayerPolicy, feeTokens, err := resolveFeePayerPolicies(config)
@@ -377,7 +392,7 @@ func newIntent(config IntentConfig) (*Intent, error) {
 		feeToken:         feeToken,
 		hostedFeePayer:   hosted,
 		sponsorPolicy:    resolveSponsorPolicy(config),
-		store:            store,
+		store:            replayStore,
 		expireReplayKeys: config.ExpireReplayKeys,
 		credentialGrace:  credentialGrace,
 
