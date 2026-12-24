@@ -1,5 +1,25 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.15.0`
+
+### Minor Changes
+
+- Removed the deprecated APIs whose counterparts mppx removed: the combined `Verify` intent hook, `Mpp.VerifyCredential`, `ChallengeRebuilder`, the Tempo server's `ZoneCredentialGrace` and the MCP client's `OnPaymentRequired`. `server.NewIntent` now requires a `Broadcast` hook, with `Validate` optional, as mppx's `Method.toServer`.
+- | Removed | Use |
+- | --- | --- |
+- | `server.IntentHooks.Verify`, `server.VerifyFunc` | `server.IntentHooks.Broadcast` (a `server.BroadcastFunc`, same signature), with an optional `Validate` |
+- | `(*server.Mpp).VerifyCredential` | `(*server.Mpp).BroadcastCredential` |
+- | `server.ChallengeRebuilder` (`RebuildChallengeOnFailure`) | Nothing: the retry Challenge is always the original one |
+- | `tempo/server` `Config.ZoneCredentialGrace`, `IntentConfig.ZoneCredentialGrace` | `CredentialGrace` |
+- | `tempo/server` `MaxZoneCredentialGrace` | `MaxCredentialGrace` |
+- | `mcp/client` `Config.OnPaymentRequired`, the `OnPaymentRequired` type | `Config.OnChallenge`: return an error wrapping `ErrPaymentDeclined` to decline, or `(nil, nil)` to pay |
+- | `mcp/client` `WithOnPaymentRequired` | `WithOnChallenge` (`nil` pays without asking) | (by @brendanjryan, [#449](https://github.com/tempoxyz/mpp-go/pull/449))
+
+### Patch Changes
+
+- Raised the Tempo charge server's sponsor gas cap for transactions that carry a key authorization from 8,000,000 to 15,000,000, and scaled their default total fee budget with it (from 5e16 to 3.75e17, the same budget per unit of gas), so a fee payer accepts the first payment from a Tempo ID access key (about 9.7M gas). An explicit `FeePayerPolicy.MaxTotalFee` still replaces the default. (by @brendanjryan, [#444](https://github.com/tempoxyz/mpp-go/pull/444))
+- Fixed `pkg/mcp/jsonrpc` to read a Credential from a request's root-level `_meta` (new `Request.RootMeta`) and to ignore one sent on a notification (a decoded message with no `id` member; a `Request` built in Go is still paid), and servers to bind a Challenge's hex `currency` and `recipient` to the route case-insensitively, as mppx does. The Tempo charge server now fails verification, rather than refusing as replayed, a transaction that reverted onchain before broadcast (with `Details["revertedTransaction"]`) or whose receipt names another hash. (by @brendanjryan, [#451](https://github.com/tempoxyz/mpp-go/pull/451))
+
 ## `github.com/tempoxyz/mpp-go@0.14.1`
 
 ### Patch Changes
