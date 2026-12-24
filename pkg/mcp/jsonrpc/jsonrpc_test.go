@@ -236,3 +236,99 @@ func TestComposeSettlesOnlyTheChosenOffer(t *testing.T) {
 	require.Len(t, offers, 1)
 	assert.Equal(t, "A", offers[0].Request["currency"])
 }
+
+// rootMetaRequest builds a generic JSON-RPC request carrying credential in its
+// root-level _meta, with no params.
+func rootMetaRequest(t *testing.T, id string, credential any) *jsonrpc.Request {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(id),
+		"method":  "eth_getBlockByNumber",
+		"_meta":   map[string]any{mpp.MCPCredentialMetaKey: credential},
+	})
+	require.NoError(t, err)
+	return decodeRequest(t, string(raw))
+}
+
+func TestChargeAcceptsCredentialInRootLevelMeta(t *testing.T) {
+	method := &testMethod{}
+	payment, err := server.New(method, realm, secretKey)
+	require.NoError(t, err)
+	params := server.ChargeParams{Amount: "1", Currency: "A"}
+
+	offered, err := jsonrpc.Charge(context.Background(), payment, decodeRequest(t, `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber"}`), params)
+	require.NoError(t, err)
+	credential := paymentData(t, offered).Challenges[0].NewCredential(map[string]any{"token": "valid"})
+
+	paid, err := jsonrpc.Charge(context.Background(), payment, rootMetaRequest(t, "2", credential), params)
+	require.NoError(t, err)
+	require.False(t, paid.IsChallenge(), "a root-level Credential is read")
+	assert.Equal(t, "A", paid.Receipt.Reference)
+	assert.Equal(t, []string{"A"}, method.recorded())
+
+	malformed, err := jsonrpc.Charge(context.Background(), payment, rootMetaRequest(t, "3", map[string]any{"challenge": map[string]any{}, "payload": map[string]any{}}), params)
+	require.NoError(t, err)
+	assert.EqualValues(t, mpp.MCPInvalidParamsCode, malformed.Challenge.Error.Code)
+	assert.Equal(t, string(mpp.ErrorTypeMalformedCredential), paymentData(t, malformed).Problem["type"])
+	assert.Equal(t, []string{"A"}, method.recorded())
+}
+
+func TestComposeAcceptsCredentialInRootLevelMeta(t *testing.T) {
+	method := &testMethod{}
+	payment, err := server.New(method, realm, secretKey)
+	require.NoError(t, err)
+	config := server.ComposeConfig{Mpp: payment, Params: server.ChargeParams{Amount: "1", Currency: "A"}}
+
+	offered, err := jsonrpc.Compose(context.Background(), decodeRequest(t, `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber"}`), config)
+	require.NoError(t, err)
+	credential := paymentData(t, offered).Challenges[0].NewCredential(map[string]any{"token": "valid"})
+
+	paid, err := jsonrpc.Compose(context.Background(), rootMetaRequest(t, "2", credential), config)
+	require.NoError(t, err)
+	require.False(t, paid.IsChallenge(), "a root-level Credential is read")
+	assert.Equal(t, []string{"A"}, method.recorded())
+}
+
+func TestNotificationCredentialIsIgnored(t *testing.T) {
+	method := &testMethod{}
+	var failures int
+	payment, err := server.New(method, realm, secretKey, server.WithEvents(server.Events{
+		PaymentFailed: func(context.Context, *mpp.Credential, error) { failures++ },
+	}))
+	require.NoError(t, err)
+	params := server.ChargeParams{Amount: "1", Currency: "A"}
+	configs := []server.ComposeConfig{{Mpp: payment, Params: params}}
+
+	offered, err := jsonrpc.Charge(context.Background(), payment, decodeRequest(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call"}`), params)
+	require.NoError(t, err)
+	credential := paymentData(t, offered).Challenges[0].NewCredential(map[string]any{"token": "valid"})
+	encoded, err := json.Marshal(credential)
+	require.NoError(t, err)
+
+	for name, raw := range map[string]string{
+		"params._meta": `{"jsonrpc":"2.0","method":"tools/call","params":{"_meta":{"` + mpp.MCPCredentialMetaKey + `":` + string(encoded) + `}}}`,
+		"root _meta":   `{"jsonrpc":"2.0","method":"tools/call","_meta":{"` + mpp.MCPCredentialMetaKey + `":` + string(encoded) + `}}`,
+	} {
+		notification := decodeRequest(t, raw)
+		require.Empty(t, notification.ID)
+
+		charged, err := jsonrpc.Charge(context.Background(), payment, notification, params)
+		require.NoError(t, err)
+		require.True(t, charged.IsChallenge(), name)
+		assert.Equal(t, string(mpp.ErrorTypePaymentRequired), paymentData(t, charged).Problem["type"], name)
+
+		composed, err := jsonrpc.Compose(context.Background(), notification, configs...)
+		require.NoError(t, err)
+		require.True(t, composed.IsChallenge(), name)
+		assert.Equal(t, string(mpp.ErrorTypePaymentRequired), paymentData(t, composed).Problem["type"], name)
+	}
+	assert.Empty(t, method.recorded(), "a notification's Credential is never verified")
+	assert.Zero(t, failures)
+
+	// An id of null is still a request.
+	paid, err := jsonrpc.Charge(context.Background(), payment, paidRequest(t, "null", credential), params)
+	require.NoError(t, err)
+	require.False(t, paid.IsChallenge())
+	assert.Equal(t, []string{"A"}, method.recorded())
+}

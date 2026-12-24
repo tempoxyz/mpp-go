@@ -352,7 +352,7 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 			continue
 		}
 		for _, request := range requests {
-			if mpp.ChallengeBoundJSONEqual(echoedRequest, request) {
+			if requestBindingEqual(echoedRequest, request) {
 				return entry, true, nil
 			}
 		}

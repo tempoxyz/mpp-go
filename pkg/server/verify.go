@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/challengemeta"
@@ -231,7 +233,7 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 		return challengeResultError(challenge, mpp.ErrInvalidChallenge(echoed.ID, "intent mismatch"))
 	}
 
-	if !mpp.ChallengeBoundJSONEqual(echoedRequest, params.Request) {
+	if !requestBindingEqual(echoedRequest, params.Request) {
 		return challengeResultError(challenge, mpp.ErrInvalidChallenge(
 			echoed.ID,
 			"credential request does not match this route's requirements",
@@ -376,6 +378,47 @@ func echoedRequestMap(cred *mpp.Credential) (map[string]any, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+// hexAddressPattern matches an EVM address: 0x and 40 hex digits.
+var hexAddressPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)
+
+// bindingAddressKeys are the request fields, top-level and in methodDetails,
+// whose hex addresses bind case-insensitively.
+var bindingAddressKeys = []string{"currency", "recipient"}
+
+// requestBindingEqual reports whether a Credential's echoed request matches a
+// route's request. Hex currency and recipient addresses compare
+// case-insensitively, as mppx does, so a Challenge issued with a checksummed
+// address binds to a route that carries it in lowercase; every other value,
+// including other 0x-prefixed identifiers, compares exactly. The challenge ID
+// still binds the exact echoed request.
+func requestBindingEqual(echoed, route map[string]any) bool {
+	return mpp.ChallengeBoundJSONEqual(lowercaseBindingAddresses(echoed), lowercaseBindingAddresses(route))
+}
+
+// lowercaseBindingAddresses returns a copy of request with its hex currency
+// and recipient addresses lowercased, leaving request unchanged.
+func lowercaseBindingAddresses(request map[string]any) map[string]any {
+	if request == nil {
+		return nil
+	}
+	out := maps.Clone(request)
+	lowercaseAddresses(out)
+	if details, ok := out["methodDetails"].(map[string]any); ok {
+		details = maps.Clone(details)
+		lowercaseAddresses(details)
+		out["methodDetails"] = details
+	}
+	return out
+}
+
+func lowercaseAddresses(fields map[string]any) {
+	for _, key := range bindingAddressKeys {
+		if value, ok := fields[key].(string); ok && hexAddressPattern.MatchString(value) {
+			fields[key] = strings.ToLower(value)
+		}
+	}
 }
 
 // echoedChallengeOpts reconstructs ChallengeOptions from a credential's echoed challenge.

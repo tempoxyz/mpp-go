@@ -2,7 +2,11 @@
 // messages, without an MCP SDK, matching mppx's raw MCP server transport
 // (Transport.mcp()):
 //
-//   - Credentials are read from params._meta["org.paymentauth/credential"].
+//   - Credentials are read from _meta["org.paymentauth/credential"] in params
+//     (MCP), or else at the message root (generic JSON-RPC).
+//   - A notification (a request without an id) carries no Credential: one it
+//     sends is ignored, so the route answers with a Challenge and the paid
+//     operation never runs. A request with "id": null is still a request.
 //   - Payment errors are JSON-RPC error responses with the request's id and
 //     codes -32042 (payment required), -32043 (verification failed), -32602
 //     (malformed credential) or -32603 (internal error), carrying
@@ -39,10 +43,17 @@ const Version = "2.0"
 // Request is a JSON-RPC request carrying an MCP method call, such as
 // tools/call. Params holds the method's params, including _meta.
 type Request struct {
-	JSONRPC string          `json:"jsonrpc,omitempty"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  map[string]any  `json:"params,omitempty"`
+	JSONRPC string `json:"jsonrpc,omitempty"`
+	// ID is the request's id, kept as received. Empty means the message has
+	// no id member, so it is a notification and its Credential is ignored;
+	// an id of null decodes as "null" and is a request.
+	ID     json.RawMessage `json:"id,omitempty"`
+	Method string          `json:"method"`
+	Params map[string]any  `json:"params,omitempty"`
+	// RootMeta is the message's root-level _meta, where generic JSON-RPC
+	// requests carry the Credential. A Credential in params._meta is read
+	// first.
+	RootMeta map[string]any `json:"_meta,omitempty"`
 }
 
 // UnmarshalJSON decodes numbers as json.Number, so integers above 2^53 in the
@@ -152,11 +163,12 @@ func (r *Result) WithReceipt(response *Response) *Response {
 }
 
 // Charge runs payment.Charge for a JSON-RPC request, reading the Credential
-// from params._meta instead of HTTP headers. Leave the credential fields of
+// from params._meta, or else the root-level _meta, instead of HTTP headers.
+// A notification's Credential is ignored. Leave the credential fields of
 // params empty. It returns an error only when no Challenge could be issued,
 // such as for invalid params.
 func Charge(ctx context.Context, payment *server.Mpp, req *Request, params server.ChargeParams) (*Result, error) {
-	outcome, err := mcppayment.Charge(ctx, payment, req.Meta(), params)
+	outcome, err := mcppayment.Charge(ctx, payment, credentialMeta(req), params)
 	return toResult(req, outcome, err)
 }
 
@@ -165,8 +177,24 @@ func Charge(ctx context.Context, payment *server.Mpp, req *Request, params serve
 // Credential is verified against the offer it echoes, so only that offer is
 // settled.
 func Compose(ctx context.Context, req *Request, configs ...server.ComposeConfig) (*Result, error) {
-	outcome, err := mcppayment.Compose(ctx, req.Meta(), configs...)
+	outcome, err := mcppayment.Compose(ctx, credentialMeta(req), configs...)
 	return toResult(req, outcome, err)
+}
+
+// credentialMeta returns the _meta to read the Credential from: params._meta
+// when it carries one, else the root-level _meta, as mppx's Transport.mcp()
+// accepts both placements. A notification (no id member) gets no response, so
+// it cannot carry a payment flow: its Credential is never read.
+func credentialMeta(req *Request) map[string]any {
+	if req == nil || len(req.ID) == 0 {
+		return nil
+	}
+	if meta := req.Meta(); meta != nil {
+		if _, ok := meta[mpp.MCPCredentialMetaKey]; ok {
+			return meta
+		}
+	}
+	return req.RootMeta
 }
 
 func toResult(req *Request, outcome *mcppayment.Outcome, err error) (*Result, error) {

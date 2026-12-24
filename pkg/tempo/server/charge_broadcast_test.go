@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -957,6 +958,142 @@ func TestChargeFlow_AmbiguousSendErrorIsOutcomeUnknown(t *testing.T) {
 			_, exists, err := store.Get(ctx, broadcastStoreKey(mustTxHash(rpc.sentRawTxs[0])))
 			require.NoError(t, err)
 			assert.True(t, exists)
+		})
+	}
+}
+
+// settledElsewhere has another server, sharing the chain but not the replay
+// records, settle credential, and returns the hash of the transaction it
+// broadcast.
+func settledElsewhere(t *testing.T, feePayer bool) (*mockRPC, tempo.ChargeRequest, *mpp.Credential, func() IntentConfig, string) {
+	t.Helper()
+	ctx := context.Background()
+	request := buildRequest(t, feePayer, nil)
+	rpc := newMockRPC(request)
+	config := func() IntentConfig {
+		config := IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc}
+		if feePayer {
+			config.FeePayerPrivateKey = feePayerKey
+		}
+		return config
+	}
+	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
+	require.NoError(t, err)
+	other, err := NewIntent(config())
+	require.NoError(t, err)
+	_, err = other.Verify(ctx, credential, request.Map())
+	require.NoError(t, err)
+	require.Len(t, rpc.sentRawTxs, 1)
+	rpc.onCall = drainedBalanceCall
+	return rpc, request, credential, config, mustTxHash(rpc.sentRawTxs[0])
+}
+
+// A transaction already on chain and reverted before this server broadcasts
+// it can never settle, whoever broadcast it, so it fails verification with
+// the reverted hash rather than as a replay, as in mppx, and nothing is sent.
+func TestChargeFlow_TransactionRevertedBeforeBroadcastReportsRevertedTransaction(t *testing.T) {
+	for _, feePayer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("feePayer=%t", feePayer), func(t *testing.T) {
+			ctx := context.Background()
+			rpc, request, credential, config, hash := settledElsewhere(t, feePayer)
+			rpc.receipts[hash]["status"] = "0x0"
+			intent, err := NewIntent(config())
+			require.NoError(t, err)
+
+			for range 2 {
+				_, err = intent.Verify(ctx, credential, request.Map())
+				require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+				require.NotErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+				var paymentErr *mpp.PaymentError
+				require.ErrorAs(t, err, &paymentErr)
+				assert.Equal(t, map[string]any{"revertedTransaction": hash}, paymentErr.Details)
+			}
+			assert.Len(t, rpc.sentRawTxs, 1)
+		})
+	}
+}
+
+// A receipt looked up before broadcast for another transaction hash fails
+// verification, as in mppx, and nothing is sent.
+func TestChargeFlow_IncludedReceiptForAnotherHashFailsVerification(t *testing.T) {
+	for _, feePayer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("feePayer=%t", feePayer), func(t *testing.T) {
+			ctx := context.Background()
+			rpc, request, credential, config, hash := settledElsewhere(t, feePayer)
+			rpc.receipts[hash]["transactionHash"] = "0x" + strings.Repeat("aa", 32)
+			intent, err := NewIntent(config())
+			require.NoError(t, err)
+
+			_, err = intent.Verify(ctx, credential, request.Map())
+			require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+			require.NotErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+			require.ErrorContains(t, err, "receipt transaction hash does not match the signed transaction")
+			assert.Len(t, rpc.sentRawTxs, 1)
+		})
+	}
+}
+
+// A first broadcast that the node already holds from someone else leaves no
+// broadcast record, sponsored or challenge-bound, as in mppx: once that copy
+// lands, a retry is refused as already on chain instead of settling it as
+// this server's own.
+func TestChargeFlow_DuplicateOfAnotherSubmissionLeavesNoBroadcastRecord(t *testing.T) {
+	t.Parallel()
+	for _, feePayer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("feePayer=%t", feePayer), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			request := buildRequest(t, feePayer, nil)
+			rpc := newMockRPC(request)
+			var mu sync.Mutex
+			var receipt map[string]any
+			landed := false
+			rpc.onSend = func(raw string) (string, map[string]any, error) {
+				tx, err := deserializeTestTx(raw)
+				if err != nil {
+					return "", nil, err
+				}
+				sender, err := tempotx.VerifySignature(tx)
+				if err != nil {
+					return "", nil, err
+				}
+				mu.Lock()
+				receipt = buildReceipt(raw, request, sender)
+				mu.Unlock()
+				return "", nil, fmt.Errorf("eth_sendRawTransaction: %w", &temporpc.JSONRPCError{Code: -32000, Message: "already known"})
+			}
+			rpc.onGetReceipt = func(string) (*temporpc.JSONRPCResponse, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if !landed {
+					return &temporpc.JSONRPCResponse{}, nil
+				}
+				return &temporpc.JSONRPCResponse{Result: receipt}, nil
+			}
+			credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
+			require.NoError(t, err)
+			store := tempo.NewMemoryStore()
+			config := IntentConfig{Store: store, RPC: rpc}
+			if feePayer {
+				config.FeePayerPrivateKey = feePayerKey
+			}
+			intent, err := NewIntent(config)
+			require.NoError(t, err)
+
+			_, err = intent.Verify(ctx, credential, request.Map())
+			require.ErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
+			require.Len(t, rpc.sentRawTxs, 1)
+			_, exists, err := store.Get(ctx, broadcastStoreKey(mustTxHash(rpc.sentRawTxs[0])))
+			require.NoError(t, err)
+			assert.False(t, exists, "a duplicate of someone else's submission leaves no broadcast record")
+
+			mu.Lock()
+			landed = true
+			mu.Unlock()
+			_, err = intent.Verify(ctx, credential, request.Map())
+			require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+			require.ErrorContains(t, err, "transaction is already on chain")
+			assert.Len(t, rpc.sentRawTxs, 1)
 		})
 	}
 }
