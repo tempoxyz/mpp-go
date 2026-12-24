@@ -74,16 +74,6 @@ func TestStackedMiddleware_InnerDeclineBlocksOuterPayment(t *testing.T) {
 	assert.Equal(t, int32(0), outerMethod.calls.Load(), "outer method must not create a credential")
 	assert.Equal(t, int32(0), outerHookCalled.Load(), "outer OnChallenge hook must not be called")
 	assert.Equal(t, int32(0), innerMethod.calls.Load(), "inner method must not create a credential (declined before)")
-
-	// The error must NOT be treated as a payment-required error by the
-	// outer layer: IsPaymentRequiredError must return false.
-	assert.False(t, mcpclient.IsPaymentRequiredError(err),
-		"a declined payment must not look like a payment-required answer")
-
-	// errors.As must NOT find a *jsonrpc.Error through the wrapped error.
-	var wireErr *jsonrpc.Error
-	assert.False(t, errors.As(err, &wireErr),
-		"*jsonrpc.Error must be hidden from errors.As so outer layers cannot retry")
 }
 
 // originRefusingMethod matches "test"/"charge" but always refuses the origin.
@@ -132,12 +122,6 @@ func TestStackedMiddleware_InnerOriginRefusalBlocksOuter(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, int32(0), inner.calls.Load(), "inner method must not create a credential (origin refused)")
 	assert.Equal(t, int32(0), outerMethod.calls.Load(), "outer method must not create a credential after inner origin refusal")
-	assert.False(t, mcpclient.IsPaymentRequiredError(err),
-		"an origin-refused payment must not look like a payment-required answer")
-
-	var wireErr *jsonrpc.Error
-	assert.False(t, errors.As(err, &wireErr),
-		"*jsonrpc.Error must be hidden from errors.As after origin refusal")
 }
 
 // wrongNameMethod is a client method whose name never matches the server's
@@ -183,10 +167,42 @@ func TestStackedMiddleware_InnerNoMethodBlocksOuter(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, int32(0), inner.calls.Load(), "wrong-name method must not create a credential")
 	assert.Equal(t, int32(0), outerMethod.calls.Load(), "outer method must not create a credential when inner has no match")
-	assert.False(t, mcpclient.IsPaymentRequiredError(err),
-		"a no-method error must not look like a payment-required answer")
+	assert.True(t, errors.Is(err, client.ErrNoMethodFound), "error must match ErrNoMethodFound, got: %v", err)
+}
 
+// TestSingleLayer_DeclinePreservesErrorChain verifies that a single-layer
+// decline still exposes the server's *jsonrpc.Error via errors.As and
+// IsPaymentRequiredError, so single-layer behavior is unchanged from main.
+func TestSingleLayer_DeclinePreservesErrorChain(t *testing.T) {
+	serverMethod := &testMethod{}
+	payment := newPayment(t, serverMethod)
+	srv := newServer(chargeHandler(payment))
+
+	method := &trackingMethod{token: "single"}
+
+	c := mcp.NewClient(&mcp.Implementation{Name: "single-decline", Version: "1.0.0"}, nil)
+
+	c.AddSendingMiddleware(mcpclient.Middleware(mcpclient.Config{
+		Methods: []client.Method{method},
+		OnChallenge: func(_ context.Context, _ *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			return nil, mcpclient.ErrPaymentDeclined
+		},
+	}))
+
+	session := connect(t, srv, c)
+	_, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "premium"})
+
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, client.ErrPaymentDeclined), "error must match ErrPaymentDeclined")
+
+	// The error chain must still expose the server's *jsonrpc.Error,
+	// preserving single-layer behavior from main.
 	var wireErr *jsonrpc.Error
-	assert.False(t, errors.As(err, &wireErr),
-		"*jsonrpc.Error must be hidden from errors.As after no-method refusal")
+	assert.True(t, errors.As(err, &wireErr),
+		"*jsonrpc.Error must be reachable via errors.As for single-layer clients")
+
+	// IsPaymentRequiredError must still return true for a single-layer
+	// decline, as it did on main before the stacked-layer fix.
+	assert.True(t, mcpclient.IsPaymentRequiredError(err),
+		"IsPaymentRequiredError must remain true for single-layer decline errors")
 }
