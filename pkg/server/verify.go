@@ -1,13 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/challengemeta"
@@ -231,7 +235,7 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 		return challengeResultError(challenge, mpp.ErrInvalidChallenge(echoed.ID, "intent mismatch"))
 	}
 
-	if !mpp.ChallengeBoundJSONEqual(echoedRequest, params.Request) {
+	if !requestBindingEqual(echoedRequest, params.Request) {
 		return challengeResultError(challenge, mpp.ErrInvalidChallenge(
 			echoed.ID,
 			"credential request does not match this route's requirements",
@@ -376,6 +380,83 @@ func echoedRequestMap(cred *mpp.Credential) (map[string]any, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+// hexAddressPattern matches an EVM address: 0x and 40 hex digits.
+var hexAddressPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)
+
+// bindingAddressKeys are the request fields, top-level and in methodDetails,
+// whose hex addresses bind case-insensitively.
+var bindingAddressKeys = []string{"currency", "recipient"}
+
+// requestBindingEqual reports whether a Credential's echoed request matches a
+// route's request. Hex currency and recipient addresses compare
+// case-insensitively, as mppx does, so a Challenge issued with a checksummed
+// address binds to a route that carries it in lowercase; every other value,
+// including other 0x-prefixed identifiers, compares exactly. The challenge ID
+// still binds the exact echoed request.
+func requestBindingEqual(echoed, route map[string]any) bool {
+	if mpp.ChallengeBoundJSONEqual(echoed, route) {
+		return true
+	}
+	echoed, ok := jsonRequestMap(echoed)
+	if !ok {
+		return false
+	}
+	route, ok = jsonRequestMap(route)
+	if !ok {
+		return false
+	}
+	return mpp.ChallengeBoundJSONEqual(lowercaseBindingAddresses(echoed), lowercaseBindingAddresses(route))
+}
+
+// jsonRequestMap returns request as decoded JSON: its JSON encoding, the one
+// the challenge-bound comparison canonicalizes, decoded into map[string]any
+// with exact numbers. A route request may hold Go-typed values, such as a
+// named string type or a map[string]string or struct methodDetails, while an
+// echoed request is always decoded JSON, so both are compared in this shape.
+func jsonRequestMap(request map[string]any) (map[string]any, bool) {
+	if request == nil {
+		return nil, true
+	}
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(request); err != nil {
+		return nil, false
+	}
+	decoder := json.NewDecoder(&buf)
+	decoder.UseNumber()
+	var decoded map[string]any
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
+// lowercaseBindingAddresses returns a copy of request, which must be decoded
+// JSON (jsonRequestMap), with its hex currency and recipient addresses
+// lowercased, leaving request unchanged.
+func lowercaseBindingAddresses(request map[string]any) map[string]any {
+	if request == nil {
+		return nil
+	}
+	out := maps.Clone(request)
+	lowercaseAddresses(out)
+	if details, ok := out["methodDetails"].(map[string]any); ok {
+		details = maps.Clone(details)
+		lowercaseAddresses(details)
+		out["methodDetails"] = details
+	}
+	return out
+}
+
+func lowercaseAddresses(fields map[string]any) {
+	for _, key := range bindingAddressKeys {
+		if value, ok := fields[key].(string); ok && hexAddressPattern.MatchString(value) {
+			fields[key] = strings.ToLower(value)
+		}
+	}
 }
 
 // echoedChallengeOpts reconstructs ChallengeOptions from a credential's echoed challenge.

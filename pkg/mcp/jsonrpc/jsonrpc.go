@@ -2,7 +2,13 @@
 // messages, without an MCP SDK, matching mppx's raw MCP server transport
 // (Transport.mcp()):
 //
-//   - Credentials are read from params._meta["org.paymentauth/credential"].
+//   - Credentials are read from _meta["org.paymentauth/credential"] in params
+//     (MCP), or else at the message root (generic JSON-RPC).
+//   - A notification (a decoded message without an id member) carries no
+//     Credential: one it sends is ignored, so the route answers with a
+//     Challenge and the paid operation never runs. A message with "id": null
+//     is still a request, and so is a Request built in Go, with or without
+//     an ID.
 //   - Payment errors are JSON-RPC error responses with the request's id and
 //     codes -32042 (payment required), -32043 (verification failed), -32602
 //     (malformed credential) or -32603 (internal error), carrying
@@ -39,24 +45,78 @@ const Version = "2.0"
 // Request is a JSON-RPC request carrying an MCP method call, such as
 // tools/call. Params holds the method's params, including _meta.
 type Request struct {
-	JSONRPC string          `json:"jsonrpc,omitempty"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  map[string]any  `json:"params,omitempty"`
+	JSONRPC string `json:"jsonrpc,omitempty"`
+	// ID is the request's id, kept as received; an id of null decodes as
+	// "null". A decoded message without an id member is a notification, so
+	// its Credential is ignored. A Request built in Go is never a
+	// notification, with or without an ID.
+	ID     json.RawMessage `json:"id,omitempty"`
+	Method string          `json:"method"`
+	Params map[string]any  `json:"params,omitempty"`
+	// RootMeta is the message's root-level _meta, where generic JSON-RPC
+	// requests carry the Credential. A Credential in params._meta is read
+	// first.
+	RootMeta map[string]any `json:"_meta,omitempty"`
+
+	// notification is set by UnmarshalJSON for a message without an id
+	// member.
+	notification bool
 }
 
 // UnmarshalJSON decodes numbers as json.Number, so integers above 2^53 in the
 // Credential survive re-encoding and still match the Challenge they echo.
+//
+// Params and the root-level _meta are decoded only when they are JSON
+// objects: positional (array) params leave Params nil, and a root-level _meta
+// that is not an object is ignored, so a Credential in the other placement is
+// still read.
 func (r *Request) UnmarshalJSON(data []byte) error {
 	type request Request
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	var decoded request
-	if err := decoder.Decode(&decoded); err != nil {
+	var decoded struct {
+		request
+		// These shadow the embedded fields so any JSON value decodes.
+		Params   json.RawMessage `json:"params,omitempty"`
+		RootMeta json.RawMessage `json:"_meta,omitempty"`
+	}
+	if err := decodeWithNumbers(data, &decoded); err != nil {
 		return err
 	}
-	*r = Request(decoded)
+	params, err := decodeObject(decoded.Params)
+	if err != nil {
+		return err
+	}
+	rootMeta, err := decodeObject(decoded.RootMeta)
+	if err != nil {
+		return err
+	}
+	out := Request(decoded.request)
+	out.Params = params
+	out.RootMeta = rootMeta
+	// An id member always decodes to at least "null", so an empty ID means
+	// the message had none.
+	out.notification = len(out.ID) == 0
+	*r = out
 	return nil
+}
+
+// decodeObject decodes raw as a JSON object, returning nil for any other
+// JSON value, including null.
+func decodeObject(raw json.RawMessage) (map[string]any, error) {
+	trimmed := bytes.TrimLeft(raw, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, nil
+	}
+	var object map[string]any
+	if err := decodeWithNumbers(trimmed, &object); err != nil {
+		return nil, err
+	}
+	return object, nil
+}
+
+func decodeWithNumbers(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode(v)
 }
 
 // Meta returns the request's params._meta, or nil when it has none.
@@ -152,11 +212,12 @@ func (r *Result) WithReceipt(response *Response) *Response {
 }
 
 // Charge runs payment.Charge for a JSON-RPC request, reading the Credential
-// from params._meta instead of HTTP headers. Leave the credential fields of
+// from params._meta, or else the root-level _meta, instead of HTTP headers.
+// A notification's Credential is ignored. Leave the credential fields of
 // params empty. It returns an error only when no Challenge could be issued,
 // such as for invalid params.
 func Charge(ctx context.Context, payment *server.Mpp, req *Request, params server.ChargeParams) (*Result, error) {
-	outcome, err := mcppayment.Charge(ctx, payment, req.Meta(), params)
+	outcome, err := mcppayment.Charge(ctx, payment, credentialMeta(req), params)
 	return toResult(req, outcome, err)
 }
 
@@ -165,8 +226,24 @@ func Charge(ctx context.Context, payment *server.Mpp, req *Request, params serve
 // Credential is verified against the offer it echoes, so only that offer is
 // settled.
 func Compose(ctx context.Context, req *Request, configs ...server.ComposeConfig) (*Result, error) {
-	outcome, err := mcppayment.Compose(ctx, req.Meta(), configs...)
+	outcome, err := mcppayment.Compose(ctx, credentialMeta(req), configs...)
 	return toResult(req, outcome, err)
+}
+
+// credentialMeta returns the _meta to read the Credential from: params._meta
+// when it carries one, else the root-level _meta, as mppx's Transport.mcp()
+// accepts both placements. A decoded notification (no id member) gets no
+// response, so it cannot carry a payment flow: its Credential is never read.
+func credentialMeta(req *Request) map[string]any {
+	if req == nil || (req.notification && len(req.ID) == 0) {
+		return nil
+	}
+	if meta := req.Meta(); meta != nil {
+		if _, ok := meta[mpp.MCPCredentialMetaKey]; ok {
+			return meta
+		}
+	}
+	return req.RootMeta
 }
 
 func toResult(req *Request, outcome *mcppayment.Outcome, err error) (*Result, error) {

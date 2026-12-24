@@ -448,11 +448,16 @@ func (i *Intent) broadcastTransaction(
 		i.forgetBroadcast(storeCtx, hash, client)
 	}
 	if txHash, err = rpc.SendRawTransaction(ctx, serialized); err != nil {
-		// A first broadcast of an unsponsored transaction that the node
-		// already holds was submitted by someone else: another server, or
-		// anyone who saw it pending. Its receipt proves nothing for this
-		// credential unless a transfer carries this challenge's attribution
-		// memo, and this attempt's record must not let a retry settle it.
+		// A first broadcast of an unsponsored transaction without this
+		// challenge's attribution memo that the node already holds was
+		// submitted by someone else: another server, or anyone who saw it
+		// pending. Its receipt proves nothing for this credential, so this
+		// attempt's record must not let a retry settle it, and the answer is
+		// final: the transaction is refused as replayed, as once it lands
+		// (rejectIncludedTransaction). A sponsored transaction's final bytes
+		// come from this server, and a challenge-bound one pays this
+		// challenge whoever sent it, so their records stay: the duplicate
+		// may be this server's own send, resent by the transport.
 		if txsend.IsDuplicateSubmission(err) && recordedHash && !request.MethodDetails.FeePayer && !validated.challengeBound {
 			forgetRefused()
 			return nil, mpp.WithPaymentStage(mpp.ErrVerificationFailed("transaction was already submitted elsewhere"), stageSendRawTransaction)
@@ -692,18 +697,6 @@ func isBroadcastRefused(err error) bool {
 	return !strings.Contains(message, "timeout") && !strings.Contains(message, "timed out")
 }
 
-// rejectIncludedTransaction looks up, once and without polling, the receipt
-// of the transaction with hash before this server broadcasts it. It returns
-// nil when the transaction is not on chain yet. One already on chain,
-// reverted or not, fails as a replay (invalid-challenge): another server, or an
-// earlier settlement whose replay record expired or is kept elsewhere, may
-// already have counted it, so it never pays a credential, as in mppx. The
-// exception is a transaction this server broadcast itself for challengeID
-// (recordBroadcast) whose settlement failed afterwards, such as on a receipt
-// timeout, a replay store write error or an unknown outcome: its receipt is
-// returned so the retry settles it. A failed lookup fails too: only a
-// transaction seen not yet on chain here may be recovered after its
-// broadcast returns an error.
 // isOwnBroadcast reports whether this server recorded broadcasting the
 // transaction with hash for challengeID (see recordBroadcast).
 func (i *Intent) isOwnBroadcast(ctx context.Context, hash, challengeID string) (bool, error) {
@@ -726,6 +719,20 @@ func (i *Intent) isOwnSponsoredBroadcast(ctx context.Context, clientHash, challe
 	return exists && ok && recordedChallenge == challengeID && hash != "", nil
 }
 
+// rejectIncludedTransaction looks up, once and without polling, the receipt
+// of the transaction with hash before this server broadcasts it. It returns
+// nil when the transaction is not on chain yet. A failed lookup fails too:
+// only a transaction seen not yet on chain here may be recovered after its
+// broadcast returns an error. As in mppx, a receipt for another hash fails
+// verification, and a reverted one fails with Details["revertedTransaction"]
+// set to hash, whoever broadcast it, since it can never settle. A successful
+// one fails as a replay (invalid-challenge): another server, or an earlier
+// settlement whose replay record expired or is kept elsewhere, may already
+// have counted it, so it never pays a credential. The exception is a
+// transaction this server broadcast itself for challengeID (recordBroadcast)
+// whose settlement failed afterwards, such as on a receipt timeout, a replay
+// store write error or an unknown outcome: its receipt is returned so the
+// retry settles it.
 func (i *Intent) rejectIncludedTransaction(ctx context.Context, rpc tempo.RPCClient, hash, challengeID string) (map[string]any, error) {
 	response, err := rpc.SendRequest(ctx, "eth_getTransactionReceipt", hash)
 	if err != nil || response.CheckError() != nil {
@@ -734,6 +741,12 @@ func (i *Intent) rejectIncludedTransaction(ctx context.Context, rpc tempo.RPCCli
 	receipt, ok := response.Result.(map[string]any)
 	if !ok || len(receipt) == 0 {
 		return nil, nil
+	}
+	if receiptHash, _ := receipt["transactionHash"].(string); receiptHash != "" && !strings.EqualFold(receiptHash, hash) {
+		return nil, mpp.ErrVerificationFailed("receipt transaction hash does not match the signed transaction")
+	}
+	if asString(receipt["status"]) != "0x1" {
+		return nil, transactionRevertedError(hash)
 	}
 	recorded, exists, err := i.store.Get(ctx, broadcastStoreKey(hash))
 	if err != nil {
