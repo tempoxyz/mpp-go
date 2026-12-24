@@ -291,10 +291,13 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		}
 		if resp.StatusCode != http.StatusPaymentRequired {
 			if unknown != nil && resp.StatusCode >= http.StatusBadRequest {
-				// An error answering the Credential sent again doesn't say
-				// that its payment failed.
-				closeUnread(resp)
-				return nil, recordPaymentUnknown(req, unknown)
+				if _, receiptErr := mpp.ReceiptFromResponse(resp); receiptErr != nil {
+					// An error answering the Credential sent again doesn't
+					// say that its payment failed, unless a Receipt says that
+					// it settled.
+					closeUnread(resp)
+					return nil, recordPaymentUnknown(req, unknown.withLaterAnswer(resp, nil))
+				}
 			}
 			return resp, nil
 		}
@@ -348,7 +351,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			}
 			closeUnread(resp)
 			if !resend {
-				return nil, recordPaymentUnknown(req, unknown)
+				return nil, recordPaymentUnknown(req, unknown.withLaterAnswer(resp, problem))
 			}
 			setPaymentCredential(retry.Header, sentHeader, sentAuthorization)
 			request = retry
@@ -584,15 +587,18 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 // PaymentOutcomeUnknownError is returned by Transport.RoundTrip, and so by
 // Client.Do wrapped in a *url.Error, when the request carrying a payment
 // credential failed without a response or the server reported an unknown
-// settlement outcome. When a server answers a credential the Transport sent
-// with payment-outcome-unknown, the Transport first sends that same credential
-// again, within its retry limit, and returns this error when the request still
-// ends without a settled payment. That includes a credential the caller
+// settlement outcome. That includes a credential the caller
 // set on the request itself (any header whose value uses the Payment scheme).
 // It is also returned when a push credential the Transport sent (a Tempo hash
 // or zone credential, whose payment is already on chain) is answered with a
 // 402 offering a new Challenge: paying it would pay twice, so TransactionHash
 // names the payment to reconcile instead, as mppx does.
+//
+// A credential the Transport created, other than a push credential, is first
+// sent again, unchanged and within the retry limit, when the server answers it
+// with payment-outcome-unknown. This error is returned when the request still
+// ends without a settled payment.
+//
 // The server may have settled the payment, so do not blindly retry: reconcile
 // it using Challenge and Credential. It matches mppx's
 // PaymentOutcomeUnknownError.
@@ -612,7 +618,9 @@ type PaymentOutcomeUnknownError struct {
 	// when a caller-set credential cannot be parsed.
 	Credential *mpp.Credential
 	// Err is the error the paid request failed with: for a 402 answering a
-	// push credential, its problem details, or nil when it carries none.
+	// push credential, its problem details, or nil when it carries none. For
+	// a credential sent again after payment-outcome-unknown, it joins that
+	// problem with the later answer that ended the request, if any.
 	Err error
 	// TransactionHash is the hash of the transaction a push credential named
 	// (a hash or zone credential, already broadcast before it was sent),
@@ -634,6 +642,18 @@ func (e *PaymentOutcomeUnknownError) Error() string {
 
 // Unwrap returns the error the paid request failed with.
 func (e *PaymentOutcomeUnknownError) Unwrap() error { return e.Err }
+
+// withLaterAnswer returns a copy of e that also reports resp, the answer to
+// the credential sent again: its problem, or its status when it has none.
+func (e *PaymentOutcomeUnknownError) withLaterAnswer(resp *http.Response, problem *mpp.PaymentError) *PaymentOutcomeUnknownError {
+	later := *e
+	if problem != nil {
+		later.Err = errors.Join(e.Err, problem)
+	} else {
+		later.Err = errors.Join(e.Err, fmt.Errorf("mpp: the credential sent again was answered with HTTP status %d", resp.StatusCode))
+	}
+	return &later
+}
 
 // Timeout reports whether the paid request failed because it timed out.
 func (e *PaymentOutcomeUnknownError) Timeout() bool {

@@ -19,6 +19,7 @@ const outcomeUnknownProblem = `{"type":"https://paymentauth.org/problems/payment
 // answer is one scripted response.
 type answer struct {
 	status  int
+	receipt bool
 	problem string
 	offers  []*mpp.Challenge
 }
@@ -46,6 +47,13 @@ func (s *scriptedServer) RoundTrip(req *http.Request) (*http.Response, error) {
 	header := http.Header{}
 	for _, offer := range next.offers {
 		header.Add(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(offer))
+	}
+	if next.receipt {
+		value, err := mpp.FormatReceiptWithError(mpp.Success("tempo", "0xsettled"))
+		if err != nil {
+			return nil, err
+		}
+		header.Set(mpp.HeaderPaymentReceipt, value)
 	}
 	if next.problem != "" {
 		header.Set("Content-Type", "application/problem+json")
@@ -122,6 +130,36 @@ func TestTransport_OutcomeUnknownSendsTheSameCredentialAgain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An error with a Receipt settled the payment, so it is returned; any other
+// later answer is reported next to the unknown outcome.
+func TestTransport_OutcomeUnknownReportsTheLaterAnswer(t *testing.T) {
+	charge := challengeForURL(t, "http://api.example.com", "tempo", nil)
+	send := func(t *testing.T, later answer) (*http.Response, error) {
+		t.Helper()
+		server := &scriptedServer{answers: []answer{
+			{status: http.StatusPaymentRequired, offers: []*mpp.Challenge{charge}},
+			{status: http.StatusPaymentRequired, problem: outcomeUnknownProblem},
+			later,
+		}}
+		req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+		require.NoError(t, err)
+		return newTestTransport([]Method{&mockMethod{name: "tempo", cred: newTestCredential("tempo")}}, server).RoundTrip(req)
+	}
+
+	resp, err := send(t, answer{status: http.StatusInternalServerError, receipt: true})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+
+	_, err = send(t, answer{status: http.StatusBadGateway})
+	require.ErrorContains(t, err, "HTTP status 502")
+
+	_, err = send(t, answer{status: http.StatusPaymentRequired, problem: `{"type":"https://paymentauth.org/problems/invalid-challenge","detail":"already used"}`})
+	require.ErrorContains(t, err, "already used")
+	require.ErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
+	require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
 }
 
 // A push Credential's payment is already on chain, so it is not sent again:

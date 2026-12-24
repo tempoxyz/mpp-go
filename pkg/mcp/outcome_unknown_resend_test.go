@@ -31,6 +31,9 @@ func TestMCPOutcomeUnknownSendsTheSameCredentialAgain(t *testing.T) {
 		{name: "the same Challenge offered later gets the same Credential", later: func(t *testing.T) error {
 			return paymentRequiredError(t, string(mpp.ErrorTypeVerificationFailed), charge)
 		}, sent: 3, settles: true},
+		{name: "the same Challenge offered after a fresh one gets the same Credential", later: func(t *testing.T) error {
+			return paymentRequiredError(t, string(mpp.ErrorTypeVerificationFailed), fresh, charge)
+		}, sent: 3, settles: true},
 		{name: "a fresh Challenge offered later is not paid", later: func(t *testing.T) error {
 			return paymentRequiredError(t, string(mpp.ErrorTypeVerificationFailed), fresh)
 		}, sent: 2},

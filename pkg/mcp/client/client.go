@@ -311,8 +311,19 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			// paying a new Challenge could pay twice, so the answer is final,
 			// as in the HTTP Transport.
 			expired := last != nil && data.Problem["type"] == string(mpp.ErrorTypePaymentExpired)
-			if unknown && (attempt == maxPaymentAttempts || invalidPayload) {
-				return result, &ReconciliationError{Credential: last, Cause: unknownCause(err, nil)}
+			if unknown {
+				// Only the Credential whose outcome is unknown may be sent
+				// again, when its Challenge is among those offered, as in the
+				// HTTP Transport: nothing is selected or paid.
+				if attempt == maxPaymentAttempts || invalidPayload || !offersChallenge(data, lastKey) {
+					cause := err
+					if cause == nil {
+						cause = errors.New("mpp: tool result requires payment after the sent credential was answered with payment-outcome-unknown")
+					}
+					return result, &ReconciliationError{Credential: last, Cause: cause}
+				}
+				result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: withCredential(params, last)})
+				continue
 			}
 			if attempt == maxPaymentAttempts {
 				if sentPush != nil {
@@ -333,15 +344,12 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			// never after invalid-payload, which rejects the Credential
 			// itself.
 			var resend *mpp.Credential
-			if (sentPush != nil || expired || unknown) && !invalidPayload {
+			if (sentPush != nil || expired) && !invalidPayload {
 				resend = last
 			}
-			paid, key, credential, unpayable, payErr := config.pay(ctx, session, params, data, resend, lastKey, cause, sentPush != nil || expired || unknown)
+			paid, key, credential, unpayable, payErr := config.pay(ctx, session, params, data, resend, lastKey, cause, sentPush != nil || expired)
 			if payErr != nil && sentPush != nil {
 				return result, &ReconciliationError{Credential: sentPush, Cause: errors.Join(err, payErr)}
-			}
-			if unknown && payErr != nil {
-				return result, &ReconciliationError{Credential: last, Cause: unknownCause(err, payErr)}
 			}
 			if expired && payErr != nil {
 				// Whatever stopped the resend (a fresh Challenge selected,
@@ -377,19 +385,6 @@ func expiredCause(answer, payErr error) error {
 	if answer == nil {
 		answer = errors.New("mpp: tool result answered the sent credential with payment-expired")
 	}
-	return stoppedCause(answer, payErr)
-}
-
-// unknownCause is expiredCause for a Credential payment-outcome-unknown
-// answered in an earlier round.
-func unknownCause(answer, payErr error) error {
-	if answer == nil {
-		answer = errors.New("mpp: tool result requires payment after the sent credential was answered with payment-outcome-unknown")
-	}
-	return stoppedCause(answer, payErr)
-}
-
-func stoppedCause(answer, payErr error) error {
 	if payErr == nil || errors.Is(payErr, ErrPaymentReconciliationRequired) {
 		return answer
 	}
@@ -397,6 +392,19 @@ func stoppedCause(answer, payErr error) error {
 		return payErr
 	}
 	return errors.Join(answer, payErr)
+}
+
+// offersChallenge reports whether data offers the Challenge key identifies.
+func offersChallenge(data *mpp.MCPPaymentRequiredData, key credentialKey) bool {
+	for _, challenge := range data.Challenges {
+		if challenge == nil {
+			continue
+		}
+		if offered, err := newCredentialKey(challenge); err == nil && offered == key {
+			return true
+		}
+	}
+	return false
 }
 
 // isToolError reports whether result is a tool result that reports an error.
