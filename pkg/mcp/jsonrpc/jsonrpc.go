@@ -65,19 +65,58 @@ type Request struct {
 
 // UnmarshalJSON decodes numbers as json.Number, so integers above 2^53 in the
 // Credential survive re-encoding and still match the Challenge they echo.
+//
+// Params and the root-level _meta are decoded only when they are JSON
+// objects: positional (array) params leave Params nil, and a root-level _meta
+// that is not an object is ignored, so a Credential in the other placement is
+// still read.
 func (r *Request) UnmarshalJSON(data []byte) error {
 	type request Request
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	var decoded request
-	if err := decoder.Decode(&decoded); err != nil {
+	var decoded struct {
+		request
+		// These shadow the embedded fields so any JSON value decodes.
+		Params   json.RawMessage `json:"params,omitempty"`
+		RootMeta json.RawMessage `json:"_meta,omitempty"`
+	}
+	if err := decodeWithNumbers(data, &decoded); err != nil {
 		return err
 	}
+	params, err := decodeObject(decoded.Params)
+	if err != nil {
+		return err
+	}
+	rootMeta, err := decodeObject(decoded.RootMeta)
+	if err != nil {
+		return err
+	}
+	out := Request(decoded.request)
+	out.Params = params
+	out.RootMeta = rootMeta
 	// An id member always decodes to at least "null", so an empty ID means
 	// the message had none.
-	decoded.notification = len(decoded.ID) == 0
-	*r = Request(decoded)
+	out.notification = len(out.ID) == 0
+	*r = out
 	return nil
+}
+
+// decodeObject decodes raw as a JSON object, returning nil for any other
+// JSON value, including null.
+func decodeObject(raw json.RawMessage) (map[string]any, error) {
+	trimmed := bytes.TrimLeft(raw, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, nil
+	}
+	var object map[string]any
+	if err := decodeWithNumbers(trimmed, &object); err != nil {
+		return nil, err
+	}
+	return object, nil
+}
+
+func decodeWithNumbers(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode(v)
 }
 
 // Meta returns the request's params._meta, or nil when it has none.
