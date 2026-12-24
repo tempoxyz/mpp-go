@@ -218,6 +218,14 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	// round may send again (after payment-expired, a paid HEAD request or a
 	// push Credential), as in mppx's client Fetch.
 	var sentCredential credentialKey
+	// sentHeader and sentAuthorization are the field and value that carried the
+	// Credential the Transport sent last, to send it again as it was.
+	var sentHeader, sentAuthorization string
+	// unknown is set once payment-outcome-unknown answers a Credential the
+	// Transport sent: the payment may still settle, so for the rest of the
+	// request only that Credential may be sent again, and a request that stops
+	// without a settled payment returns this error, as mppx reports it.
+	var unknown *PaymentOutcomeUnknownError
 	// digest is the request body's digest, read once for every offer of
 	// every round that binds one.
 	var digest requestDigest
@@ -272,22 +280,25 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			if sent {
 				// The server may have settled the payment before the
 				// connection failed: retrying could pay twice.
-				unknown := &PaymentOutcomeUnknownError{
+				return nil, recordPaymentUnknown(req, &PaymentOutcomeUnknownError{
 					Challenge:       sentChallenge,
 					Credential:      sentCred,
 					Err:             err,
 					TransactionHash: pushedTransactionHash(sentCred),
-				}
-				if state := paymentStateFrom(req.Context()); state != nil {
-					state.mu.Lock()
-					state.unknown = unknown
-					state.mu.Unlock()
-				}
-				return nil, unknown
+				})
 			}
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusPaymentRequired {
+			if unknown != nil && resp.StatusCode >= http.StatusBadRequest {
+				if _, receiptErr := mpp.ReceiptFromResponse(resp); receiptErr != nil {
+					// An error answering the Credential sent again doesn't
+					// say that its payment failed, unless a Receipt says that
+					// it settled.
+					closeUnread(resp)
+					return nil, recordPaymentUnknown(req, unknown.withLaterAnswer(resp, nil))
+				}
+			}
 			return resp, nil
 		}
 		if final.marked(resp) {
@@ -299,22 +310,53 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 
 		problem := responseProblem(resp)
 		if problem != nil && problem.Type == mpp.ErrorTypePaymentOutcomeUnknown {
+			if !sent {
+				return resp, nil
+			}
 			// Preserve the sent credential for explicit reconciliation without
 			// authorizing a different payment from any accompanying offers.
-			if sent {
-				drainAndClose(resp.Body)
-				unknown := &PaymentOutcomeUnknownError{
-					Challenge: sentChallenge, Credential: sentCred,
-					Err: problem, TransactionHash: pushedTransactionHash(sentCred),
-				}
-				if state := paymentStateFrom(req.Context()); state != nil {
-					state.mu.Lock()
-					state.unknown = unknown
-					state.mu.Unlock()
-				}
-				return nil, unknown
+			outcome := &PaymentOutcomeUnknownError{
+				Challenge: sentChallenge, Credential: sentCred,
+				Err: problem, TransactionHash: pushedTransactionHash(sentCred),
 			}
-			return resp, nil
+			// As mppx does, the Credential the Transport sent goes again,
+			// unchanged and without asking any hook: it settles the same
+			// payment. A Credential the caller set, and a push Credential,
+			// whose payment is already on chain, are left to reconcile.
+			if callerPaid || sentCred == nil || isPushCredential(sentCred) || retries >= t.maxRetries {
+				drainAndClose(resp.Body)
+				return nil, recordPaymentUnknown(req, outcome)
+			}
+			unknown = outcome
+			retry, cloneErr := t.cloneRequest(baseRequest)
+			drainAndClose(resp.Body)
+			if cloneErr != nil {
+				return nil, recordPaymentUnknown(req, unknown)
+			}
+			setPaymentCredential(retry.Header, sentHeader, sentAuthorization)
+			request = retry
+			continue
+		}
+		if unknown != nil {
+			// Any other 402 doesn't say that the payment whose outcome was
+			// unknown failed either: only its Credential may be sent again,
+			// when the Challenge it answers is offered again, as in mppx. An
+			// OnChallenge hook can answer another one than was selected.
+			resend := retries < t.maxRetries &&
+				(problem == nil || (problem.Type != mpp.ErrorTypeInvalidChallenge && problem.Type != mpp.ErrorTypeInvalidPayload)) &&
+				t.offersChallenge(resp.Header, newCredentialKey(sentCred.Challenge))
+			var retry *http.Request
+			if resend {
+				retry, err = t.cloneRequest(baseRequest)
+				resend = err == nil
+			}
+			closeUnread(resp)
+			if !resend {
+				return nil, recordPaymentUnknown(req, unknown.withLaterAnswer(resp, problem))
+			}
+			setPaymentCredential(retry.Header, sentHeader, sentAuthorization)
+			request = retry
+			continue
 		}
 
 		// An expired caller or Stripe credential may already have settled: the
@@ -533,7 +575,8 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			}
 			return nil, err
 		}
-		setPaymentCredential(retry.Header, selected.challenge.CredentialHeader(), authorization)
+		sentHeader, sentAuthorization = selected.challenge.CredentialHeader(), authorization
+		setPaymentCredential(retry.Header, sentHeader, sentAuthorization)
 		request = retry
 		sentCredential = key
 		sent, sentChallenge, sentCred = true, selected.challenge, cred
@@ -551,6 +594,12 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 // or zone credential, whose payment is already on chain) is answered with a
 // 402 offering a new Challenge: paying it would pay twice, so TransactionHash
 // names the payment to reconcile instead, as mppx does.
+//
+// A credential the Transport created, other than a push credential, is first
+// sent again, unchanged and within the retry limit, when the server answers it
+// with payment-outcome-unknown. This error is returned when the request still
+// ends without a settled payment.
+//
 // The server may have settled the payment, so do not blindly retry: reconcile
 // it using Challenge and Credential. It matches mppx's
 // PaymentOutcomeUnknownError.
@@ -570,7 +619,9 @@ type PaymentOutcomeUnknownError struct {
 	// when a caller-set credential cannot be parsed.
 	Credential *mpp.Credential
 	// Err is the error the paid request failed with: for a 402 answering a
-	// push credential, its problem details, or nil when it carries none.
+	// push credential, its problem details, or nil when it carries none. For
+	// a credential sent again after payment-outcome-unknown, it joins that
+	// problem with the later answer that ended the request, if any.
 	Err error
 	// TransactionHash is the hash of the transaction a push credential named
 	// (a hash or zone credential, already broadcast before it was sent),
@@ -592,6 +643,18 @@ func (e *PaymentOutcomeUnknownError) Error() string {
 
 // Unwrap returns the error the paid request failed with.
 func (e *PaymentOutcomeUnknownError) Unwrap() error { return e.Err }
+
+// withLaterAnswer returns a copy of e that also reports resp, the answer to
+// the credential sent again: its problem, or its status when it has none.
+func (e *PaymentOutcomeUnknownError) withLaterAnswer(resp *http.Response, problem *mpp.PaymentError) *PaymentOutcomeUnknownError {
+	later := *e
+	if problem != nil {
+		later.Err = errors.Join(e.Err, problem)
+	} else {
+		later.Err = errors.Join(e.Err, fmt.Errorf("mpp: the credential sent again was answered with HTTP status %d", resp.StatusCode))
+	}
+	return &later
+}
 
 // Timeout reports whether the paid request failed because it timed out.
 func (e *PaymentOutcomeUnknownError) Timeout() bool {
@@ -1521,9 +1584,7 @@ func (t *Transport) configuredMethods() []Method {
 // payment state. The body is closed without draining it, so a server that
 // stalls it can't hold back the error.
 func pushedPaymentUnknown(req *http.Request, resp *http.Response, challenge *mpp.Challenge, credential *mpp.Credential, problem *mpp.PaymentError) error {
-	if resp.Body != nil {
-		_ = resp.Body.Close()
-	}
+	closeUnread(resp)
 	unknown := &PaymentOutcomeUnknownError{
 		Challenge:       challenge,
 		Credential:      credential,
@@ -1532,12 +1593,38 @@ func pushedPaymentUnknown(req *http.Request, resp *http.Response, challenge *mpp
 	if problem != nil {
 		unknown.Err = problem
 	}
+	return recordPaymentUnknown(req, unknown)
+}
+
+// recordPaymentUnknown records unknown on req's payment state, so Client.Do
+// can restore it when net/http replaces the error, and returns it.
+func recordPaymentUnknown(req *http.Request, unknown *PaymentOutcomeUnknownError) error {
 	if state := paymentStateFrom(req.Context()); state != nil {
 		state.mu.Lock()
 		state.unknown = unknown
 		state.mu.Unlock()
 	}
 	return unknown
+}
+
+// closeUnread closes resp without reading the rest of its body, which a
+// stalled server could otherwise use to hold back what follows.
+func closeUnread(resp *http.Response) {
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// offersChallenge reports whether a 402's headers offer the Challenge key
+// identifies.
+func (t *Transport) offersChallenge(header http.Header, key credentialKey) bool {
+	challenges, _ := t.parseChallenges(header)
+	for i := range challenges {
+		if newCredentialKey(challenges[i].ToEcho()) == key {
+			return true
+		}
+	}
+	return false
 }
 
 // pushedTransactionHash returns the hash of the transaction a push credential
