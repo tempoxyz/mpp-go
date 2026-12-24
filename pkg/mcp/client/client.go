@@ -278,9 +278,10 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 			data, invalidPayload, ok := paymentRequired(result, err)
 			if !ok {
-				if unknown && (err != nil || (isToolError(result) && !hasReceipt(result))) {
-					// An error answering the Credential sent again doesn't say
-					// that its payment failed.
+				if unknown && (err != nil || (!hasReceipt(result) && (isToolError(result) || requiresPayment(result)))) {
+					// An error, or a payment-required result that offers no
+					// Challenge, answering the Credential sent again doesn't
+					// say that its payment failed.
 					cause := err
 					if cause == nil {
 						cause = errors.New("mpp: tool call failed after the sent credential was answered with payment-outcome-unknown")
@@ -411,6 +412,13 @@ func offersChallenge(data *mpp.MCPPaymentRequiredData, key credentialKey) bool {
 func isToolError(result mcp.Result) bool {
 	toolResult, ok := result.(*mcp.CallToolResult)
 	return ok && toolResult != nil && toolResult.IsError
+}
+
+// requiresPayment reports whether result is a tool result that carries
+// payment-required metadata, with or without Challenges.
+func requiresPayment(result mcp.Result) bool {
+	toolResult, ok := result.(*mcp.CallToolResult)
+	return ok && toolResult != nil && toolResult.Meta[mpp.MCPPaymentRequiredMetaKey] != nil
 }
 
 // hasReceipt reports whether result is a tool result that carries a Receipt.

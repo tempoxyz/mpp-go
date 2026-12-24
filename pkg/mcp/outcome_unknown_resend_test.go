@@ -97,6 +97,33 @@ func TestMCPOutcomeUnknownIsFinalForCallerCredentialAndReceipt(t *testing.T) {
 		assert.Empty(t, payer.paidIDs())
 	})
 
+	t.Run("payment-required result without a Challenge", func(t *testing.T) {
+		calls := 0
+		srv := newServer(func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			calls++
+			switch calls {
+			case 1:
+				return nil, paymentRequiredError(t, "", charge)
+			case 2:
+				return nil, paymentError(t, mpp.MCPPaymentRequiredCode, 402, string(mpp.ErrorTypePaymentOutcomeUnknown))
+			}
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: "rejected"}},
+				Meta: mcp.Meta{mpp.MCPPaymentRequiredMetaKey: map[string]any{
+					"httpStatus": 402,
+					"challenges": []any{},
+					"problem":    map[string]any{"type": string(mpp.ErrorTypeVerificationFailed)},
+				}},
+			}, nil
+		})
+		session := connect(t, srv, mcpclient.Wrap(newClient(), roundConfig(&roundPayer{})))
+		_, err := callPremium(context.Background(), session, nil)
+		var reconciliation *mcpclient.ReconciliationError
+		require.ErrorAs(t, err, &reconciliation)
+		assert.Equal(t, charge.ID, reconciliation.Credential.Challenge.ID)
+		assert.Equal(t, 3, calls)
+	})
+
 	t.Run("receipt", func(t *testing.T) {
 		calls := 0
 		srv := newServer(func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
