@@ -427,7 +427,8 @@ func TestTransport_RoundTrip_DoesNotPayAgainOnOutcomeUnknownProblem(t *testing.T
 		wantRoundTrips int
 		wantPayments   int
 	}{
-		{name: "sdk credential", wantRoundTrips: 2, wantPayments: 1},
+		// The SDK's Credential is sent again up to the retry limit.
+		{name: "sdk credential", wantRoundTrips: 4, wantPayments: 1},
 		{name: "caller credential", caller: true, wantRoundTrips: 1, wantPayments: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

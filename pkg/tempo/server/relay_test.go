@@ -3,6 +3,7 @@ package chargeserver
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -477,8 +478,9 @@ func TestNewRelayClientDefaultsToTimeout(t *testing.T) {
 	assert.Equal(t, time.Second, relay.httpClient.Timeout)
 }
 
-// The mock relay settles once but loses its response. Even with multiple
-// currencies available, the automatic transport must not create another payment.
+// The mock relay loses its response. Even with multiple currencies available,
+// the automatic transport must not create another payment: it only sends the
+// same Credential again, up to its retry limit.
 func TestRelayUnknownSettlementStopsAutomaticPayment(t *testing.T) {
 	for _, body := range []string{
 		"lost response",
@@ -491,12 +493,16 @@ func TestRelayUnknownSettlementStopsAutomaticPayment(t *testing.T) {
 	} {
 		t.Run(body, func(t *testing.T) {
 			var settlements atomic.Int32
+			var relayed sync.Map
 			relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v1/mpp/validate" {
 					_, _ = w.Write([]byte(`{"success":true}`))
 					return
 				}
 				settlements.Add(1)
+				request, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				relayed.Store(string(request), true)
 				_, _ = w.Write([]byte(body))
 			}))
 			defer relay.Close()
@@ -521,7 +527,10 @@ func TestRelayUnknownSettlementStopsAutomaticPayment(t *testing.T) {
 			require.NotNil(t, unknown.Credential)
 			require.NotNil(t, unknown.Challenge)
 			assert.EqualValues(t, 1, payer.calls.Load())
-			assert.EqualValues(t, 1, settlements.Load())
+			assert.EqualValues(t, 3, settlements.Load())
+			distinct := 0
+			relayed.Range(func(any, any) bool { distinct++; return true })
+			assert.Equal(t, 1, distinct, "the same Credential each time")
 			assert.Zero(t, served.Load())
 		})
 	}

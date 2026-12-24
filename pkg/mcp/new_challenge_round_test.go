@@ -872,15 +872,17 @@ func TestMCPNewChallengeRound_NonPaymentRequiredIsFinal(t *testing.T) {
 }
 
 // A payment-outcome-unknown answer to a sent Credential does not say whether
-// it settled: no fresh Challenge is paid and the Credential is not sent
-// again. The call ends with a ReconciliationError holding the sent
-// Credential, as the HTTP Transport returns a PaymentOutcomeUnknownError.
+// it settled: no fresh Challenge is paid and only that Credential is sent
+// again, up to the retry limit, as in mppx. The call then ends with a
+// ReconciliationError holding the sent Credential, as the HTTP Transport
+// returns a PaymentOutcomeUnknownError.
 func TestMCPNewChallengeRound_OutcomeUnknownCredentialIsNotReplaced(t *testing.T) {
 	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
 	for name, offers := range map[string][]*mpp.Challenge{
 		"fresh only":            {fresh},
 		"fresh before the same": {fresh, charge},
 		"the same":              {charge},
+		"none":                  nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := &roundServer{}
@@ -912,7 +914,7 @@ func TestMCPNewChallengeRound_OutcomeUnknownCredentialIsNotReplaced(t *testing.T
 			assert.Equal(t, string(mpp.ErrorTypePaymentOutcomeUnknown), data.Problem["type"], "the server's answer is kept")
 			assert.Equal(t, []string{charge.ID}, payer.paidIDs(), "exactly one payment")
 			assert.Equal(t, []string{charge.ID}, approved, "the fresh Challenge is not offered for approval")
-			assert.Len(t, server.received(), 2)
+			assert.Len(t, server.received(), 4, "the Credential is sent again up to the limit")
 		})
 	}
 }
