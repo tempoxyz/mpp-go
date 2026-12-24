@@ -340,10 +340,11 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		if unknown != nil {
 			// Any other 402 doesn't say that the payment whose outcome was
 			// unknown failed either: only its Credential may be sent again,
-			// when its Challenge is offered again, as in mppx.
+			// when the Challenge it answers is offered again, as in mppx. An
+			// OnChallenge hook can answer another one than was selected.
 			resend := retries < t.maxRetries &&
 				(problem == nil || (problem.Type != mpp.ErrorTypeInvalidChallenge && problem.Type != mpp.ErrorTypeInvalidPayload)) &&
-				t.offersChallenge(resp.Header, sentCredential)
+				t.offersChallenge(resp.Header, newCredentialKey(sentCred.Challenge))
 			var retry *http.Request
 			if resend {
 				retry, err = t.cloneRequest(baseRequest)

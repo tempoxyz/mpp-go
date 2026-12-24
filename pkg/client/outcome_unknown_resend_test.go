@@ -94,7 +94,7 @@ func TestTransport_OutcomeUnknownSendsTheSameCredentialAgain(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := &scriptedServer{answers: tc.answers}
-			cred := newTestCredential("tempo")
+			cred := charge.NewCredential(map[string]any{"type": "transaction"})
 			method := &mockMethod{name: "tempo", cred: cred}
 			asked := 0
 			opts := append([]Option{WithOnChallenge(func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
@@ -128,6 +128,45 @@ func TestTransport_OutcomeUnknownSendsTheSameCredentialAgain(t *testing.T) {
 				assert.Equal(t, server.credentials[1], credential, "the same Credential")
 				assert.Equal(t, "body", server.bodies[i+1], "the same body")
 			}
+		})
+	}
+}
+
+// A hook can return a Credential for another offer than the selected one:
+// after payment-outcome-unknown, only the Challenge it answers gets it again.
+func TestTransport_OutcomeUnknownMatchesTheChallengeTheCredentialAnswers(t *testing.T) {
+	selected := challengeForURL(t, "http://api.example.com", "tempo", nil)
+	other := challengeForURL(t, "http://api.example.com", "tempo", map[string]any{"amount": "2"})
+	for _, tc := range []struct {
+		name    string
+		offered *mpp.Challenge
+		sent    int
+	}{
+		{name: "its own Challenge", offered: other, sent: 3},
+		{name: "the selected Challenge", offered: selected, sent: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &scriptedServer{answers: []answer{
+				{status: http.StatusPaymentRequired, offers: []*mpp.Challenge{selected, other}},
+				{status: http.StatusPaymentRequired, problem: outcomeUnknownProblem},
+				{status: http.StatusPaymentRequired, offers: []*mpp.Challenge{tc.offered}},
+				{status: http.StatusOK},
+			}}
+			hook := WithOnChallenge(func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+				return other.NewCredential(map[string]any{"type": "transaction"}), nil
+			})
+			req, err := http.NewRequest(http.MethodGet, "http://api.example.com", nil)
+			require.NoError(t, err)
+			resp, err := newTestTransport([]Method{&mockMethod{name: "tempo"}}, server, hook).RoundTrip(req)
+			if tc.sent == 3 {
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+			} else {
+				var outcome *PaymentOutcomeUnknownError
+				require.ErrorAs(t, err, &outcome)
+				assert.Equal(t, other.ID, outcome.Credential.Challenge.ID)
+			}
+			assert.Len(t, server.credentials, tc.sent+1)
 		})
 	}
 }
