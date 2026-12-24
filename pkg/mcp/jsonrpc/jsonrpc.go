@@ -4,9 +4,11 @@
 //
 //   - Credentials are read from _meta["org.paymentauth/credential"] in params
 //     (MCP), or else at the message root (generic JSON-RPC).
-//   - A notification (a request without an id) carries no Credential: one it
-//     sends is ignored, so the route answers with a Challenge and the paid
-//     operation never runs. A request with "id": null is still a request.
+//   - A notification (a decoded message without an id member) carries no
+//     Credential: one it sends is ignored, so the route answers with a
+//     Challenge and the paid operation never runs. A message with "id": null
+//     is still a request, and so is a Request built in Go, with or without
+//     an ID.
 //   - Payment errors are JSON-RPC error responses with the request's id and
 //     codes -32042 (payment required), -32043 (verification failed), -32602
 //     (malformed credential) or -32603 (internal error), carrying
@@ -44,9 +46,10 @@ const Version = "2.0"
 // tools/call. Params holds the method's params, including _meta.
 type Request struct {
 	JSONRPC string `json:"jsonrpc,omitempty"`
-	// ID is the request's id, kept as received. Empty means the message has
-	// no id member, so it is a notification and its Credential is ignored;
-	// an id of null decodes as "null" and is a request.
+	// ID is the request's id, kept as received; an id of null decodes as
+	// "null". A decoded message without an id member is a notification, so
+	// its Credential is ignored. A Request built in Go is never a
+	// notification, with or without an ID.
 	ID     json.RawMessage `json:"id,omitempty"`
 	Method string          `json:"method"`
 	Params map[string]any  `json:"params,omitempty"`
@@ -54,6 +57,10 @@ type Request struct {
 	// requests carry the Credential. A Credential in params._meta is read
 	// first.
 	RootMeta map[string]any `json:"_meta,omitempty"`
+
+	// notification is set by UnmarshalJSON for a message without an id
+	// member.
+	notification bool
 }
 
 // UnmarshalJSON decodes numbers as json.Number, so integers above 2^53 in the
@@ -66,6 +73,9 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 	if err := decoder.Decode(&decoded); err != nil {
 		return err
 	}
+	// An id member always decodes to at least "null", so an empty ID means
+	// the message had none.
+	decoded.notification = len(decoded.ID) == 0
 	*r = Request(decoded)
 	return nil
 }
@@ -183,10 +193,10 @@ func Compose(ctx context.Context, req *Request, configs ...server.ComposeConfig)
 
 // credentialMeta returns the _meta to read the Credential from: params._meta
 // when it carries one, else the root-level _meta, as mppx's Transport.mcp()
-// accepts both placements. A notification (no id member) gets no response, so
-// it cannot carry a payment flow: its Credential is never read.
+// accepts both placements. A decoded notification (no id member) gets no
+// response, so it cannot carry a payment flow: its Credential is never read.
 func credentialMeta(req *Request) map[string]any {
-	if req == nil || len(req.ID) == 0 {
+	if req == nil || (req.notification && len(req.ID) == 0) {
 		return nil
 	}
 	if meta := req.Meta(); meta != nil {

@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -394,11 +396,47 @@ var bindingAddressKeys = []string{"currency", "recipient"}
 // including other 0x-prefixed identifiers, compares exactly. The challenge ID
 // still binds the exact echoed request.
 func requestBindingEqual(echoed, route map[string]any) bool {
+	if mpp.ChallengeBoundJSONEqual(echoed, route) {
+		return true
+	}
+	echoed, ok := jsonRequestMap(echoed)
+	if !ok {
+		return false
+	}
+	route, ok = jsonRequestMap(route)
+	if !ok {
+		return false
+	}
 	return mpp.ChallengeBoundJSONEqual(lowercaseBindingAddresses(echoed), lowercaseBindingAddresses(route))
 }
 
-// lowercaseBindingAddresses returns a copy of request with its hex currency
-// and recipient addresses lowercased, leaving request unchanged.
+// jsonRequestMap returns request as decoded JSON: its JSON encoding, the one
+// the challenge-bound comparison canonicalizes, decoded into map[string]any
+// with exact numbers. A route request may hold Go-typed values, such as a
+// named string type or a map[string]string or struct methodDetails, while an
+// echoed request is always decoded JSON, so both are compared in this shape.
+func jsonRequestMap(request map[string]any) (map[string]any, bool) {
+	if request == nil {
+		return nil, true
+	}
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(request); err != nil {
+		return nil, false
+	}
+	decoder := json.NewDecoder(&buf)
+	decoder.UseNumber()
+	var decoded map[string]any
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
+// lowercaseBindingAddresses returns a copy of request, which must be decoded
+// JSON (jsonRequestMap), with its hex currency and recipient addresses
+// lowercased, leaving request unchanged.
 func lowercaseBindingAddresses(request map[string]any) map[string]any {
 	if request == nil {
 		return nil

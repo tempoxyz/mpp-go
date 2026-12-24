@@ -888,8 +888,9 @@ func TestBroadcastOutcomeUnknownDoesNotExposeTransportDetails(t *testing.T) {
 // A first broadcast of an unsponsored transaction without this challenge's
 // attribution memo, on a route with a methodDetails.memo, that the node
 // already holds was submitted by someone else, such as a payer's own pending
-// transaction copied from the mempool: it is not settled, and once it lands
-// a retry is refused as already on chain.
+// transaction copied from the mempool: it is not settled and leaves no
+// broadcast record, so it is refused as replayed, never answered with an
+// unknown outcome, and once it lands a retry is refused as already on chain.
 func TestChargeFlow_UnboundDuplicateFirstBroadcastIsNotSettled(t *testing.T) {
 	ctx := context.Background()
 	request := withMemo(buildRequest(t, false, nil), serverMemo)
@@ -917,13 +918,19 @@ func TestChargeFlow_UnboundDuplicateFirstBroadcastIsNotSettled(t *testing.T) {
 	// nothing to this challenge.
 	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
 	require.NoError(t, err)
-	intent, err := NewIntent(IntentConfig{Store: tempo.NewMemoryStore(), RPC: rpc})
+	store := tempo.NewMemoryStore()
+	intent, err := NewIntent(IntentConfig{Store: store, RPC: rpc})
 	require.NoError(t, err)
 
 	_, err = intent.Verify(ctx, credential, request.Map())
 	require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+	require.NotErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
 	require.ErrorContains(t, err, "submitted elsewhere")
+	_, exists, err := store.Get(ctx, broadcastStoreKey(mustTxHash(rpc.sentRawTxs[0])))
+	require.NoError(t, err)
+	assert.False(t, exists, "a duplicate of someone else's submission leaves no broadcast record")
 	_, err = intent.Verify(ctx, credential, request.Map())
+	require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
 	require.ErrorContains(t, err, "already on chain")
 	assert.Len(t, rpc.sentRawTxs, 1)
 }
@@ -1033,11 +1040,13 @@ func TestChargeFlow_IncludedReceiptForAnotherHashFailsVerification(t *testing.T)
 	}
 }
 
-// A first broadcast that the node already holds from someone else leaves no
-// broadcast record, sponsored or challenge-bound, as in mppx: once that copy
-// lands, a retry is refused as already on chain instead of settling it as
-// this server's own.
-func TestChargeFlow_DuplicateOfAnotherSubmissionLeavesNoBroadcastRecord(t *testing.T) {
+// A first broadcast of a sponsored or challenge-bound transaction that the
+// node already holds may be this server's own send, resent by the transport:
+// a sponsored transaction's final bytes come from this server, and a
+// challenge-bound one pays this challenge whoever sent it. Its broadcast
+// record stays when the outcome is unknown, so a retry settles it once it
+// lands instead of being refused as replayed.
+func TestChargeFlow_DuplicateFirstBroadcastKeepsRecordWhenSponsoredOrBound(t *testing.T) {
 	t.Parallel()
 	for _, feePayer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("feePayer=%t", feePayer), func(t *testing.T) {
@@ -1083,16 +1092,17 @@ func TestChargeFlow_DuplicateOfAnotherSubmissionLeavesNoBroadcastRecord(t *testi
 			_, err = intent.Verify(ctx, credential, request.Map())
 			require.ErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
 			require.Len(t, rpc.sentRawTxs, 1)
-			_, exists, err := store.Get(ctx, broadcastStoreKey(mustTxHash(rpc.sentRawTxs[0])))
+			hash := mustTxHash(rpc.sentRawTxs[0])
+			_, exists, err := store.Get(ctx, broadcastStoreKey(hash))
 			require.NoError(t, err)
-			assert.False(t, exists, "a duplicate of someone else's submission leaves no broadcast record")
+			assert.True(t, exists, "the broadcast record stays for a retry")
 
 			mu.Lock()
 			landed = true
 			mu.Unlock()
-			_, err = intent.Verify(ctx, credential, request.Map())
-			require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
-			require.ErrorContains(t, err, "transaction is already on chain")
+			got, err := intent.Verify(ctx, credential, request.Map())
+			require.NoError(t, err, "a retry settles the landed transaction")
+			assert.Equal(t, hash, got.Reference)
 			assert.Len(t, rpc.sentRawTxs, 1)
 		})
 	}

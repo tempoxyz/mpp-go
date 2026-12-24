@@ -332,3 +332,34 @@ func TestNotificationCredentialIsIgnored(t *testing.T) {
 	require.False(t, paid.IsChallenge())
 	assert.Equal(t, []string{"A"}, method.recorded())
 }
+
+// A Request built in Go is never a notification: one without an ID is still
+// paid, from params._meta or the root-level _meta, as before notifications
+// were recognized.
+func TestGoBuiltRequestWithoutIDIsPaid(t *testing.T) {
+	method := &testMethod{}
+	payment, err := server.New(method, realm, secretKey)
+	require.NoError(t, err)
+	params := server.ChargeParams{Amount: "1", Currency: "A"}
+	configs := []server.ComposeConfig{{Mpp: payment, Params: params}}
+
+	offered, err := jsonrpc.Charge(context.Background(), payment, &jsonrpc.Request{Method: "tools/call"}, params)
+	require.NoError(t, err)
+	credential := paymentData(t, offered).Challenges[0].NewCredential(map[string]any{"token": "valid"})
+	meta := map[string]any{mpp.MCPCredentialMetaKey: credential}
+
+	for name, req := range map[string]*jsonrpc.Request{
+		"params._meta": {Method: "tools/call", Params: map[string]any{"name": "premium", "_meta": meta}},
+		"root _meta":   {Method: "tools/call", RootMeta: meta},
+	} {
+		charged, err := jsonrpc.Charge(context.Background(), payment, req, params)
+		require.NoError(t, err)
+		require.False(t, charged.IsChallenge(), name)
+		assert.Equal(t, "A", charged.Receipt.Reference, name)
+
+		composed, err := jsonrpc.Compose(context.Background(), req, configs...)
+		require.NoError(t, err)
+		require.False(t, composed.IsChallenge(), name)
+	}
+	assert.Equal(t, []string{"A", "A", "A", "A"}, method.recorded())
+}

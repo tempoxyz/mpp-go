@@ -448,17 +448,19 @@ func (i *Intent) broadcastTransaction(
 		i.forgetBroadcast(storeCtx, hash, client)
 	}
 	if txHash, err = rpc.SendRawTransaction(ctx, serialized); err != nil {
-		// A first broadcast that the node already holds was submitted by
-		// someone else: another server, or anyone who saw it pending. This
-		// attempt's record must not let a retry settle it as this server's
-		// own, as in mppx. For an unsponsored transaction its receipt proves
-		// nothing for this credential unless a transfer carries this
-		// challenge's attribution memo.
-		if txsend.IsDuplicateSubmission(err) && recordedHash {
+		// A first broadcast of an unsponsored transaction without this
+		// challenge's attribution memo that the node already holds was
+		// submitted by someone else: another server, or anyone who saw it
+		// pending. Its receipt proves nothing for this credential, so this
+		// attempt's record must not let a retry settle it, and the answer is
+		// final: the transaction is refused as replayed, as once it lands
+		// (rejectIncludedTransaction). A sponsored transaction's final bytes
+		// come from this server, and a challenge-bound one pays this
+		// challenge whoever sent it, so their records stay: the duplicate
+		// may be this server's own send, resent by the transport.
+		if txsend.IsDuplicateSubmission(err) && recordedHash && !request.MethodDetails.FeePayer && !validated.challengeBound {
 			forgetRefused()
-			if !request.MethodDetails.FeePayer && !validated.challengeBound {
-				return nil, mpp.WithPaymentStage(mpp.ErrVerificationFailed("transaction was already submitted elsewhere"), stageSendRawTransaction)
-			}
+			return nil, mpp.WithPaymentStage(mpp.ErrVerificationFailed("transaction was already submitted elsewhere"), stageSendRawTransaction)
 		}
 		// The node may have included the transaction before its RPC reply
 		// failed, or hold it from a pending earlier broadcast. The check
