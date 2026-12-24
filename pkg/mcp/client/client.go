@@ -254,6 +254,20 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 				return result, &ReconciliationError{Credential: last, Cause: cause}
 			}
+			// A payment layer's own refusal is a final decision, not a
+			// server answer to retry: a decline, an origin refusal, or a
+			// no-compatible-method error from an inner layer must not
+			// start another payment round.
+			if errors.Is(err, ErrPaymentDeclined) {
+				return result, err
+			}
+			if errors.Is(err, mppclient.ErrNoMethodFound) {
+				return result, err
+			}
+			var originRefusal *originRefusalError
+			if errors.As(err, &originRefusal) {
+				return result, err
+			}
 			data, invalidPayload, ok := paymentRequired(result, err)
 			if !ok {
 				if sentPush != nil && err != nil {
@@ -435,7 +449,8 @@ func (config *Config) pay(
 			installed[i] = method.Name() + "." + method.Intent()
 		}
 		return nil, credentialKey{}, nil, true, fmt.Errorf(
-			"mpp: no compatible payment method; server offers: %s; client has: %s: %w",
+			"%w: server offers: %s; client has: %s: %w",
+			mppclient.ErrNoMethodFound,
 			strings.Join(available, ", "),
 			strings.Join(installed, ", "),
 			cause,
@@ -451,7 +466,7 @@ func (config *Config) pay(
 		payable = append(payable, candidate)
 	}
 	if len(payable) == 0 {
-		return nil, credentialKey{}, nil, false, fmt.Errorf("%w: %w", rejected, cause)
+		return nil, credentialKey{}, nil, false, &originRefusalError{err: fmt.Errorf("%w: %w", rejected, cause)}
 	}
 	selected := payable[0]
 	key, err = newCredentialKey(selected.Challenge)
@@ -577,6 +592,17 @@ func (e afterCreateError) Error() string {
 func (e afterCreateError) Is(target error) bool {
 	return target != ErrPaymentDeclined && errors.Is(e.err, target)
 }
+
+// originRefusalError marks an error as an origin refusal from a payment
+// layer's checkOrigin, so an outer layer recognizes it and does not treat
+// it as a server answer to retry. Unwrap keeps the full error chain intact
+// for errors.Is and errors.As.
+type originRefusalError struct {
+	err error
+}
+
+func (e *originRefusalError) Error() string { return e.err.Error() }
+func (e *originRefusalError) Unwrap() error { return e.err }
 
 func withCredential(original *mcp.CallToolParams, credential *mpp.Credential) *mcp.CallToolParams {
 	params := *original
