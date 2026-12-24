@@ -319,7 +319,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return result, err
 			}
 			if payErr != nil {
-				return nil, payErr
+				return nil, paymentLayerError{err: payErr}
 			}
 			last, lastKey = credential, key
 			if isPushCredential(credential) {
@@ -576,6 +576,26 @@ func (e afterCreateError) Error() string {
 // ErrPaymentDeclined.
 func (e afterCreateError) Is(target error) bool {
 	return target != ErrPaymentDeclined && errors.Is(e.err, target)
+}
+
+// paymentLayerError wraps an error a payment layer produced (a decline,
+// an origin refusal, no compatible method, or any error from pay) so that
+// an outer payment layer does not treat it as a payment-required answer
+// to retry: errors.Is matches what the inner error matches, but errors.As
+// does not reach into it, so a *jsonrpc.Error the inner error wraps never
+// starts another payment round.
+type paymentLayerError struct {
+	err error
+}
+
+func (e paymentLayerError) Error() string {
+	return e.err.Error()
+}
+
+// Is delegates to the inner error so callers still match ErrPaymentDeclined,
+// ErrNoMethodFound and other sentinels with errors.Is.
+func (e paymentLayerError) Is(target error) bool {
+	return errors.Is(e.err, target)
 }
 
 func withCredential(original *mcp.CallToolParams, credential *mpp.Credential) *mcp.CallToolParams {
