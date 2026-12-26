@@ -1316,7 +1316,16 @@ func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
 			cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
 			m := &mockMethod{name: "tempo", cred: cred}
 			method := &matchingMockMethod{m, func(c *mpp.Challenge) bool { return m.calls == 0 || c.ID == alternative.ID }}
-			resp, err := New([]Method{method}, WithMaxRetries(2)).Get(t.Context(), srv.URL)
+			order := WithOrderChallenges(func(_ context.Context, offers []ChallengeCandidate) ([]ChallengeCandidate, error) {
+				for _, o := range offers {
+					if o.Challenge.ID != ch.ID && !method.CanHandleChallenge(o.Challenge) {
+						t.Error("rejected offer reached ordering hook")
+						return nil, nil
+					}
+				}
+				return offers, nil
+			})
+			resp, err := New([]Method{method}, WithMaxRetries(2), order).Get(t.Context(), srv.URL)
 			if resp != nil {
 				defer resp.Body.Close()
 			}

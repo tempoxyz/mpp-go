@@ -345,15 +345,21 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		if pushedByTransport {
 			reconcile = sentMethod
 		}
-		candidates, excluded := t.rankChallenges(challenges, preferences, time.Now().UTC(), reconcile, sentCredential)
+		candidates, excluded, reoffered := t.rankChallenges(challenges, preferences, time.Now().UTC(), reconcile, sentCredential)
 		if len(candidates) > 0 && t.orderChallenges != nil {
 			candidates, err = t.orderCandidates(baseRequest.Context(), candidates)
+			if err != nil && pushedByTransport {
+				return nil, errors.Join(err, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem))
+			}
 			if err != nil {
 				drainAndClose(resp.Body)
 				return nil, err
 			}
 		}
 		if len(candidates) == 0 {
+			if pushedByTransport && reoffered {
+				return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
+			}
 			// A 402 answering a paid retry without a payable challenge (such
 			// as a rejected credential) is the server's final answer. A 402
 			// to the unpaid request is an error, as in mppx.
@@ -1115,11 +1121,11 @@ type peekedBody struct {
 // Only report a reason when no candidate survived selection. An ordering hook
 // that later removes a valid offer must not turn that into an expiry error.
 func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time) (candidates []challengeCandidate, excluded error) {
-	return t.rankChallenges(challenges, preferences, now, nil, credentialKey{})
+	ranked, reason, _ := t.rankChallenges(challenges, preferences, now, nil, credentialKey{})
+	return ranked, reason
 }
 
-func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time, reconcile Method, paid credentialKey) (candidates []challengeCandidate, excluded error) {
-	var fallback []challengeCandidate
+func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time, reconcile Method, paid credentialKey) (candidates []challengeCandidate, excluded error, reoffered bool) {
 	candidates = make([]challengeCandidate, 0, len(challenges))
 	for i := range challenges {
 		ch := &challenges[i]
@@ -1141,14 +1147,14 @@ func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []pay
 		}
 		// Rank the exact paid offer in place, even when it is too late
 		// to start another payment. Only the existing Credential can be
-		// resent. Other offers are a fallback for reconciliation.
+		// resent. Remember other offers for reconciliation without
+		// exposing matcher-rejected offers to the ordering hook.
 		if reconcile != nil && ch.Method == reconcile.Name() && ch.Intent == reconcile.Intent() && !ch.LegacyUnicodeEscape() {
-			candidate := challengeCandidate{challenge: ch, method: reconcile, quality: preference.Quality}
+			reoffered = true
 			if newCredentialKey(ch.ToEcho()) == paid {
-				candidates = append(candidates, candidate)
+				candidates = append(candidates, challengeCandidate{challenge: ch, method: reconcile, quality: preference.Quality})
 				continue
 			}
-			fallback = append(fallback, candidate)
 		}
 		for _, method := range methods {
 			if matcher, ok := method.(ChallengeMatcher); ok && !matcher.CanHandleChallenge(ch) {
@@ -1165,16 +1171,13 @@ func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []pay
 			})
 		}
 	}
-	if len(candidates) == 0 && len(fallback) > 0 {
-		candidates = fallback
-	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].quality > candidates[j].quality
 	})
 	if len(candidates) > 0 {
-		return candidates, nil
+		return candidates, nil, reoffered
 	}
-	return candidates, excluded
+	return candidates, excluded, reoffered
 }
 
 type challengeCandidate struct {

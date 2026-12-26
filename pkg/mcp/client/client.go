@@ -440,14 +440,14 @@ func (config *Config) pay(
 	if err != nil {
 		return nil, credentialKey{}, nil, false, err
 	}
-	// The extra method ranks last for its offer. Keep it only when no
-	// normal handler matched, and restore the original origin validator
-	// before the ordering hook sees the candidates.
+	// The resend ranks last among handlers for this exact offer.
+	// Only the original payer can validate the existing Credential;
+	// a different handler matching the same offer cannot replace it.
 	ranked := candidates[:0]
 	for _, c := range candidates {
 		if r, ok := c.Method.(*pushResend); ok {
-			if len(ranked) > 0 && ranked[len(ranked)-1].Challenge == c.Challenge {
-				continue
+			for len(ranked) > 0 && ranked[len(ranked)-1].Challenge == c.Challenge {
+				ranked = ranked[:len(ranked)-1]
 			}
 			c.Method = r.Method
 		}

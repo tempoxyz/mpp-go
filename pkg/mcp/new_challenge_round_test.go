@@ -931,6 +931,12 @@ func (p *pushRoundPayer) CreateCredential(ctx context.Context, ch *mpp.Challenge
 	return ch.NewCredential(map[string]any{"type": "hash", "hash": "0x01"}), err
 }
 
+type otherOriginPayer struct{ roundPayer }
+
+func (*otherOriginPayer) ValidateOrigin(*url.URL, *mpp.Challenge) error {
+	return errors.New("other origin")
+}
+
 func TestMCPReoffersPaidPushWithoutStartingAnother(t *testing.T) {
 	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
 	payer := &pushRoundPayer{}
@@ -944,7 +950,9 @@ func TestMCPReoffersPaidPushWithoutStartingAnother(t *testing.T) {
 		}
 		return nil
 	})
-	session := connect(t, srv, mcpclient.Wrap(newClient(), roundConfig(payer)))
+	cfg := roundConfig(payer)
+	cfg.Methods = append(cfg.Methods, &otherOriginPayer{})
+	session := connect(t, srv, mcpclient.Wrap(newClient(), cfg))
 	_, err := callPremium(t.Context(), session, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{charge.ID}, payer.paidIDs())
