@@ -733,8 +733,9 @@ func buildReceipt(raw string, request tempo.ChargeRequest, sender common.Address
 		logs = append(logs, transferLog(request.Currency, sender.Hex(), recipient, amount, ""))
 	}
 	return map[string]any{
-		"status": "0x1",
-		"logs":   logs,
+		"transactionHash": mustTxHash(raw),
+		"status":          "0x1",
+		"logs":            logs,
 	}
 }
 
