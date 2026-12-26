@@ -1286,8 +1286,10 @@ func TestOnChallengeCannotReplaceUnconfirmedPush(t *testing.T) {
 }
 
 func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
-	for _, same := range []bool{false, true} {
-		t.Run(fmt.Sprintf("same=%v", same), func(t *testing.T) {
+	for _, scenario := range []string{"replacement", "same", "same with alternative"} {
+		t.Run(scenario, func(t *testing.T) {
+			same := scenario != "replacement"
+			var alternative *mpp.Challenge
 			var offers []*mpp.Challenge
 			count := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1297,10 +1299,14 @@ func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
 					return
 				}
 				w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(offers[count-1]))
+				if count == 2 && scenario == "same with alternative" {
+					w.Header().Add("WWW-Authenticate", mpptest.FormatChallenge(alternative))
+				}
 				w.WriteHeader(http.StatusPaymentRequired)
 			}))
 			defer srv.Close()
 			ch := challengeForURL(t, srv.URL, "tempo", nil)
+			alternative = challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 3})
 			offers = []*mpp.Challenge{ch, ch}
 			if !same {
 				offers[1] = challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2})
@@ -1309,7 +1315,7 @@ func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
 			cred.Challenge = ch.ToEcho()
 			cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
 			m := &mockMethod{name: "tempo", cred: cred}
-			method := &matchingMockMethod{m, func(*mpp.Challenge) bool { return m.calls == 0 }}
+			method := &matchingMockMethod{m, func(c *mpp.Challenge) bool { return m.calls == 0 || c.ID == alternative.ID }}
 			resp, err := New([]Method{method}, WithMaxRetries(2)).Get(t.Context(), srv.URL)
 			if resp != nil {
 				defer resp.Body.Close()

@@ -345,7 +345,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		if pushedByTransport {
 			reconcile = sentMethod
 		}
-		candidates, excluded := t.rankChallenges(challenges, preferences, time.Now().UTC(), reconcile)
+		candidates, excluded := t.rankChallenges(challenges, preferences, time.Now().UTC(), reconcile, sentCredential)
 		if len(candidates) > 0 && t.orderChallenges != nil {
 			candidates, err = t.orderCandidates(baseRequest.Context(), candidates)
 			if err != nil {
@@ -1115,10 +1115,10 @@ type peekedBody struct {
 // Only report a reason when no candidate survived selection. An ordering hook
 // that later removes a valid offer must not turn that into an expiry error.
 func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time) (candidates []challengeCandidate, excluded error) {
-	return t.rankChallenges(challenges, preferences, now, nil)
+	return t.rankChallenges(challenges, preferences, now, nil, credentialKey{})
 }
 
-func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time, reconcile Method) (candidates []challengeCandidate, excluded error) {
+func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time, reconcile Method, paid credentialKey) (candidates []challengeCandidate, excluded error) {
 	var fallback []challengeCandidate
 	candidates = make([]challengeCandidate, 0, len(challenges))
 	for i := range challenges {
@@ -1139,11 +1139,16 @@ func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []pay
 				continue
 			}
 		}
-		// A matcher can refuse a new payment when time is short. If no
-		// offer qualifies, the previous method can still reconcile or
-		// resend its existing push, never create a replacement.
+		// Rank the exact paid offer in place, even when it is too late
+		// to start another payment. Only the existing Credential can be
+		// resent. Other offers are a fallback for reconciliation.
 		if reconcile != nil && ch.Method == reconcile.Name() && ch.Intent == reconcile.Intent() && !ch.LegacyUnicodeEscape() {
-			fallback = append(fallback, challengeCandidate{challenge: ch, method: reconcile, quality: preference.Quality})
+			candidate := challengeCandidate{challenge: ch, method: reconcile, quality: preference.Quality}
+			if newCredentialKey(ch.ToEcho()) == paid {
+				candidates = append(candidates, candidate)
+				continue
+			}
+			fallback = append(fallback, candidate)
 		}
 		for _, method := range methods {
 			if matcher, ok := method.(ChallengeMatcher); ok && !matcher.CanHandleChallenge(ch) {
