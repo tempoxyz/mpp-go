@@ -725,7 +725,10 @@ func (i *Intent) transactionReplayError(ctx context.Context, rpc tempo.RPCClient
 		return replayed
 	}
 	expiresAt, isMarker := store.MarkerExpiry(value)
-	var claim store.ReplayMarker
+	// Only the owner is read here: MarkerExpiry accepts any numeric expiry.
+	var claim struct {
+		Owner *string `json:"owner"`
+	}
 	if !isMarker || !expiresAt.After(time.Now()) || json.Unmarshal([]byte(value), &claim) != nil || claim.Owner != nil {
 		return replayed
 	}
