@@ -2,6 +2,7 @@ package chargeserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -145,7 +146,7 @@ func (i *Intent) broadcastTransaction(
 				return nil, err
 			}
 			if !accepted {
-				return nil, mpp.ErrCredentialReplayed("transaction hash already used")
+				return nil, i.transactionReplayError(storeCtx, rpc, txHash, credential.Challenge.ID)
 			}
 		}
 		i.forgetBroadcast(storeCtx, txHash, sponsoredClientHash)
@@ -171,7 +172,7 @@ func (i *Intent) broadcastTransaction(
 				return nil, err
 			}
 			if !accepted {
-				return nil, mpp.ErrCredentialReplayed("transaction hash already used")
+				return nil, i.transactionReplayError(ctx, rpc, txHash, credential.Challenge.ID)
 			}
 			claimedKeys = append(claimedKeys, key)
 		}
@@ -420,7 +421,7 @@ func (i *Intent) broadcastTransaction(
 			return nil, err
 		}
 		if !accepted {
-			return nil, mpp.ErrCredentialReplayed("transaction hash already used")
+			return nil, i.transactionReplayError(ctx, rpc, signedHash, credential.Challenge.ID)
 		}
 		claimedKeys = append(claimedKeys, tempo.ChargeStoreKey(signedHash))
 	}
@@ -705,6 +706,41 @@ func (i *Intent) isOwnBroadcast(ctx context.Context, hash, challengeID string) (
 		return false, err
 	}
 	return exists && recorded == challengeID, nil
+}
+
+// transactionReplayError is the answer for a transaction credential whose
+// hash is already claimed, mppx's transactionReplayError. A retry of a
+// transaction this server broadcast for challengeID, which is on chain but
+// whose transfer a hash payment already counted, fails verification.
+// Anything else, a failed lookup included, is a replay (invalid-challenge).
+//
+// Hash payments claim a verified transfer without an owner, while
+// transaction attempts claim it with one, so an attempt in flight or already
+// settled stays a replay even when its broadcast record could not be deleted.
+func (i *Intent) transactionReplayError(ctx context.Context, rpc tempo.RPCClient, hash, challengeID string) error {
+	const reason = "transaction hash already used"
+	replayed := mpp.ErrCredentialReplayed(reason)
+	value, exists, err := i.store.Get(ctx, tempo.ChargeStoreKey(hash))
+	if err != nil || !exists {
+		return replayed
+	}
+	expiresAt, isMarker := store.MarkerExpiry(value)
+	var claim store.ReplayMarker
+	if !isMarker || !expiresAt.After(time.Now()) || json.Unmarshal([]byte(value), &claim) != nil || claim.Owner != nil {
+		return replayed
+	}
+	if own, err := i.isOwnBroadcast(ctx, hash, challengeID); err != nil || !own {
+		return replayed
+	}
+	response, err := rpc.SendRequest(ctx, "eth_getTransactionReceipt", hash)
+	if err != nil || response.CheckError() != nil {
+		return replayed
+	}
+	receipt, _ := response.Result.(map[string]any)
+	if asString(receipt["status"]) != "0x1" || !strings.EqualFold(asString(receipt["transactionHash"]), hash) {
+		return replayed
+	}
+	return mpp.ErrVerificationFailed(reason)
 }
 
 // isOwnSponsoredBroadcast reports whether this server recorded broadcasting
