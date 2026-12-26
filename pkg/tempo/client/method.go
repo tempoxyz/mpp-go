@@ -443,6 +443,29 @@ func cloneCredential(credential *mpp.Credential) *mpp.Credential {
 	return &clone
 }
 
+// Reserve one second for presenting the Credential and require at least
+// one second to submit and confirm. Longer waits are capped at 15 seconds.
+const (
+	pushPresentation    = time.Second
+	pushMinConfirmation = time.Second
+	pushMaxConfirmation = 15 * time.Second
+)
+
+func (m *Method) pushWindow(expires string) (time.Duration, error) {
+	if expires == "" {
+		return pushMaxConfirmation, nil
+	}
+	expiry, err := mpp.ParseExpires(expires)
+	if err != nil {
+		return 0, err
+	}
+	window := expiry.Sub(m.clock()) - pushPresentation
+	if window < pushMinConfirmation {
+		return 0, errors.New("tempo client: challenge expires too soon to confirm a push payment")
+	}
+	return min(window, pushMaxConfirmation), nil
+}
+
 // submitPush broadcasts once. A server can look up the hash as soon as it
 // receives the Credential, so submission alone is not enough.
 func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challenge, rawTx string) (string, error) {
@@ -454,21 +477,21 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	unknown := func(cause error) error {
 		return &mppclient.PaymentOutcomeUnknownError{Challenge: challenge, TransactionHash: hash, Err: cause}
 	}
-	// Budget the send and all receipt lookups together, leaving time to
-	// present the Credential even to a server with no expiry grace.
-	const confirmationWindow = 15 * time.Second
-	const presentationWindow = time.Second
-	var expiry time.Time
-	if challenge.Expires != "" {
-		expiry, err = mpp.ParseExpires(challenge.Expires)
-		if err != nil {
-			return "", err
-		}
-		if expiry.Sub(m.clock()) <= confirmationWindow+presentationWindow {
-			return "", errors.New("tempo client: challenge expires too soon to confirm a push payment")
+	// Check again after signing: preparation can consume either budget.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	window, err := m.pushWindow(challenge.Expires)
+	if err != nil {
+		return "", err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		window = min(window, time.Until(deadline)-pushPresentation)
+		if window < pushMinConfirmation {
+			return "", errors.New("tempo client: caller deadline too soon to confirm a push payment")
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, confirmationWindow)
+	ctx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
 	sent, err := rpc.SendRawTransaction(ctx, rawTx)
 	if err != nil {
@@ -480,7 +503,7 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	if !strings.EqualFold(sent, hash) {
 		return "", unknown(errors.New("tempo client: unexpected transaction hash"))
 	}
-	receipt := waitForReceipt(ctx, rpc, hash, confirmationWindow, 100*time.Millisecond)
+	receipt := waitForReceipt(ctx, rpc, hash, window, 100*time.Millisecond)
 	status, valid := receiptStatus(receipt["status"])
 	if !valid || status > 1 || !strings.EqualFold(stringValue(receipt["transactionHash"]), hash) {
 		if ctx.Err() != nil {
@@ -491,7 +514,7 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	if status == 0 {
 		return "", errors.New("tempo client: push transaction reverted")
 	}
-	if !expiry.IsZero() && !m.clock().Before(expiry) {
+	if m.expired(challenge.Expires) {
 		return "", unknown(errors.New("tempo client: challenge expired during push confirmation"))
 	}
 	return hash, nil
@@ -956,6 +979,10 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 		if !request.Allows(tempo.CredentialTypeTransaction) || m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
 			return false
 		}
+	}
+	if request.Amount != "0" && m.resolveCredentialType(request) == tempo.CredentialTypeHash && !m.mayPayFromZone(challenge, request) {
+		_, err = m.pushWindow(challenge.Expires)
+		return err == nil
 	}
 	if !request.MethodDetails.FeePayer || request.Amount == "0" ||
 		m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {

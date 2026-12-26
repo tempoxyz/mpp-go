@@ -928,7 +928,8 @@ func TestPushConfirmationWindow(t *testing.T) {
 			m.now = func() time.Time { return now }
 			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
 			if !late {
-				ch.Expires = mpp.ExpiresIn(10 * time.Second)
+				ch.Expires = now.Add(time.Second).Format(time.RFC3339Nano)
+				require.False(t, m.CanHandleChallenge(ch))
 			}
 			cred, err := m.CreateCredential(t.Context(), ch)
 			require.Nil(t, cred)
@@ -941,6 +942,48 @@ func TestPushConfirmationWindow(t *testing.T) {
 			var unknown *mppclient.PaymentOutcomeUnknownError
 			require.ErrorAs(t, err, &unknown)
 			require.NotEmpty(t, unknown.TransactionHash)
+		})
+	}
+}
+
+func TestPushBudget(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"short deadline", "short offer", "short but usable deadline"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			if scenario != "short offer" {
+				timeout := 10 * time.Second
+				if scenario == "short deadline" {
+					timeout = time.Second
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+				defer cancel()
+			}
+			rpc := &mockRPC{chainID: 42431, receipt: func(lookup context.Context, hash string) any {
+				deadline, ok := lookup.Deadline()
+				require.True(t, ok)
+				require.LessOrEqual(t, time.Until(deadline), 9*time.Second)
+				return map[string]any{"transactionHash": hash, "status": "0x1"}
+			}}
+			m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
+			require.NoError(t, err)
+			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
+			if scenario == "short offer" {
+				ch.Expires = time.Now().Add(10 * time.Second).Format(time.RFC3339Nano)
+			}
+			require.True(t, m.CanHandleChallenge(ch))
+			cred, err := m.CreateCredential(ctx, ch)
+			if scenario == "short deadline" {
+				require.Empty(t, rpc.sentRawTxs)
+				require.ErrorContains(t, err, "deadline")
+				require.Nil(t, cred)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, cred)
+			require.Len(t, rpc.sentRawTxs, 1)
+			require.Contains(t, []string{"1b", "1c"}, rpc.sentRawTxs[0][len(rpc.sentRawTxs[0])-2:])
 		})
 	}
 }
