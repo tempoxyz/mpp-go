@@ -39,6 +39,7 @@ type mockRPC struct {
 	estimateGas string
 	sentRawTxs  []string
 	sendErr     error
+	wrongReply  bool
 	receipt     func(context.Context, string) any
 }
 
@@ -52,6 +53,9 @@ func (m *mockRPC) GetTransactionCount(context.Context, string) (uint64, error) {
 
 func (m *mockRPC) SendRawTransaction(_ context.Context, serialized string) (string, error) {
 	m.sentRawTxs = append(m.sentRawTxs, serialized)
+	if m.wrongReply {
+		return "0xdead", nil
+	}
 	if m.sendErr != nil {
 		return "", m.sendErr
 	}
@@ -1003,13 +1007,14 @@ func TestPushBudget(t *testing.T) {
 
 func TestPushReceipt(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"pending then included", "stalled then included", "incomplete then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused"} {
+	for _, scenario := range []string{"pending then included", "stalled then included", "incomplete then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused", "lost reply then included", "wrong reply then included"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			reads := 0
-			rpc := &mockRPC{chainID: 42431, receipt: func(lookup context.Context, hash string) any {
+			rpc := &mockRPC{chainID: 42431}
+			rpc.receipt = func(lookup context.Context, hash string) any {
 				reads++
 				status := "0x1"
 				switch scenario {
@@ -1046,14 +1051,23 @@ func TestPushReceipt(t *testing.T) {
 						cancel()
 					}
 					hash = "0x" + strings.Repeat("0", 64)
-				case "canceled":
+				case "lost reply then included", "wrong reply then included":
+					signed, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
+					require.NoError(t, hashErr)
+					require.Equal(t, signed.Hex(), hash)
+					if reads == 1 {
+						return nil
+					}
+				case "canceled", "disconnected", "refused":
 					cancel()
 					return nil
 				}
 				return map[string]any{"transactionHash": hash, "status": status}
-			}}
+			}
 			switch scenario {
-			case "disconnected":
+			case "wrong reply then included":
+				rpc.wrongReply = true
+			case "disconnected", "lost reply then included":
 				rpc.sendErr = errors.New("connection reset")
 			case "refused":
 				rpc.sendErr = &temporpc.JSONRPCError{Code: -32000, Message: "insufficient funds"}
@@ -1063,7 +1077,7 @@ func TestPushReceipt(t *testing.T) {
 			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
 			cred, err := m.CreateCredential(ctx, ch)
 			require.Len(t, rpc.sentRawTxs, 1)
-			if rpc.sendErr != nil {
+			if rpc.sendErr != nil && !strings.HasSuffix(scenario, "then included") {
 				var unknown *mppclient.PaymentOutcomeUnknownError
 				require.ErrorAs(t, err, &unknown)
 				require.ErrorIs(t, err, rpc.sendErr)

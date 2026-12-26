@@ -503,21 +503,22 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	}
 	ctx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
-	sent, err := rpc.SendRawTransaction(ctx, rawTx)
-	if err != nil {
-		// A refusal can come from a retry after an earlier send reached
-		// the node. Keep both the signed hash and the underlying RPC
-		// error, and never authorize a second payment on that basis.
-		return "", unknown(err)
-	}
-	if !strings.EqualFold(sent, hash) {
-		return "", unknown(errors.New("tempo client: unexpected transaction hash"))
+	// A lost or malformed reply does not rule out inclusion. Reserve
+	// time to look up the locally signed hash without broadcasting again.
+	sendCtx, cancelSend := context.WithTimeout(ctx, window-window/3)
+	sent, sendErr := rpc.SendRawTransaction(sendCtx, rawTx)
+	cancelSend()
+	if sendErr == nil && !strings.EqualFold(sent, hash) {
+		sendErr = errors.New("tempo client: unexpected transaction hash")
 	}
 	receipt := waitForReceipt(ctx, rpc, hash, window, pushPollInterval, min(2*time.Second, window/3), func(r map[string]any) bool {
 		status, valid := receiptStatus(r["status"])
 		return valid && status <= 1 && strings.EqualFold(stringValue(r["transactionHash"]), hash)
 	})
 	if receipt == nil {
+		if sendErr != nil {
+			return "", unknown(errors.Join(sendErr, ctx.Err()))
+		}
 		if ctx.Err() != nil {
 			return "", unknown(ctx.Err())
 		}
