@@ -948,10 +948,10 @@ func TestPushConfirmationWindow(t *testing.T) {
 
 func TestPushBudget(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"short deadline", "short offer", "short but usable deadline"} {
+	for _, scenario := range []string{"short deadline", "short offer", "short but usable deadline", "no expiry"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
-			if scenario != "short offer" {
+			if scenario != "short offer" && scenario != "no expiry" {
 				timeout := 10 * time.Second
 				if scenario == "short deadline" {
 					timeout = time.Second
@@ -963,7 +963,7 @@ func TestPushBudget(t *testing.T) {
 			rpc := &mockRPC{chainID: 42431, receipt: func(lookup context.Context, hash string) any {
 				deadline, ok := lookup.Deadline()
 				require.True(t, ok)
-				require.LessOrEqual(t, time.Until(deadline), 9*time.Second)
+				require.LessOrEqual(t, time.Until(deadline), 2*time.Second)
 				return map[string]any{"transactionHash": hash, "status": "0x1"}
 			}}
 			m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
@@ -971,6 +971,9 @@ func TestPushBudget(t *testing.T) {
 			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
 			if scenario == "short offer" {
 				ch.Expires = time.Now().Add(10 * time.Second).Format(time.RFC3339Nano)
+			}
+			if scenario == "no expiry" {
+				ch.Expires = ""
 			}
 			require.True(t, m.CanHandleChallenge(ch))
 			cred, err := m.CreateCredential(ctx, ch)
@@ -983,6 +986,14 @@ func TestPushBudget(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, cred)
 			require.Len(t, rpc.sentRawTxs, 1)
+			tx, err := deserializeTestTx(rpc.sentRawTxs[0])
+			require.NoError(t, err)
+			limit := 9 * time.Second
+			if scenario == "no expiry" {
+				limit = 15 * time.Second
+			}
+			require.Greater(t, tx.ValidBefore, uint64(time.Now().Unix()))
+			require.LessOrEqual(t, tx.ValidBefore, uint64(time.Now().Add(limit).Unix()))
 			require.Contains(t, []string{"1b", "1c"}, rpc.sentRawTxs[0][len(rpc.sentRawTxs[0])-2:])
 		})
 	}
@@ -990,16 +1001,21 @@ func TestPushBudget(t *testing.T) {
 
 func TestPushReceipt(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"pending then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused"} {
+	for _, scenario := range []string{"pending then included", "stalled then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			reads := 0
-			rpc := &mockRPC{chainID: 42431, receipt: func(_ context.Context, hash string) any {
+			rpc := &mockRPC{chainID: 42431, receipt: func(lookup context.Context, hash string) any {
 				reads++
 				status := "0x1"
 				switch scenario {
+				case "stalled then included":
+					if reads == 1 {
+						<-lookup.Done()
+						return nil
+					}
 				case "pending then included":
 					if reads == 1 {
 						return nil
@@ -1036,7 +1052,7 @@ func TestPushReceipt(t *testing.T) {
 					require.Equal(t, hash.Hex(), unknown.TransactionHash)
 				}
 			}
-			if scenario == "pending then included" {
+			if scenario == "pending then included" || scenario == "stalled then included" {
 				require.NoError(t, err)
 				require.NotNil(t, cred)
 				require.Equal(t, 2, reads)

@@ -449,7 +449,8 @@ var errPushDeadline = errors.New("tempo client: caller deadline too soon to conf
 // one second to submit and confirm. Longer waits are capped at 15 seconds.
 const (
 	pushPresentation    = time.Second
-	pushMinConfirmation = time.Second
+	pushPollInterval    = 100 * time.Millisecond
+	pushMinConfirmation = time.Second + pushPollInterval
 	pushMaxConfirmation = 15 * time.Second
 )
 
@@ -468,6 +469,23 @@ func (m *Method) pushWindow(expires string) (time.Duration, error) {
 	return min(window, pushMaxConfirmation), nil
 }
 
+func (m *Method) pushBudget(ctx context.Context, expires string) (time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	window, err := m.pushWindow(expires)
+	if err != nil {
+		return 0, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		window = min(window, time.Until(deadline)-pushPresentation)
+		if window < pushMinConfirmation {
+			return 0, errPushDeadline
+		}
+	}
+	return window, nil
+}
+
 // submitPush broadcasts once. A server can look up the hash as soon as it
 // receives the Credential, so submission alone is not enough.
 func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challenge, rawTx string) (string, error) {
@@ -480,18 +498,9 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 		return &mppclient.PaymentOutcomeUnknownError{Challenge: challenge, TransactionHash: hash, Err: cause}
 	}
 	// Check again after signing: preparation can consume either budget.
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	window, err := m.pushWindow(challenge.Expires)
+	window, err := m.pushBudget(ctx, challenge.Expires)
 	if err != nil {
 		return "", err
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		window = min(window, time.Until(deadline)-pushPresentation)
-		if window < pushMinConfirmation {
-			return "", errPushDeadline
-		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
@@ -505,7 +514,7 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	if !strings.EqualFold(sent, hash) {
 		return "", unknown(errors.New("tempo client: unexpected transaction hash"))
 	}
-	receipt := waitForReceipt(ctx, rpc, hash, window, 100*time.Millisecond)
+	receipt := waitForReceipt(ctx, rpc, hash, window, pushPollInterval, min(2*time.Second, window/3))
 	status, valid := receiptStatus(receipt["status"])
 	if !valid || status > 1 || !strings.EqualFold(stringValue(receipt["transactionHash"]), hash) {
 		if ctx.Err() != nil {
@@ -675,7 +684,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		memo = tempo.EncodeAttribution(challenge.Realm, m.clientID, challenge.ID)
 	}
 
-	rawTx, err := m.buildTransfer(ctx, rpc, request, memo, chainID, challenge.Expires, sponsored)
+	rawTx, err := m.buildTransfer(ctx, rpc, request, memo, chainID, challenge.Expires, credentialType)
 	if err != nil {
 		return nil, err
 	}
@@ -771,8 +780,9 @@ func (m *Method) buildTransfer(
 	memo string,
 	chainID int64,
 	challengeExpires string,
-	sponsored bool,
+	credentialType tempo.CredentialType,
 ) (string, error) {
+	sponsored := request.MethodDetails.FeePayer && credentialType == tempo.CredentialTypeTransaction
 	transfers, err := buildTransfers(request, memo)
 	if err != nil {
 		return "", err
@@ -853,7 +863,7 @@ func (m *Method) buildTransfer(
 			feeToken = feetoken.Payer(ctx, rpc, m.account(), chainID, token, amount)
 		}
 		builder.SetNonce(nonce).SetFeeToken(feeToken)
-		if challengeExpires != "" {
+		if challengeExpires != "" && credentialType != tempo.CredentialTypeHash {
 			validBefore, err := unsponsoredValidBefore(challengeExpires, m.clock())
 			if err != nil {
 				return "", err
@@ -873,6 +883,16 @@ func (m *Method) buildTransfer(
 		}
 		tx.KeyAuthorization = authorization
 	}
+	if credentialType == tempo.CredentialTypeHash {
+		// Sign only for the period in which we can still observe inclusion,
+		// even if the server supplied no expiry. Round down to whole seconds.
+		now := m.clock()
+		window, err := m.pushBudget(ctx, challengeExpires)
+		if err != nil {
+			return "", err
+		}
+		tx.ValidBefore = uint64(now.Add(window - pushPollInterval).Unix())
+	}
 	if sponsored {
 		// Preparation (gas and keychain RPCs) is asynchronous: check again
 		// immediately before signing, against both the challenge expiry and
@@ -889,6 +909,9 @@ func (m *Method) buildTransfer(
 		return "", fmt.Errorf("tempo client: sign transaction: %w", err)
 	}
 
+	if credentialType == tempo.CredentialTypeHash && m.clock().Unix() >= int64(tx.ValidBefore) {
+		return "", errors.New("tempo client: push transaction expired during signing")
+	}
 	serialized, err := tempotx.Serialize(tx, nil)
 	if err != nil {
 		return "", fmt.Errorf("tempo client: serialize transaction: %w", err)

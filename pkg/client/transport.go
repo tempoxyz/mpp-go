@@ -349,7 +349,8 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		if len(candidates) > 0 && t.orderChallenges != nil {
 			candidates, err = t.orderCandidates(baseRequest.Context(), candidates)
 			if err != nil && pushedByTransport {
-				return nil, errors.Join(err, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem))
+				// errors.As must find this payment before any nested hook payment.
+				return nil, errors.Join(pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem), err)
 			}
 			if err != nil {
 				drainAndClose(resp.Body)

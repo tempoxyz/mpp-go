@@ -1286,7 +1286,7 @@ func TestOnChallengeCannotReplaceUnconfirmedPush(t *testing.T) {
 }
 
 func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
-	for _, scenario := range []string{"replacement", "same", "same with alternative"} {
+	for _, scenario := range []string{"replacement", "same", "same with alternative", "ordering error"} {
 		t.Run(scenario, func(t *testing.T) {
 			same := scenario != "replacement"
 			var alternative *mpp.Challenge
@@ -1317,6 +1317,9 @@ func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
 			m := &mockMethod{name: "tempo", cred: cred}
 			method := &matchingMockMethod{m, func(c *mpp.Challenge) bool { return m.calls == 0 || c.ID == alternative.ID }}
 			order := WithOrderChallenges(func(_ context.Context, offers []ChallengeCandidate) ([]ChallengeCandidate, error) {
+				if scenario == "ordering error" && m.calls > 0 {
+					return nil, &PaymentOutcomeUnknownError{TransactionHash: "0x02"}
+				}
 				for _, o := range offers {
 					if o.Challenge.ID != ch.ID && !method.CanHandleChallenge(o.Challenge) {
 						t.Error("rejected offer reached ordering hook")
@@ -1330,7 +1333,7 @@ func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
 				defer resp.Body.Close()
 			}
 			require.Equal(t, 1, m.calls)
-			if same {
+			if same && scenario != "ordering error" {
 				require.NoError(t, err)
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 				return
