@@ -920,7 +920,7 @@ func TestPushConfirmationWindow(t *testing.T) {
 				deadline, ok := ctx.Deadline()
 				require.True(t, ok)
 				require.LessOrEqual(t, time.Until(deadline), 15*time.Second)
-				now = now.Add(6 * time.Minute)
+				now = now.Add(5*time.Minute + time.Millisecond)
 				return map[string]any{"transactionHash": hash, "status": "0x1"}
 			}}
 			m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
@@ -932,16 +932,18 @@ func TestPushConfirmationWindow(t *testing.T) {
 				require.False(t, m.CanHandleChallenge(ch))
 			}
 			cred, err := m.CreateCredential(t.Context(), ch)
-			require.Nil(t, cred)
 			if !late {
+				require.Nil(t, cred)
 				require.Empty(t, rpc.sentRawTxs)
 				require.ErrorContains(t, err, "expires too soon")
 				return
 			}
 			require.Len(t, rpc.sentRawTxs, 1)
-			var unknown *mppclient.PaymentOutcomeUnknownError
-			require.ErrorAs(t, err, &unknown)
-			require.NotEmpty(t, unknown.TransactionHash)
+			require.NoError(t, err)
+			require.NotNil(t, cred)
+			hash, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
+			require.NoError(t, hashErr)
+			require.Equal(t, hash.Hex(), cred.Payload["hash"])
 		})
 	}
 }
@@ -1019,6 +1021,11 @@ func TestPushReceipt(t *testing.T) {
 					deadline, ok := lookup.Deadline()
 					require.True(t, ok)
 					require.Greater(t, time.Until(deadline), 2*time.Second)
+					if reads == 2 {
+						require.LessOrEqual(t, time.Until(deadline), 4*time.Second)
+						<-lookup.Done()
+						return nil
+					}
 				case "incomplete then included":
 					if reads == 1 {
 						return map[string]any{"transactionHash": hash}
@@ -1059,16 +1066,21 @@ func TestPushReceipt(t *testing.T) {
 			if rpc.sendErr != nil {
 				var unknown *mppclient.PaymentOutcomeUnknownError
 				require.Equal(t, scenario == "disconnected", errors.As(err, &unknown))
+				hash, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
+				require.NoError(t, hashErr)
+				require.ErrorContains(t, err, hash.Hex())
 				if unknown != nil {
-					hash, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
-					require.NoError(t, hashErr)
 					require.Equal(t, hash.Hex(), unknown.TransactionHash)
 				}
 			}
 			if strings.HasSuffix(scenario, "then included") {
 				require.NoError(t, err)
 				require.NotNil(t, cred)
-				require.Equal(t, 2, reads)
+				if scenario == "stalled then included" {
+					require.Equal(t, 3, reads)
+				} else {
+					require.Equal(t, 2, reads)
+				}
 			} else {
 				require.Error(t, err)
 				require.Nil(t, cred)

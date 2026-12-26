@@ -1530,10 +1530,10 @@ func waitForReceipt(ctx context.Context, rpc tempo.RPCClient, hash string, timeo
 	for {
 		lookup, cancelLookup := context.WithTimeout(ctx, lookupTimeout)
 		response, err := rpc.SendRequest(lookup, "eth_getTransactionReceipt", hash)
-		// Retry a stalled lookup, but allow a consistently slow RPC
-		// to use the remaining budget on the next attempt.
-		if errors.Is(lookup.Err(), context.DeadlineExceeded) {
-			lookupTimeout = timeout
+		// Increase the allowance for a slow RPC without handing the
+		// entire remaining budget to the first retry.
+		if lookupTimeout < timeout && errors.Is(lookup.Err(), context.DeadlineExceeded) {
+			lookupTimeout = min(2*lookupTimeout, timeout)
 		}
 		cancelLookup()
 		if err == nil && response != nil && response.CheckError() == nil {

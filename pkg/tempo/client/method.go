@@ -509,7 +509,7 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 		if !txsend.IsBroadcastRefused(err) {
 			return "", unknown(err)
 		}
-		return "", fmt.Errorf("tempo client: send raw transaction: %w", err)
+		return "", fmt.Errorf("tempo client: send raw transaction %s: %w", hash, err)
 	}
 	if !strings.EqualFold(sent, hash) {
 		return "", unknown(errors.New("tempo client: unexpected transaction hash"))
@@ -527,9 +527,8 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	if status, _ := receiptStatus(receipt["status"]); status == 0 {
 		return "", errors.New("tempo client: push transaction reverted")
 	}
-	if m.expired(challenge.Expires) {
-		return "", unknown(errors.New("tempo client: challenge expired during push confirmation"))
-	}
+	// The payment is confirmed. A merchant may accept it during
+	// its grace period; never discard the hash or pay again here.
 	return hash, nil
 }
 
