@@ -1068,49 +1068,57 @@ func TestTransport_RoundTrip_ReturnsSameChallengeAtRetryLimit(t *testing.T) {
 // A server that stalls the body of its 402 to a push credential can't hold
 // back the payment to reconcile.
 func TestTransport_RoundTrip_ReportsPushCredentialWithStalledBody(t *testing.T) {
-	var challenges []*mpp.Challenge
-	release := make(chan struct{})
-	callCount := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
-		w.WriteHeader(http.StatusPaymentRequired)
-		if callCount > 1 {
-			_, _ = w.Write([]byte("partial"))
-			w.(http.Flusher).Flush()
-			select {
-			case <-release:
-			case <-r.Context().Done():
+	for _, stage := range []string{"during confirmation", "after presentation"} {
+		t.Run(stage, func(t *testing.T) {
+			var challenges []*mpp.Challenge
+			release := make(chan struct{})
+			callCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				callCount++
+				w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
+				w.WriteHeader(http.StatusPaymentRequired)
+				if stage == "during confirmation" || callCount > 1 {
+					_, _ = w.Write([]byte("partial"))
+					w.(http.Flusher).Flush()
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				}
+			}))
+			defer srv.Close()
+			defer close(release)
+			challenges = []*mpp.Challenge{
+				challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
+				challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
 			}
-		}
-	}))
-	defer srv.Close()
-	defer close(release)
-	challenges = []*mpp.Challenge{
-		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
-		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
-	}
-	cred := newTestCredential("tempo")
-	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
-	method := &mockMethod{name: "tempo", cred: cred}
-	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
-	require.NoError(t, err)
+			cred := newTestCredential("tempo")
+			cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+			method := &mockMethod{name: "tempo", cred: cred}
+			if stage == "during confirmation" {
+				method.err = &PaymentOutcomeUnknownError{TransactionHash: "0x01", Err: context.DeadlineExceeded}
+			}
+			req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+			require.NoError(t, err)
 
-	done := make(chan error, 1)
-	go func() {
-		resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
-		if resp != nil {
-			resp.Body.Close()
-		}
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		var unknown *PaymentOutcomeUnknownError
-		require.ErrorAs(t, err, &unknown)
-		assert.Equal(t, "0x01", unknown.TransactionHash)
-	case <-time.After(5 * time.Second):
-		t.Fatal("RoundTrip blocked on the stalled 402 body")
+			done := make(chan error, 1)
+			go func() {
+				resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				var unknown *PaymentOutcomeUnknownError
+				require.ErrorAs(t, err, &unknown)
+				assert.Equal(t, "0x01", unknown.TransactionHash)
+			case <-time.After(5 * time.Second):
+				t.Fatal("RoundTrip blocked on the stalled 402 body")
+			}
+			assert.Equal(t, 1, method.calls)
+		})
 	}
 }
 

@@ -502,14 +502,19 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		if created {
 			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize)
 			if err != nil {
-				var unknown *PaymentOutcomeUnknownError
-				if state := paymentStateFrom(req.Context()); state != nil && errors.As(err, &unknown) {
-					state.mu.Lock()
-					state.unknown = unknown
-					state.mu.Unlock()
-				}
 				if retry.Body != nil {
 					_ = retry.Body.Close()
+				}
+				var unknown *PaymentOutcomeUnknownError
+				if errors.As(err, &unknown) {
+					if state := paymentStateFrom(req.Context()); state != nil {
+						state.mu.Lock()
+						state.unknown = unknown
+						state.mu.Unlock()
+					}
+					// A stalled 402 body must not delay reconciliation after broadcast.
+					_ = resp.Body.Close()
+					return nil, err
 				}
 				// The OnChallenge hook declined with ErrPaymentDeclined
 				// before any credential was created: nothing was paid, so

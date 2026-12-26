@@ -29,6 +29,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/feetoken"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/rpccache"
+	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/txsend"
 )
 
 // feePayerMarker is the legacy sponsored-transaction suffix recognized by
@@ -455,7 +456,7 @@ func submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challen
 	}
 	sent, err := rpc.SendRawTransaction(ctx, rawTx)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if !txsend.IsBroadcastRefused(err) {
 			return "", unknown(err)
 		}
 		return "", fmt.Errorf("tempo client: send raw transaction: %w", err)

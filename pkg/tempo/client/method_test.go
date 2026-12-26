@@ -38,6 +38,7 @@ type mockRPC struct {
 	gasPrice    string
 	estimateGas string
 	sentRawTxs  []string
+	sendErr     error
 	receipt     func(context.Context, string) any
 }
 
@@ -51,6 +52,9 @@ func (m *mockRPC) GetTransactionCount(context.Context, string) (uint64, error) {
 
 func (m *mockRPC) SendRawTransaction(_ context.Context, serialized string) (string, error) {
 	m.sentRawTxs = append(m.sentRawTxs, serialized)
+	if m.sendErr != nil {
+		return "", m.sendErr
+	}
 	hash, err := tempotx.ComputeHash(serialized)
 	return hash.Hex(), err
 }
@@ -909,7 +913,7 @@ func TestCreateCredentialPolicyErrorText(t *testing.T) {
 
 func TestPushReceipt(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"pending then included", "reverted", "wrong hash", "invalid status", "canceled"} {
+	for _, scenario := range []string{"pending then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
@@ -935,11 +939,26 @@ func TestPushReceipt(t *testing.T) {
 				}
 				return map[string]any{"transactionHash": hash, "status": status}
 			}}
+			switch scenario {
+			case "disconnected":
+				rpc.sendErr = errors.New("connection reset")
+			case "refused":
+				rpc.sendErr = &temporpc.JSONRPCError{Code: -32000, Message: "insufficient funds"}
+			}
 			m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
 			require.NoError(t, err)
 			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
 			cred, err := m.CreateCredential(ctx, ch)
 			require.Len(t, rpc.sentRawTxs, 1)
+			if rpc.sendErr != nil {
+				var unknown *mppclient.PaymentOutcomeUnknownError
+				require.Equal(t, scenario == "disconnected", errors.As(err, &unknown))
+				if unknown != nil {
+					hash, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
+					require.NoError(t, hashErr)
+					require.Equal(t, hash.Hex(), unknown.TransactionHash)
+				}
+			}
 			if scenario == "pending then included" {
 				require.NoError(t, err)
 				require.NotNil(t, cred)

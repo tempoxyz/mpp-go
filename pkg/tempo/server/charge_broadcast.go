@@ -12,7 +12,6 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
-	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 	"github.com/tempoxyz/tempo-go/pkg/keychain"
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
@@ -471,7 +470,7 @@ func (i *Intent) broadcastTransaction(
 			// A node that already holds the transaction, such as one an
 			// earlier attempt broadcast that is still pending, may include
 			// it later.
-			if !isBroadcastRefused(err) {
+			if !txsend.IsBroadcastRefused(err) {
 				return nil, mpp.WithPaymentStage(broadcastOutcomeUnknown(credential.Challenge.ID), stageSendRawTransaction)
 			}
 			// The node refused the transaction, which may be because it is
@@ -653,7 +652,7 @@ func lookupConfirmedReceipt(ctx context.Context, rpc tempo.RPCClient, serialized
 	// JSON-RPC error means the node answered and rejected it, so check once,
 	// unless it rejected a duplicate of a transaction it already holds.
 	attempts := receiptRetryAttempts
-	if isBroadcastRefused(sendErr) {
+	if txsend.IsBroadcastRefused(sendErr) {
 		attempts = 1
 	}
 	// The send may have failed because ctx ended; the lookup still needs to run.
@@ -678,23 +677,6 @@ func lookupConfirmedReceipt(ctx context.Context, rpc tempo.RPCClient, serialized
 		}
 	}
 	return "", nil, false
-}
-
-// isBroadcastRefused reports whether eth_sendRawTransaction failed with the
-// node's definite rejection of the transaction: a JSON-RPC error that is not
-// a duplicate of a transaction it already holds, an internal error (-32603),
-// EIP-7966's timeout (code 4) or a proxy's timeout, after any of which the
-// transaction may still land.
-func isBroadcastRefused(err error) bool {
-	var rpcErr *temporpc.JSONRPCError
-	if !errors.As(err, &rpcErr) || txsend.IsDuplicateSubmission(err) {
-		return false
-	}
-	if rpcErr.Code == -32603 || rpcErr.Code == 4 {
-		return false
-	}
-	message := strings.ToLower(rpcErr.Message)
-	return !strings.Contains(message, "timeout") && !strings.Contains(message, "timed out")
 }
 
 // isOwnBroadcast reports whether this server recorded broadcasting the
