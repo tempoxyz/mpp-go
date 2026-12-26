@@ -340,10 +340,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 
 		challenges, errs := t.parseChallenges(resp.Header)
 		_ = errs // Non-Payment or malformed headers are silently skipped.
-		candidates, legacy := t.challengeCandidates(challenges, preferences, time.Now().UTC())
-		// Report a legacy-escaped offer only when it left nothing payable,
-		// not when the OrderChallenges hook removed the payable offers.
-		legacy = legacy && len(candidates) == 0
+		candidates, excluded := t.challengeCandidates(challenges, preferences, time.Now().UTC())
 		if len(candidates) > 0 && t.orderChallenges != nil {
 			candidates, err = t.orderCandidates(baseRequest.Context(), candidates)
 			if err != nil {
@@ -359,10 +356,11 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				return resp, nil
 			}
 			drainAndClose(resp.Body)
-			if legacy {
-				return nil, fmt.Errorf("%w: %w", mpp.ErrLegacyUnicodeEscapedChallenge, newNoMethodFoundError(challenges, t.configuredMethods()))
+			missing := newNoMethodFoundError(challenges, t.configuredMethods())
+			if excluded != nil {
+				return nil, fmt.Errorf("%w: %w", excluded, missing)
 			}
-			return nil, newNoMethodFoundError(challenges, t.configuredMethods())
+			return nil, missing
 		}
 		invalidPayload := problem != nil && problem.Type == mpp.ErrorTypeInvalidPayload
 		// payable reports whether this round may pay a new Challenge: not
@@ -504,6 +502,12 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		if created {
 			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize)
 			if err != nil {
+				var unknown *PaymentOutcomeUnknownError
+				if state := paymentStateFrom(req.Context()); state != nil && errors.As(err, &unknown) {
+					state.mu.Lock()
+					state.unknown = unknown
+					state.mu.Unlock()
+				}
 				if retry.Body != nil {
 					_ = retry.Body.Close()
 				}
@@ -551,6 +555,8 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 // or zone credential, whose payment is already on chain) is answered with a
 // 402 offering a new Challenge: paying it would pay twice, so TransactionHash
 // names the payment to reconcile instead, as mppx does.
+// A push broadcast whose inclusion could not be confirmed also returns this
+// error, with TransactionHash set and no Credential sent.
 // The server may have settled the payment, so do not blindly retry: reconcile
 // it using Challenge and Credential. It matches mppx's
 // PaymentOutcomeUnknownError.
@@ -584,6 +590,9 @@ func (e *PaymentOutcomeUnknownError) Error() string {
 		id = e.Challenge.ID
 	}
 	msg := fmt.Sprintf("mpp: payment outcome is unknown after sending a credential for challenge %q; do not blindly retry", id)
+	if e.Credential == nil && e.TransactionHash != "" {
+		msg = "mpp: payment outcome is unknown after broadcasting a transaction; do not blindly retry"
+	}
 	if e.Err != nil {
 		msg += ": " + e.Err.Error()
 	}
@@ -1084,28 +1093,13 @@ type peekedBody struct {
 	io.Closer
 }
 
-// challengeCandidates returns the Challenges a method can pay, ranked by
-// payment preference, then in offer order. legacy reports that a Challenge a method could otherwise pay was left out
-// because it holds a legacy \uXXXX escape in an ID-bound auth-param
-// (mpp.ErrLegacyUnicodeEscapedChallenge): its Credential would be rejected,
-// possibly after a pushed payment had moved funds.
-func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time) (candidates []challengeCandidate, legacy bool) {
+// challengeCandidates ranks payable offers by preference, then offer order.
+// Only report a reason when no candidate survived selection. An ordering hook
+// that later removes a valid offer must not turn that into an expiry error.
+func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time) (candidates []challengeCandidate, excluded error) {
 	candidates = make([]challengeCandidate, 0, len(challenges))
 	for i := range challenges {
 		ch := &challenges[i]
-		if ch.Expires != "" {
-			expiry, err := mpp.ParseExpires(ch.Expires)
-			if err != nil {
-				// Unparseable expiry: the issuing server rejects such a
-				// credential (server.VerifyOrChallenge returns "invalid expires
-				// format"), so don't waste a payment on a challenge it would
-				// refuse. Skip it.
-				continue
-			}
-			if expiry.Before(now) {
-				continue
-			}
-		}
 		methods := t.methods[methodKey{name: ch.Method, intent: ch.Intent}]
 		if len(methods) == 0 {
 			continue
@@ -1114,12 +1108,20 @@ func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences 
 		if !ok || preference.Quality == 0 {
 			continue
 		}
+		if ch.Expires != "" {
+			if err := mpp.CheckExpires(ch.Expires, now); err != nil {
+				if excluded == nil && errors.Is(err, mpp.ErrorTypePaymentExpired) {
+					excluded = err
+				}
+				continue
+			}
+		}
 		for _, method := range methods {
 			if matcher, ok := method.(ChallengeMatcher); ok && !matcher.CanHandleChallenge(ch) {
 				continue
 			}
 			if ch.LegacyUnicodeEscape() {
-				legacy = true
+				excluded = mpp.ErrLegacyUnicodeEscapedChallenge
 				continue
 			}
 			candidates = append(candidates, challengeCandidate{
@@ -1132,7 +1134,10 @@ func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences 
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].quality > candidates[j].quality
 	})
-	return candidates, legacy
+	if len(candidates) > 0 {
+		return candidates, nil
+	}
+	return candidates, excluded
 }
 
 type challengeCandidate struct {

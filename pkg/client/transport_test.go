@@ -395,10 +395,35 @@ func TestTransport_RoundTrip_402ExpiredChallenge(t *testing.T) {
 	tr := newTestTransport([]Method{method}, nil)
 	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
 	resp, err := tr.RoundTrip(req)
-	// Expired challenge → no payable challenge → error, nothing paid.
+	// Keep the no-method match for callers, but surface the reason for refusal.
+	require.ErrorIs(t, err, mpp.ErrorTypePaymentExpired)
+	require.ErrorContains(t, err, "payment expired at 2020-01-01T00:00:00.000Z")
 	assert.Nil(t, resp)
 	require.ErrorIs(t, err, ErrNoMethodFound)
 	assert.Zero(t, method.calls)
+}
+
+func TestExpiredOfferSelection(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tr := newTestTransport([]Method{&mockMethod{name: "tempo", intent: "charge"}}, nil)
+	prefs, err := parseAcceptPayment("tempo/charge")
+	require.NoError(t, err)
+	expired := mpp.Challenge{Method: "tempo", Intent: "charge", Expires: now.Format(time.RFC3339)}
+	active := expired
+	active.Expires = now.Add(time.Minute).Format(time.RFC3339)
+	got, reason := tr.challengeCandidates([]mpp.Challenge{expired}, prefs, now)
+	require.Empty(t, got)
+	require.ErrorIs(t, reason, mpp.ErrorTypePaymentExpired)
+	got, reason = tr.challengeCandidates([]mpp.Challenge{expired, active}, prefs, now)
+	require.NoError(t, reason)
+	require.Len(t, got, 1)
+	require.Equal(t, active.Expires, got[0].challenge.Expires)
+	prefs, err = parseAcceptPayment("tempo/charge;q=0")
+	require.NoError(t, err)
+	got, reason = tr.challengeCandidates([]mpp.Challenge{expired}, prefs, now)
+	require.Empty(t, got)
+	require.NoError(t, reason)
 }
 
 func TestTransport_RoundTrip_402UnparseableExpiresIsSkipped(t *testing.T) {

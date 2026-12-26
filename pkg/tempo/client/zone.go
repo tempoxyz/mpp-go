@@ -1518,6 +1518,10 @@ func (m *Method) waitForZoneReceipt(ctx context.Context, rpc tempo.RPCClient, ha
 	if timeout == 0 {
 		timeout = zoneReceiptTimeout
 	}
+	return waitForReceipt(ctx, rpc, hash, timeout, zoneReceiptPollInterval)
+}
+
+func waitForReceipt(ctx context.Context, rpc tempo.RPCClient, hash string, timeout, interval time.Duration) map[string]any {
 	deadline := time.Now().Add(timeout)
 	// Bound each lookup too, so a stalled Zone RPC cannot hold the wait past
 	// its timeout; the last lookup gets zoneReceiptLookupTimeout to answer.
@@ -1525,15 +1529,15 @@ func (m *Method) waitForZoneReceipt(ctx context.Context, rpc tempo.RPCClient, ha
 	defer cancel()
 	for {
 		response, err := rpc.SendRequest(ctx, "eth_getTransactionReceipt", hash)
-		if err == nil && response.CheckError() == nil {
+		if err == nil && response != nil && response.CheckError() == nil {
 			if receipt, ok := response.Result.(map[string]any); ok && len(receipt) > 0 {
 				return receipt
 			}
 		}
-		if !time.Now().Add(zoneReceiptPollInterval).Before(deadline) {
+		if !time.Now().Add(interval).Before(deadline) {
 			return nil
 		}
-		timer := time.NewTimer(zoneReceiptPollInterval)
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
