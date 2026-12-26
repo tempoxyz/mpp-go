@@ -514,15 +514,17 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	if !strings.EqualFold(sent, hash) {
 		return "", unknown(errors.New("tempo client: unexpected transaction hash"))
 	}
-	receipt := waitForReceipt(ctx, rpc, hash, window, pushPollInterval, min(2*time.Second, window/3))
-	status, valid := receiptStatus(receipt["status"])
-	if !valid || status > 1 || !strings.EqualFold(stringValue(receipt["transactionHash"]), hash) {
+	receipt := waitForReceipt(ctx, rpc, hash, window, pushPollInterval, min(2*time.Second, window/3), func(r map[string]any) bool {
+		status, valid := receiptStatus(r["status"])
+		return valid && status <= 1 && strings.EqualFold(stringValue(r["transactionHash"]), hash)
+	})
+	if receipt == nil {
 		if ctx.Err() != nil {
 			return "", unknown(ctx.Err())
 		}
 		return "", unknown(errors.New("tempo client: could not confirm transaction receipt"))
 	}
-	if status == 0 {
+	if status, _ := receiptStatus(receipt["status"]); status == 0 {
 		return "", errors.New("tempo client: push transaction reverted")
 	}
 	if m.expired(challenge.Expires) {
@@ -883,6 +885,7 @@ func (m *Method) buildTransfer(
 		}
 		tx.KeyAuthorization = authorization
 	}
+	var pushExpiry int64
 	if credentialType == tempo.CredentialTypeHash {
 		// Sign only for the period in which we can still observe inclusion,
 		// even if the server supplied no expiry. Round down to whole seconds.
@@ -891,7 +894,11 @@ func (m *Method) buildTransfer(
 		if err != nil {
 			return "", err
 		}
-		tx.ValidBefore = uint64(now.Add(window - pushPollInterval).Unix())
+		pushExpiry = now.Add(window - pushPollInterval).Unix()
+		if pushExpiry <= 0 {
+			return "", errors.New("tempo client: invalid push expiry")
+		}
+		tx.ValidBefore = uint64(pushExpiry)
 	}
 	if sponsored {
 		// Preparation (gas and keychain RPCs) is asynchronous: check again
@@ -909,7 +916,7 @@ func (m *Method) buildTransfer(
 		return "", fmt.Errorf("tempo client: sign transaction: %w", err)
 	}
 
-	if credentialType == tempo.CredentialTypeHash && m.clock().Unix() >= int64(tx.ValidBefore) {
+	if credentialType == tempo.CredentialTypeHash && m.clock().Unix() >= pushExpiry {
 		return "", errors.New("tempo client: push transaction expired during signing")
 	}
 	serialized, err := tempotx.Serialize(tx, nil)

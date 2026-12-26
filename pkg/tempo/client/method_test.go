@@ -1001,7 +1001,7 @@ func TestPushBudget(t *testing.T) {
 
 func TestPushReceipt(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"pending then included", "stalled then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused"} {
+	for _, scenario := range []string{"pending then included", "stalled then included", "incomplete then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
@@ -1016,6 +1016,13 @@ func TestPushReceipt(t *testing.T) {
 						<-lookup.Done()
 						return nil
 					}
+					deadline, ok := lookup.Deadline()
+					require.True(t, ok)
+					require.Greater(t, time.Until(deadline), 2*time.Second)
+				case "incomplete then included":
+					if reads == 1 {
+						return map[string]any{"transactionHash": hash}
+					}
 				case "pending then included":
 					if reads == 1 {
 						return nil
@@ -1023,8 +1030,14 @@ func TestPushReceipt(t *testing.T) {
 				case "reverted":
 					status = "0x0"
 				case "invalid status":
+					if reads == 2 {
+						cancel()
+					}
 					status = "0x2"
 				case "wrong hash":
+					if reads == 2 {
+						cancel()
+					}
 					hash = "0x" + strings.Repeat("0", 64)
 				case "canceled":
 					cancel()
@@ -1052,7 +1065,7 @@ func TestPushReceipt(t *testing.T) {
 					require.Equal(t, hash.Hex(), unknown.TransactionHash)
 				}
 			}
-			if scenario == "pending then included" || scenario == "stalled then included" {
+			if strings.HasSuffix(scenario, "then included") {
 				require.NoError(t, err)
 				require.NotNil(t, cred)
 				require.Equal(t, 2, reads)
