@@ -45,7 +45,9 @@ var ErrPaymentDeclined = mppclient.ErrPaymentDeclined
 var ErrPaymentReconciliationRequired = errors.New("mpp: reconcile the sent payment before paying another challenge")
 
 // ReconciliationError preserves the submitted Credential and the server's
-// answer. A caller must reconcile Credential before attempting a new payment.
+// answer. If confirmation failed before a Credential was available, Credential
+// is nil: use errors.As on Cause for *client.PaymentOutcomeUnknownError
+// and reconcile its TransactionHash before attempting another payment.
 type ReconciliationError struct {
 	Credential *mpp.Credential
 	Cause      error
@@ -207,6 +209,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		// problem the rejected Credential is never sent again.
 		var last *mpp.Credential
 		var lastKey credentialKey
+		var lastMethod mppclient.Method
 		// sentPush is the last push credential (a Tempo hash or zone
 		// credential, whose payment is already on chain) submitted for this
 		// call, by the caller or by this middleware: as in the HTTP
@@ -302,7 +305,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if (sentPush != nil || expired) && !invalidPayload {
 				resend = last
 			}
-			paid, key, credential, unpayable, payErr := config.pay(ctx, session, params, data, resend, lastKey, cause, sentPush != nil || expired)
+			paid, key, credential, unpayable, payErr := config.pay(ctx, session, params, data, resend, lastKey, &lastMethod, cause, sentPush != nil || expired)
 			if payErr != nil && sentPush != nil {
 				return result, &ReconciliationError{Credential: sentPush, Cause: errors.Join(err, payErr)}
 			}
@@ -385,6 +388,19 @@ func isPushCredential(credential *mpp.Credential) bool {
 	return false
 }
 
+// pushResend restores only the exact offer the previous method paid when
+// its matcher no longer allows a new payment. The normal selector still
+// enforces expiry, preference and wire validity.
+type pushResend struct {
+	mppclient.Method
+	paid credentialKey
+}
+
+func (r *pushResend) CanHandleChallenge(ch *mpp.Challenge) bool {
+	key, err := newCredentialKey(ch)
+	return err == nil && key == r.paid
+}
+
 // pay selects a Challenge and returns a copy of the original call's params
 // with a Credential for it in their metadata, the Challenge's key and the
 // Credential. When last is set and the selected Challenge is the one it
@@ -400,6 +416,7 @@ func (config *Config) pay(
 	data *mpp.MCPPaymentRequiredData,
 	last *mpp.Credential,
 	lastKey credentialKey,
+	lastMethod *mppclient.Method,
 	cause error,
 	resendOnly bool,
 ) (params *mcp.CallToolParams, key credentialKey, credential *mpp.Credential, unpayable bool, err error) {
@@ -415,10 +432,28 @@ func (config *Config) pay(
 		return nil, credentialKey{}, nil, true, fmt.Errorf("%w: every offered challenge selects an unsupported credential header: %w: %w",
 			mppclient.ErrNoMethodFound, mpp.ErrUnsupportedCredentialHeader, cause)
 	}
-	candidates, err := mppclient.SelectChallengeCandidates(offered, config.Methods, config.PaymentPreferences)
+	methods := config.Methods
+	if resendOnly && isPushCredential(last) && *lastMethod != nil {
+		methods = append(methods[:len(methods):len(methods)], &pushResend{Method: *lastMethod, paid: lastKey})
+	}
+	candidates, err := mppclient.SelectChallengeCandidates(offered, methods, config.PaymentPreferences)
 	if err != nil {
 		return nil, credentialKey{}, nil, false, err
 	}
+	// The extra method ranks last for its offer. Keep it only when no
+	// normal handler matched, and restore the original origin validator
+	// before the ordering hook sees the candidates.
+	ranked := candidates[:0]
+	for _, c := range candidates {
+		if r, ok := c.Method.(*pushResend); ok {
+			if len(ranked) > 0 && ranked[len(ranked)-1].Challenge == c.Challenge {
+				continue
+			}
+			c.Method = r.Method
+		}
+		ranked = append(ranked, c)
+	}
+	candidates = ranked
 	if config.OrderChallenges != nil {
 		candidates, err = config.OrderChallenges(ctx, candidates)
 		if err != nil {
@@ -472,6 +507,10 @@ func (config *Config) pay(
 
 	credential, err = createCredential(ctx, config.onChallenge(ctx), selected, cause)
 	if err != nil {
+		var unknown *mppclient.PaymentOutcomeUnknownError
+		if errors.As(err, &unknown) {
+			return nil, credentialKey{}, nil, false, &ReconciliationError{Credential: unknown.Credential, Cause: err}
+		}
 		return nil, credentialKey{}, nil, false, err
 	}
 	if credential == nil {
@@ -489,9 +528,14 @@ func (config *Config) pay(
 	// The Credential is keyed by the Challenge its canonical form echoes,
 	// which a later answer must offer again for it to be resent: an
 	// OnChallenge hook may return one it built itself or changed in place.
+	selectedKey := key
 	key, err = echoCredentialKey(credential.Challenge)
 	if err != nil {
 		return nil, credentialKey{}, nil, false, err
+	}
+	*lastMethod = nil
+	if key == selectedKey {
+		*lastMethod = selected.Method
 	}
 	return withCredential(original, credential), key, credential, false, nil
 }
@@ -505,16 +549,19 @@ func (config *Config) pay(
 // origin for the method to check.
 func createCredential(ctx context.Context, hook OnChallenge, selected mppclient.ChallengeCandidate, cause error) (*mpp.Credential, error) {
 	var (
-		mu         sync.Mutex
-		created    bool
-		createdVal *mpp.Credential
-		createdErr error
+		mu                sync.Mutex
+		created, finished bool
+		createdVal        *mpp.Credential
+		createdErr        error
 	)
 	create := func(ctx context.Context) (*mpp.Credential, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if created {
 			return createdVal, createdErr
+		}
+		if finished {
+			return nil, errors.New("mpp: challenge hook already returned")
 		}
 		created = true
 		createdVal, createdErr = paymentctx.RetryPending(ctx, maxPaymentAttempts, func() (*mpp.Credential, error) {
@@ -530,11 +577,19 @@ func createCredential(ctx context.Context, hook OnChallenge, selected mppclient.
 		return create(ctx)
 	}
 	credential, err := hook(ctx, selected.Challenge, create)
+	if credential == nil && err == nil {
+		return create(ctx)
+	}
+	// Wait for an in-flight create, and prevent a late call from paying
+	// after the hook chose another Credential or declined.
+	mu.Lock()
+	defer mu.Unlock()
+	finished = true
+	var unknown *mppclient.PaymentOutcomeUnknownError
+	if errors.As(createdErr, &unknown) {
+		return nil, createdErr
+	}
 	if err != nil {
-		// Wait for a create the hook left running, and read its outcome.
-		mu.Lock()
-		created, createdErr := created, createdErr
-		mu.Unlock()
 		switch {
 		case created && createdErr != nil && err == createdErr: //nolint:errorlint // identity: the hook returned the method's error unchanged
 			// A payment-method failure the hook forwarded unchanged. A hook
@@ -551,9 +606,6 @@ func createCredential(ctx context.Context, hook OnChallenge, selected mppclient.
 		default:
 			return nil, fmt.Errorf("%w: onChallenge: %w", ErrPaymentDeclined, err)
 		}
-	}
-	if credential == nil {
-		return create(ctx)
 	}
 	return credential, nil
 }

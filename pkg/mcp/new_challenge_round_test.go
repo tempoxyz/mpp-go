@@ -916,3 +916,39 @@ func TestMCPNewChallengeRound_OutcomeUnknownCredentialIsNotReplaced(t *testing.T
 		})
 	}
 }
+
+// A hash payer no longer has time to start a new payment for the first
+// offer, but the same still-live Challenge can accept the existing hash.
+type pushRoundPayer struct{ roundPayer }
+
+func (p *pushRoundPayer) CanHandleChallenge(ch *mpp.Challenge) bool {
+	ids := p.paidIDs()
+	return len(ids) == 0 || ids[0] != ch.ID
+}
+
+func (p *pushRoundPayer) CreateCredential(ctx context.Context, ch *mpp.Challenge) (*mpp.Credential, error) {
+	_, err := p.roundPayer.CreateCredential(ctx, ch)
+	return ch.NewCredential(map[string]any{"type": "hash", "hash": "0x01"}), err
+}
+
+func TestMCPReoffersPaidPushWithoutStartingAnother(t *testing.T) {
+	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	payer := &pushRoundPayer{}
+	server := &roundServer{}
+	srv := server.serve(func(n int, id string) error {
+		if id == "" {
+			return paymentRequiredError(t, "", charge)
+		}
+		if n == 1 {
+			return paymentRequiredError(t, "", charge, fresh)
+		}
+		return nil
+	})
+	session := connect(t, srv, mcpclient.Wrap(newClient(), roundConfig(payer)))
+	_, err := callPremium(t.Context(), session, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{charge.ID}, payer.paidIDs())
+	calls := server.received()
+	require.Len(t, calls, 3)
+	require.Equal(t, charge.ID, calls[2].challengeID)
+}
