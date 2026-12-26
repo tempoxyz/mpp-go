@@ -344,6 +344,13 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		var reconcile Method
 		if pushedByTransport {
 			reconcile = sentMethod
+		} else if callerPaid && sentCred != nil && isPushCredential(sentCred) {
+			// A caller-supplied push has no recorded payer. Only restore
+			// its exact offer when the origin validator is unambiguous.
+			methods := t.methods[methodKey{name: sentCred.Challenge.Method, intent: sentCred.Challenge.Intent}]
+			if len(methods) == 1 {
+				reconcile = methods[0]
+			}
 		}
 		candidates, excluded, reoffered := t.rankChallenges(challenges, preferences, time.Now().UTC(), reconcile, sentCredential)
 		if len(candidates) > 0 && t.orderChallenges != nil {
@@ -918,14 +925,20 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 	// every call, so a hook that calls createCredential and then returns
 	// (nil, nil), or calls it twice, must not pay twice.
 	var (
-		created    bool
-		createdErr error
-		createdVal *mpp.Credential
+		mu                sync.Mutex
+		created, finished bool
+		createdErr        error
+		createdVal        *mpp.Credential
 		// createdCopy is what the method's Credential paid, kept apart from
 		// createdVal so a hook that changes that Credential can't change it.
 		createdCopy mpp.Credential
 	)
 	create := func(ctx context.Context) (*mpp.Credential, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if finished {
+			return nil, errors.New("mpp: challenge hook already returned")
+		}
 		if created {
 			return createdVal, createdErr
 		}
@@ -950,6 +963,14 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 		return create(ctx)
 	}
 	cred, err := t.onChallenge(ctx, selected.challenge, create)
+	if cred == nil && err == nil {
+		return create(ctx)
+	}
+	// Join a create already in progress and seal the callback before
+	// inspecting the result. A retained callback must not start a payment.
+	mu.Lock()
+	finished = true
+	mu.Unlock()
 	// Once a broadcast may have succeeded, the hook cannot substitute
 	// another payment or turn that outcome into a clean decline.
 	var unknown *PaymentOutcomeUnknownError
@@ -973,9 +994,6 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 			return nil, fmt.Errorf("mpp: onChallenge after creating credential: %w", err)
 		}
 		return nil, &declinedError{err: err}
-	}
-	if cred == nil {
-		return create(ctx)
 	}
 	// The method's Credential, or a copy that pays the same Challenge with the
 	// same payload, needs no approval here: the method ran the approval itself

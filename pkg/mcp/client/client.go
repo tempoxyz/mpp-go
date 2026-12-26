@@ -232,6 +232,17 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			last, lastKey = credential, key
 			if isPushCredential(credential) {
 				sentPush = credential
+				// As in HTTP, allow an exact resend through a single
+				// matching handler, never guessing between validators.
+				for _, method := range config.Methods {
+					if method.Name() == credential.Challenge.Method && method.Intent() == credential.Challenge.Intent {
+						if lastMethod != nil {
+							lastMethod = nil
+							break
+						}
+						lastMethod = method
+					}
+				}
 			}
 		}
 		result, err := next(ctx, method, req)

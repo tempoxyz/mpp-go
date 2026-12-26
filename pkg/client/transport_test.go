@@ -1344,3 +1344,72 @@ func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
 		})
 	}
 }
+
+func TestHookCannotStartPaymentAfterReturning(t *testing.T) {
+	m := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+	tr := newTestTransport([]Method{m}, nil)
+	var late func(context.Context) (*mpp.Credential, error)
+	tr.onChallenge = func(_ context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		late = create
+		return newTestCredential("tempo"), nil
+	}
+	_, err := tr.createCredential(t.Context(), challengeCandidate{challenge: challengeForURL(t, "https://example.com", "tempo", nil), method: m}, "https://example.com", nil)
+	require.NoError(t, err)
+	_, err = late(t.Context())
+	require.Error(t, err)
+	require.Zero(t, m.calls)
+}
+
+func TestCallerPushResendsExactOffer(t *testing.T) {
+	var ch *mpp.Challenge
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(ch))
+			w.WriteHeader(http.StatusPaymentRequired)
+		}
+	}))
+	defer srv.Close()
+	ch = challengeForURL(t, srv.URL, "tempo", nil)
+	auth, err := mpp.FormatCredential(ch.NewCredential(map[string]any{"type": "hash", "hash": "0x01"}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set(mpp.HeaderAuthorization, auth)
+	m := &mockMethod{name: "tempo"}
+	method := &matchingMockMethod{m, func(*mpp.Challenge) bool { return false }}
+	resp, err := newTestTransport([]Method{method}, http.DefaultTransport).RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Zero(t, m.calls)
+}
+
+type blockedPushMethod struct {
+	*mockMethod
+	started, release chan struct{}
+}
+
+func (m *blockedPushMethod) CreateCredential(context.Context, *mpp.Challenge) (*mpp.Credential, error) {
+	close(m.started)
+	<-m.release
+	return nil, m.err
+}
+
+func TestHookWaitsForInFlightPush(t *testing.T) {
+	ch := challengeForURL(t, "https://example.com", "tempo", nil)
+
+	unknown := &PaymentOutcomeUnknownError{TransactionHash: "0x01", Err: context.DeadlineExceeded}
+	m := &blockedPushMethod{&mockMethod{name: "tempo", err: unknown}, make(chan struct{}), make(chan struct{})}
+	tr := newTestTransport([]Method{m}, nil)
+	tr.onChallenge = func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		go func() { _, _ = create(ctx) }()
+		<-m.started
+		return newTestCredential("tempo"), nil
+	}
+	go func() { time.Sleep(10 * time.Millisecond); close(m.release) }()
+	cred, err := tr.createCredential(t.Context(), challengeCandidate{challenge: ch, method: m}, "https://example.com", nil)
+	require.ErrorIs(t, err, unknown)
+	require.Nil(t, cred)
+}

@@ -1156,3 +1156,10 @@ func TestShortDeadlineDoesNotRefusePushForLiveWaiter(t *testing.T) {
 	require.NoError(t, <-waiter)
 	require.Len(t, rpc.sentRawTxs, 1)
 }
+
+func TestPushRejectsRoundedShortWindow(t *testing.T) {
+	now := time.Now().Truncate(time.Second).Add(990 * time.Millisecond)
+	m := &Method{now: func() time.Time { return now }}
+	_, err := m.pushWindow(now.Add(2105 * time.Millisecond).Format(time.RFC3339Nano))
+	require.Error(t, err)
+}

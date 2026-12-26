@@ -453,6 +453,12 @@ const (
 	pushMaxConfirmation = 15 * time.Second
 )
 
+// ValidBefore is a whole Unix second. Check the signed lifetime, not
+// just the unrounded time available for confirmation.
+func pushFits(now time.Time, window time.Duration) bool {
+	return window >= pushMinConfirmation && now.Add(window-pushPollInterval).Truncate(time.Second).Sub(now) >= time.Second
+}
+
 func (m *Method) pushWindow(expires string) (time.Duration, error) {
 	if expires == "" {
 		return pushMaxConfirmation, nil
@@ -461,8 +467,9 @@ func (m *Method) pushWindow(expires string) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	window := expiry.Sub(m.clock()) - pushPresentation
-	if window < pushMinConfirmation {
+	now := m.clock()
+	window := expiry.Add(-pushPresentation).Sub(now)
+	if !pushFits(now, window) {
 		return 0, errors.New("tempo client: challenge expires too soon to confirm a push payment")
 	}
 	return min(window, pushMaxConfirmation), nil
@@ -478,7 +485,7 @@ func (m *Method) pushBudget(ctx context.Context, expires string) (time.Duration,
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		window = min(window, time.Until(deadline)-pushPresentation)
-		if window < pushMinConfirmation {
+		if !pushFits(m.clock(), window) {
 			return 0, errPushDeadline
 		}
 	}
@@ -894,7 +901,7 @@ func (m *Method) buildTransfer(
 			return "", err
 		}
 		pushExpiry = now.Add(window - pushPollInterval).Unix()
-		if pushExpiry <= 0 {
+		if pushExpiry <= 0 || !pushFits(now, window) {
 			return "", errors.New("tempo client: invalid push expiry")
 		}
 		tx.ValidBefore = uint64(pushExpiry)

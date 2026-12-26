@@ -960,3 +960,21 @@ func TestMCPReoffersPaidPushWithoutStartingAnother(t *testing.T) {
 	require.Len(t, calls, 3)
 	require.Equal(t, charge.ID, calls[2].challengeID)
 }
+
+func TestMCPCallerPushResendsExactOffer(t *testing.T) {
+	ch := roundChallenge(realm, "10000", "1")
+	payer := &pushRoundPayer{roundPayer{paid: []string{ch.ID}}}
+	server := &roundServer{}
+	srv := server.serve(func(n int, id string) error {
+		if n == 0 {
+			return paymentRequiredError(t, "", ch)
+		}
+		return nil
+	})
+	session := connect(t, srv, mcpclient.Wrap(newClient(), roundConfig(payer)))
+	cred := ch.NewCredential(map[string]any{"type": "hash", "hash": "0x01"})
+	_, err := callPremium(t.Context(), session, mcp.Meta{mpp.MCPCredentialMetaKey: cred})
+	require.NoError(t, err)
+	require.Len(t, server.received(), 2)
+	require.Equal(t, []string{ch.ID}, payer.paidIDs())
+}
