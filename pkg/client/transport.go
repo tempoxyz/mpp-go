@@ -218,6 +218,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	// round may send again (after payment-expired, a paid HEAD request or a
 	// push Credential), as in mppx's client Fetch.
 	var sentCredential credentialKey
+	var sentMethod Method
 	// digest is the request body's digest, read once for every offer of
 	// every round that binds one.
 	var digest requestDigest
@@ -340,7 +341,11 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 
 		challenges, errs := t.parseChallenges(resp.Header)
 		_ = errs // Non-Payment or malformed headers are silently skipped.
-		candidates, excluded := t.challengeCandidates(challenges, preferences, time.Now().UTC())
+		var reconcile Method
+		if pushedByTransport {
+			reconcile = sentMethod
+		}
+		candidates, excluded := t.rankChallenges(challenges, preferences, time.Now().UTC(), reconcile)
 		if len(candidates) > 0 && t.orderChallenges != nil {
 			candidates, err = t.orderCandidates(baseRequest.Context(), candidates)
 			if err != nil {
@@ -545,6 +550,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		setPaymentCredential(retry.Header, selected.challenge.CredentialHeader(), authorization)
 		request = retry
 		sentCredential = key
+		sentMethod = selected.method
 		sent, sentChallenge, sentCred = true, selected.challenge, cred
 		// Only the caller's own credential is left for the caller to reconcile.
 		callerPaid = callerCred != nil && cred == callerCred
@@ -937,6 +943,12 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 		return create(ctx)
 	}
 	cred, err := t.onChallenge(ctx, selected.challenge, create)
+	// Once a broadcast may have succeeded, the hook cannot substitute
+	// another payment or turn that outcome into a clean decline.
+	var unknown *PaymentOutcomeUnknownError
+	if errors.As(createdErr, &unknown) {
+		return nil, createdErr
+	}
 	if err != nil {
 		// Pass a payment-method failure the hook forwarded through unchanged;
 		// only errors the hook made itself are reported as a decline.
@@ -1103,6 +1115,11 @@ type peekedBody struct {
 // Only report a reason when no candidate survived selection. An ordering hook
 // that later removes a valid offer must not turn that into an expiry error.
 func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time) (candidates []challengeCandidate, excluded error) {
+	return t.rankChallenges(challenges, preferences, now, nil)
+}
+
+func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time, reconcile Method) (candidates []challengeCandidate, excluded error) {
+	var fallback []challengeCandidate
 	candidates = make([]challengeCandidate, 0, len(challenges))
 	for i := range challenges {
 		ch := &challenges[i]
@@ -1122,6 +1139,12 @@ func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences 
 				continue
 			}
 		}
+		// A matcher can refuse a new payment when time is short. If no
+		// offer qualifies, the previous method can still reconcile or
+		// resend its existing push, never create a replacement.
+		if reconcile != nil && ch.Method == reconcile.Name() && ch.Intent == reconcile.Intent() && !ch.LegacyUnicodeEscape() {
+			fallback = append(fallback, challengeCandidate{challenge: ch, method: reconcile, quality: preference.Quality})
+		}
 		for _, method := range methods {
 			if matcher, ok := method.(ChallengeMatcher); ok && !matcher.CanHandleChallenge(ch) {
 				continue
@@ -1136,6 +1159,9 @@ func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences 
 				quality:   preference.Quality,
 			})
 		}
+	}
+	if len(candidates) == 0 && len(fallback) > 0 {
+		candidates = fallback
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].quality > candidates[j].quality

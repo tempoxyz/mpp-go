@@ -1082,3 +1082,23 @@ func TestCanceledPushDoesNotRebroadcastForWaiter(t *testing.T) {
 	}
 	require.Len(t, rpc.sentRawTxs, 1)
 }
+
+func TestShortDeadlineDoesNotRefusePushForLiveWaiter(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	rpc := &mockRPC{chainID: 42431}
+	m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { entered <- struct{}{}; <-release; return nil }})
+	require.NoError(t, err)
+	ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	leader, waiter := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := m.CreateCredential(ctx, ch); leader <- err }()
+	<-entered
+	go func() { _, err := m.CreateCredential(t.Context(), ch); waiter <- err }()
+	waitForSigningWaiters(t, m, 1)
+	close(release)
+	require.ErrorContains(t, <-leader, "deadline")
+	require.NoError(t, <-waiter)
+	require.Len(t, rpc.sentRawTxs, 1)
+}

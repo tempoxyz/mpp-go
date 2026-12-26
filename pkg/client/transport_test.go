@@ -1270,3 +1270,59 @@ func TestTransport_RoundTrip_RejectsTabAfterPaymentScheme(t *testing.T) {
 	}
 	assert.False(t, paid, "a tab may not separate the Payment scheme from its auth-params")
 }
+
+func TestOnChallengeCannotReplaceUnconfirmedPush(t *testing.T) {
+	unknown := &PaymentOutcomeUnknownError{TransactionHash: "0x01", Err: context.DeadlineExceeded}
+	method := &mockMethod{name: "tempo", err: unknown}
+	tr := newTestTransport([]Method{method}, nil)
+	tr.onChallenge = func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		_, err := create(ctx)
+		require.ErrorIs(t, err, unknown)
+		return newTestCredential("tempo"), nil
+	}
+	cred, err := tr.createCredential(t.Context(), challengeCandidate{challenge: challengeForURL(t, "https://example.com", "tempo", nil), method: method}, "https://example.com", nil)
+	require.ErrorIs(t, err, unknown)
+	require.Nil(t, cred)
+}
+
+func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
+	for _, same := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same=%v", same), func(t *testing.T) {
+			var offers []*mpp.Challenge
+			count := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				count++
+				if count == 3 {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(offers[count-1]))
+				w.WriteHeader(http.StatusPaymentRequired)
+			}))
+			defer srv.Close()
+			ch := challengeForURL(t, srv.URL, "tempo", nil)
+			offers = []*mpp.Challenge{ch, ch}
+			if !same {
+				offers[1] = challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2})
+			}
+			cred := newTestCredential("tempo")
+			cred.Challenge = ch.ToEcho()
+			cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+			m := &mockMethod{name: "tempo", cred: cred}
+			method := &matchingMockMethod{m, func(*mpp.Challenge) bool { return m.calls == 0 }}
+			resp, err := New([]Method{method}, WithMaxRetries(2)).Get(t.Context(), srv.URL)
+			if resp != nil {
+				defer resp.Body.Close()
+			}
+			require.Equal(t, 1, m.calls)
+			if same {
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				return
+			}
+			var unknown *PaymentOutcomeUnknownError
+			require.ErrorAs(t, err, &unknown)
+			require.Equal(t, "0x01", unknown.TransactionHash)
+		})
+	}
+}

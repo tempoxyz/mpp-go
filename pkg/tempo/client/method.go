@@ -388,7 +388,7 @@ func (m *Method) CreateCredential(ctx context.Context, challenge *mpp.Challenge)
 			}
 			// The leading call's own context ended. Ours is still live, so
 			// sign again (or join a newer signing) instead of failing with it.
-			if (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+			if (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) || errors.Is(call.err, errPushDeadline)) && ctx.Err() == nil {
 				continue
 			}
 			var pending *ZoneSettlementPendingError
@@ -443,6 +443,8 @@ func cloneCredential(credential *mpp.Credential) *mpp.Credential {
 	return &clone
 }
 
+var errPushDeadline = errors.New("tempo client: caller deadline too soon to confirm a push payment")
+
 // Reserve one second for presenting the Credential and require at least
 // one second to submit and confirm. Longer waits are capped at 15 seconds.
 const (
@@ -488,7 +490,7 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	if deadline, ok := ctx.Deadline(); ok {
 		window = min(window, time.Until(deadline)-pushPresentation)
 		if window < pushMinConfirmation {
-			return "", errors.New("tempo client: caller deadline too soon to confirm a push payment")
+			return "", errPushDeadline
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, window)
