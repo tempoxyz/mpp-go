@@ -1065,13 +1065,12 @@ func TestPushReceipt(t *testing.T) {
 			require.Len(t, rpc.sentRawTxs, 1)
 			if rpc.sendErr != nil {
 				var unknown *mppclient.PaymentOutcomeUnknownError
-				require.Equal(t, scenario == "disconnected", errors.As(err, &unknown))
+				require.ErrorAs(t, err, &unknown)
+				require.ErrorIs(t, err, rpc.sendErr)
 				hash, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
 				require.NoError(t, hashErr)
 				require.ErrorContains(t, err, hash.Hex())
-				if unknown != nil {
-					require.Equal(t, hash.Hex(), unknown.TransactionHash)
-				}
+				require.Equal(t, hash.Hex(), unknown.TransactionHash)
 			}
 			if strings.HasSuffix(scenario, "then included") {
 				require.NoError(t, err)

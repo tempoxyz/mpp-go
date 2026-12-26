@@ -29,7 +29,6 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/feetoken"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/rpccache"
-	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/txsend"
 )
 
 // feePayerMarker is the legacy sponsored-transaction suffix recognized by
@@ -506,10 +505,10 @@ func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge 
 	defer cancel()
 	sent, err := rpc.SendRawTransaction(ctx, rawTx)
 	if err != nil {
-		if !txsend.IsBroadcastRefused(err) {
-			return "", unknown(err)
-		}
-		return "", fmt.Errorf("tempo client: send raw transaction %s: %w", hash, err)
+		// A refusal can come from a retry after an earlier send reached
+		// the node. Keep both the signed hash and the underlying RPC
+		// error, and never authorize a second payment on that basis.
+		return "", unknown(err)
 	}
 	if !strings.EqualFold(sent, hash) {
 		return "", unknown(errors.New("tempo client: unexpected transaction hash"))
