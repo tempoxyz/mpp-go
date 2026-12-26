@@ -596,7 +596,8 @@ func (e *PaymentOutcomeUnknownError) Error() string {
 	}
 	msg := fmt.Sprintf("mpp: payment outcome is unknown after sending a credential for challenge %q; do not blindly retry", id)
 	if e.Credential == nil && e.TransactionHash != "" {
-		msg = "mpp: payment outcome is unknown after broadcasting a transaction; do not blindly retry"
+		// net/http may keep only the text when Client.Timeout fires.
+		msg = fmt.Sprintf("mpp: payment outcome is unknown after broadcasting transaction %q; do not blindly retry", e.TransactionHash)
 	}
 	if e.Err != nil {
 		msg += ": " + e.Err.Error()

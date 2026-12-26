@@ -70,6 +70,13 @@ func challengeForURL(t *testing.T, rawURL, method string, request map[string]any
 	return mpptest.NewChallenge("secret", parsedURL.Host, method, "payment", request, opts...)
 }
 
+func TestPushTimeoutTextIncludesReconciliationHash(t *testing.T) {
+	// net/http can retain only Error() when Client.Timeout expires.
+	hash := "0x" + strings.Repeat("a", 64)
+	err := &PaymentOutcomeUnknownError{TransactionHash: hash, Err: context.DeadlineExceeded}
+	require.ErrorContains(t, err, hash)
+}
+
 func TestTransport_RoundTrip_No402(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

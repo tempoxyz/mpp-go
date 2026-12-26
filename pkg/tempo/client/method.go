@@ -445,7 +445,7 @@ func cloneCredential(credential *mpp.Credential) *mpp.Credential {
 
 // submitPush broadcasts once. A server can look up the hash as soon as it
 // receives the Credential, so submission alone is not enough.
-func submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challenge, rawTx string) (string, error) {
+func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challenge, rawTx string) (string, error) {
 	signed, err := tempotx.ComputeHash(rawTx)
 	if err != nil {
 		return "", fmt.Errorf("tempo client: compute transaction hash: %w", err)
@@ -454,6 +454,22 @@ func submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challen
 	unknown := func(cause error) error {
 		return &mppclient.PaymentOutcomeUnknownError{Challenge: challenge, TransactionHash: hash, Err: cause}
 	}
+	// Budget the send and all receipt lookups together, leaving time to
+	// present the Credential even to a server with no expiry grace.
+	const confirmationWindow = 15 * time.Second
+	const presentationWindow = time.Second
+	var expiry time.Time
+	if challenge.Expires != "" {
+		expiry, err = mpp.ParseExpires(challenge.Expires)
+		if err != nil {
+			return "", err
+		}
+		if expiry.Sub(m.clock()) <= confirmationWindow+presentationWindow {
+			return "", errors.New("tempo client: challenge expires too soon to confirm a push payment")
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, confirmationWindow)
+	defer cancel()
 	sent, err := rpc.SendRawTransaction(ctx, rawTx)
 	if err != nil {
 		if !txsend.IsBroadcastRefused(err) {
@@ -464,7 +480,7 @@ func submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challen
 	if !strings.EqualFold(sent, hash) {
 		return "", unknown(errors.New("tempo client: unexpected transaction hash"))
 	}
-	receipt := waitForReceipt(ctx, rpc, hash, 15*time.Second, 100*time.Millisecond)
+	receipt := waitForReceipt(ctx, rpc, hash, confirmationWindow, 100*time.Millisecond)
 	status, valid := receiptStatus(receipt["status"])
 	if !valid || status > 1 || !strings.EqualFold(stringValue(receipt["transactionHash"]), hash) {
 		if ctx.Err() != nil {
@@ -474,6 +490,9 @@ func submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challen
 	}
 	if status == 0 {
 		return "", errors.New("tempo client: push transaction reverted")
+	}
+	if !expiry.IsZero() && !m.clock().Before(expiry) {
+		return "", unknown(errors.New("tempo client: challenge expired during push confirmation"))
 	}
 	return hash, nil
 }
@@ -652,7 +671,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		if _, err := mpp.FormatCredential(preflight); err != nil {
 			return nil, err
 		}
-		hash, err := submitPush(ctx, rpc, challenge, rawTx)
+		hash, err := m.submitPush(ctx, rpc, challenge, rawTx)
 		if err != nil {
 			return nil, err
 		}

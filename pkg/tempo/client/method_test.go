@@ -911,6 +911,40 @@ func TestCreateCredentialPolicyErrorText(t *testing.T) {
 	}
 }
 
+func TestPushConfirmationWindow(t *testing.T) {
+	t.Parallel()
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late_receipt=%t", late), func(t *testing.T) {
+			now := time.Now()
+			rpc := &mockRPC{chainID: 42431, receipt: func(ctx context.Context, hash string) any {
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.LessOrEqual(t, time.Until(deadline), 15*time.Second)
+				now = now.Add(6 * time.Minute)
+				return map[string]any{"transactionHash": hash, "status": "0x1"}
+			}}
+			m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
+			require.NoError(t, err)
+			m.now = func() time.Time { return now }
+			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
+			if !late {
+				ch.Expires = mpp.ExpiresIn(10 * time.Second)
+			}
+			cred, err := m.CreateCredential(t.Context(), ch)
+			require.Nil(t, cred)
+			if !late {
+				require.Empty(t, rpc.sentRawTxs)
+				require.ErrorContains(t, err, "expires too soon")
+				return
+			}
+			require.Len(t, rpc.sentRawTxs, 1)
+			var unknown *mppclient.PaymentOutcomeUnknownError
+			require.ErrorAs(t, err, &unknown)
+			require.NotEmpty(t, unknown.TransactionHash)
+		})
+	}
+}
+
 func TestPushReceipt(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"pending then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused"} {
