@@ -70,6 +70,13 @@ func challengeForURL(t *testing.T, rawURL, method string, request map[string]any
 	return mpptest.NewChallenge("secret", parsedURL.Host, method, "payment", request, opts...)
 }
 
+func TestPushTimeoutTextIncludesReconciliationHash(t *testing.T) {
+	// net/http can retain only Error() when Client.Timeout expires.
+	hash := "0x" + strings.Repeat("a", 64)
+	err := &PaymentOutcomeUnknownError{TransactionHash: hash, Err: context.DeadlineExceeded}
+	require.ErrorContains(t, err, hash)
+}
+
 func TestTransport_RoundTrip_No402(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -395,10 +402,35 @@ func TestTransport_RoundTrip_402ExpiredChallenge(t *testing.T) {
 	tr := newTestTransport([]Method{method}, nil)
 	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
 	resp, err := tr.RoundTrip(req)
-	// Expired challenge → no payable challenge → error, nothing paid.
+	// Keep the no-method match for callers, but surface the reason for refusal.
+	require.ErrorIs(t, err, mpp.ErrorTypePaymentExpired)
+	require.ErrorContains(t, err, "payment expired at 2020-01-01T00:00:00.000Z")
 	assert.Nil(t, resp)
 	require.ErrorIs(t, err, ErrNoMethodFound)
 	assert.Zero(t, method.calls)
+}
+
+func TestExpiredOfferSelection(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tr := newTestTransport([]Method{&mockMethod{name: "tempo", intent: "charge"}}, nil)
+	prefs, err := parseAcceptPayment("tempo/charge")
+	require.NoError(t, err)
+	expired := mpp.Challenge{Method: "tempo", Intent: "charge", Expires: now.Format(time.RFC3339)}
+	active := expired
+	active.Expires = now.Add(time.Minute).Format(time.RFC3339)
+	got, reason := tr.challengeCandidates([]mpp.Challenge{expired}, prefs, now)
+	require.Empty(t, got)
+	require.ErrorIs(t, reason, mpp.ErrorTypePaymentExpired)
+	got, reason = tr.challengeCandidates([]mpp.Challenge{expired, active}, prefs, now)
+	require.NoError(t, reason)
+	require.Len(t, got, 1)
+	require.Equal(t, active.Expires, got[0].challenge.Expires)
+	prefs, err = parseAcceptPayment("tempo/charge;q=0")
+	require.NoError(t, err)
+	got, reason = tr.challengeCandidates([]mpp.Challenge{expired}, prefs, now)
+	require.Empty(t, got)
+	require.NoError(t, reason)
 }
 
 func TestTransport_RoundTrip_402UnparseableExpiresIsSkipped(t *testing.T) {
@@ -1043,49 +1075,57 @@ func TestTransport_RoundTrip_ReturnsSameChallengeAtRetryLimit(t *testing.T) {
 // A server that stalls the body of its 402 to a push credential can't hold
 // back the payment to reconcile.
 func TestTransport_RoundTrip_ReportsPushCredentialWithStalledBody(t *testing.T) {
-	var challenges []*mpp.Challenge
-	release := make(chan struct{})
-	callCount := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
-		w.WriteHeader(http.StatusPaymentRequired)
-		if callCount > 1 {
-			_, _ = w.Write([]byte("partial"))
-			w.(http.Flusher).Flush()
-			select {
-			case <-release:
-			case <-r.Context().Done():
+	for _, stage := range []string{"during confirmation", "after presentation"} {
+		t.Run(stage, func(t *testing.T) {
+			var challenges []*mpp.Challenge
+			release := make(chan struct{})
+			callCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				callCount++
+				w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(challenges[min(callCount, len(challenges))-1]))
+				w.WriteHeader(http.StatusPaymentRequired)
+				if stage == "during confirmation" || callCount > 1 {
+					_, _ = w.Write([]byte("partial"))
+					w.(http.Flusher).Flush()
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				}
+			}))
+			defer srv.Close()
+			defer close(release)
+			challenges = []*mpp.Challenge{
+				challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
+				challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
 			}
-		}
-	}))
-	defer srv.Close()
-	defer close(release)
-	challenges = []*mpp.Challenge{
-		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 1}),
-		challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2}),
-	}
-	cred := newTestCredential("tempo")
-	cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
-	method := &mockMethod{name: "tempo", cred: cred}
-	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
-	require.NoError(t, err)
+			cred := newTestCredential("tempo")
+			cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+			method := &mockMethod{name: "tempo", cred: cred}
+			if stage == "during confirmation" {
+				method.err = &PaymentOutcomeUnknownError{TransactionHash: "0x01", Err: context.DeadlineExceeded}
+			}
+			req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+			require.NoError(t, err)
 
-	done := make(chan error, 1)
-	go func() {
-		resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
-		if resp != nil {
-			resp.Body.Close()
-		}
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		var unknown *PaymentOutcomeUnknownError
-		require.ErrorAs(t, err, &unknown)
-		assert.Equal(t, "0x01", unknown.TransactionHash)
-	case <-time.After(5 * time.Second):
-		t.Fatal("RoundTrip blocked on the stalled 402 body")
+			done := make(chan error, 1)
+			go func() {
+				resp, err := newTestTransport([]Method{method}, nil).RoundTrip(req)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				var unknown *PaymentOutcomeUnknownError
+				require.ErrorAs(t, err, &unknown)
+				assert.Equal(t, "0x01", unknown.TransactionHash)
+			case <-time.After(5 * time.Second):
+				t.Fatal("RoundTrip blocked on the stalled 402 body")
+			}
+			assert.Equal(t, 1, method.calls)
+		})
 	}
 }
 
@@ -1229,4 +1269,147 @@ func TestTransport_RoundTrip_RejectsTabAfterPaymentScheme(t *testing.T) {
 		assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
 	}
 	assert.False(t, paid, "a tab may not separate the Payment scheme from its auth-params")
+}
+
+func TestOnChallengeCannotReplaceUnconfirmedPush(t *testing.T) {
+	unknown := &PaymentOutcomeUnknownError{TransactionHash: "0x01", Err: context.DeadlineExceeded}
+	method := &mockMethod{name: "tempo", err: unknown}
+	tr := newTestTransport([]Method{method}, nil)
+	tr.onChallenge = func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		_, err := create(ctx)
+		require.ErrorIs(t, err, unknown)
+		return newTestCredential("tempo"), nil
+	}
+	cred, err := tr.createCredential(t.Context(), challengeCandidate{challenge: challengeForURL(t, "https://example.com", "tempo", nil), method: method}, "https://example.com", nil)
+	require.ErrorIs(t, err, unknown)
+	require.Nil(t, cred)
+}
+
+func TestPushReconciliationDoesNotRequireNewPaymentEligibility(t *testing.T) {
+	for _, scenario := range []string{"replacement", "same", "same with alternative", "ordering error"} {
+		t.Run(scenario, func(t *testing.T) {
+			same := scenario != "replacement"
+			var alternative *mpp.Challenge
+			var offers []*mpp.Challenge
+			count := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				count++
+				if count == 3 {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(offers[count-1]))
+				if count == 2 && scenario == "same with alternative" {
+					w.Header().Add("WWW-Authenticate", mpptest.FormatChallenge(alternative))
+				}
+				w.WriteHeader(http.StatusPaymentRequired)
+			}))
+			defer srv.Close()
+			ch := challengeForURL(t, srv.URL, "tempo", nil)
+			alternative = challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 3})
+			offers = []*mpp.Challenge{ch, ch}
+			if !same {
+				offers[1] = challengeForURL(t, srv.URL, "tempo", map[string]any{"attempt": 2})
+			}
+			cred := newTestCredential("tempo")
+			cred.Challenge = ch.ToEcho()
+			cred.Payload = map[string]any{"type": "hash", "hash": "0x01"}
+			m := &mockMethod{name: "tempo", cred: cred}
+			method := &matchingMockMethod{m, func(c *mpp.Challenge) bool { return m.calls == 0 || c.ID == alternative.ID }}
+			order := WithOrderChallenges(func(_ context.Context, offers []ChallengeCandidate) ([]ChallengeCandidate, error) {
+				if scenario == "ordering error" && m.calls > 0 {
+					return nil, &PaymentOutcomeUnknownError{TransactionHash: "0x02"}
+				}
+				for _, o := range offers {
+					if o.Challenge.ID != ch.ID && !method.CanHandleChallenge(o.Challenge) {
+						t.Error("rejected offer reached ordering hook")
+						return nil, nil
+					}
+				}
+				return offers, nil
+			})
+			resp, err := New([]Method{method}, WithMaxRetries(2), order).Get(t.Context(), srv.URL)
+			if resp != nil {
+				defer resp.Body.Close()
+			}
+			require.Equal(t, 1, m.calls)
+			if same && scenario != "ordering error" {
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				return
+			}
+			var unknown *PaymentOutcomeUnknownError
+			require.ErrorAs(t, err, &unknown)
+			require.Equal(t, "0x01", unknown.TransactionHash)
+		})
+	}
+}
+
+func TestHookCannotStartPaymentAfterReturning(t *testing.T) {
+	m := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
+	tr := newTestTransport([]Method{m}, nil)
+	var late func(context.Context) (*mpp.Credential, error)
+	tr.onChallenge = func(_ context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		late = create
+		return newTestCredential("tempo"), nil
+	}
+	_, err := tr.createCredential(t.Context(), challengeCandidate{challenge: challengeForURL(t, "https://example.com", "tempo", nil), method: m}, "https://example.com", nil)
+	require.NoError(t, err)
+	_, err = late(t.Context())
+	require.Error(t, err)
+	require.Zero(t, m.calls)
+}
+
+func TestCallerPushResendsExactOffer(t *testing.T) {
+	var ch *mpp.Challenge
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("WWW-Authenticate", mpptest.FormatChallenge(ch))
+			w.WriteHeader(http.StatusPaymentRequired)
+		}
+	}))
+	defer srv.Close()
+	ch = challengeForURL(t, srv.URL, "tempo", nil)
+	auth, err := mpp.FormatCredential(ch.NewCredential(map[string]any{"type": "hash", "hash": "0x01"}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set(mpp.HeaderAuthorization, auth)
+	m := &mockMethod{name: "tempo"}
+	method := &matchingMockMethod{m, func(*mpp.Challenge) bool { return false }}
+	resp, err := newTestTransport([]Method{method}, http.DefaultTransport).RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Zero(t, m.calls)
+}
+
+type blockedPushMethod struct {
+	*mockMethod
+	started, release chan struct{}
+}
+
+func (m *blockedPushMethod) CreateCredential(context.Context, *mpp.Challenge) (*mpp.Credential, error) {
+	close(m.started)
+	<-m.release
+	return nil, m.err
+}
+
+func TestHookWaitsForInFlightPush(t *testing.T) {
+	ch := challengeForURL(t, "https://example.com", "tempo", nil)
+
+	unknown := &PaymentOutcomeUnknownError{TransactionHash: "0x01", Err: context.DeadlineExceeded}
+	m := &blockedPushMethod{&mockMethod{name: "tempo", err: unknown}, make(chan struct{}), make(chan struct{})}
+	tr := newTestTransport([]Method{m}, nil)
+	tr.onChallenge = func(ctx context.Context, _ *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		go func() { _, _ = create(ctx) }()
+		<-m.started
+		return newTestCredential("tempo"), nil
+	}
+	go func() { time.Sleep(10 * time.Millisecond); close(m.release) }()
+	cred, err := tr.createCredential(t.Context(), challengeCandidate{challenge: ch, method: m}, "https://example.com", nil)
+	require.ErrorIs(t, err, unknown)
+	require.Nil(t, cred)
 }

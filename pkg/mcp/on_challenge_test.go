@@ -276,3 +276,25 @@ func TestInnermostPerCallHookWins(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, payer.credentials(), 1)
 }
+
+func TestUnconfirmedPushRequiresReconciliation(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
+			unknown := &client.PaymentOutcomeUnknownError{TransactionHash: "0x01", Err: context.DeadlineExceeded}
+			payer := &failingClientMethod{err: unknown}
+			cfg := mcpclient.Config{Methods: []client.Method{payer}}
+			if fallback {
+				cfg.OnChallenge = func(ctx context.Context, ch *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+					_, err := create(ctx)
+					require.ErrorIs(t, err, unknown)
+					return ch.NewCredential(map[string]any{"token": "valid"}), nil
+				}
+			}
+			session, _ := onChallengeSession(t, cfg)
+			_, err := callPremium(t.Context(), session, nil)
+			require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+			require.ErrorIs(t, err, unknown)
+			require.NotErrorIs(t, err, mcpclient.ErrPaymentDeclined)
+		})
+	}
+}

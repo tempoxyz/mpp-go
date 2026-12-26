@@ -543,7 +543,8 @@ func newOffersRPC(chainID int64) *mockRPC {
 				logs = append(logs, transferLog(call.To.Hex(), sender.Hex(), recipient, amount, "0x"+data[136:200]))
 			}
 		}
-		return mustTxHash(raw), map[string]any{"status": "0x1", "logs": logs}, nil
+		hash := mustTxHash(raw)
+		return hash, map[string]any{"transactionHash": hash, "status": "0x1", "logs": logs}, nil
 	}
 	return rpc
 }

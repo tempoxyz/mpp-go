@@ -916,3 +916,65 @@ func TestMCPNewChallengeRound_OutcomeUnknownCredentialIsNotReplaced(t *testing.T
 		})
 	}
 }
+
+// A hash payer no longer has time to start a new payment for the first
+// offer, but the same still-live Challenge can accept the existing hash.
+type pushRoundPayer struct{ roundPayer }
+
+func (p *pushRoundPayer) CanHandleChallenge(ch *mpp.Challenge) bool {
+	ids := p.paidIDs()
+	return len(ids) == 0 || ids[0] != ch.ID
+}
+
+func (p *pushRoundPayer) CreateCredential(ctx context.Context, ch *mpp.Challenge) (*mpp.Credential, error) {
+	_, err := p.roundPayer.CreateCredential(ctx, ch)
+	return ch.NewCredential(map[string]any{"type": "hash", "hash": "0x01"}), err
+}
+
+type otherOriginPayer struct{ roundPayer }
+
+func (*otherOriginPayer) ValidateOrigin(*url.URL, *mpp.Challenge) error {
+	return errors.New("other origin")
+}
+
+func TestMCPReoffersPaidPushWithoutStartingAnother(t *testing.T) {
+	charge, fresh := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	payer := &pushRoundPayer{}
+	server := &roundServer{}
+	srv := server.serve(func(n int, id string) error {
+		if id == "" {
+			return paymentRequiredError(t, "", charge)
+		}
+		if n == 1 {
+			return paymentRequiredError(t, "", charge, fresh)
+		}
+		return nil
+	})
+	cfg := roundConfig(payer)
+	cfg.Methods = append(cfg.Methods, &otherOriginPayer{})
+	session := connect(t, srv, mcpclient.Wrap(newClient(), cfg))
+	_, err := callPremium(t.Context(), session, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{charge.ID}, payer.paidIDs())
+	calls := server.received()
+	require.Len(t, calls, 3)
+	require.Equal(t, charge.ID, calls[2].challengeID)
+}
+
+func TestMCPCallerPushResendsExactOffer(t *testing.T) {
+	ch := roundChallenge(realm, "10000", "1")
+	payer := &pushRoundPayer{roundPayer{paid: []string{ch.ID}}}
+	server := &roundServer{}
+	srv := server.serve(func(n int, id string) error {
+		if n == 0 {
+			return paymentRequiredError(t, "", ch)
+		}
+		return nil
+	})
+	session := connect(t, srv, mcpclient.Wrap(newClient(), roundConfig(payer)))
+	cred := ch.NewCredential(map[string]any{"type": "hash", "hash": "0x01"})
+	_, err := callPremium(t.Context(), session, mcp.Meta{mpp.MCPCredentialMetaKey: cred})
+	require.NoError(t, err)
+	require.Len(t, server.received(), 2)
+	require.Equal(t, []string{ch.ID}, payer.paidIDs())
+}
