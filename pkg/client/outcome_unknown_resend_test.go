@@ -194,6 +194,9 @@ func TestTransport_OutcomeUnknownReportsTheLaterAnswer(t *testing.T) {
 
 	_, err = send(t, answer{status: http.StatusBadGateway})
 	require.ErrorContains(t, err, "HTTP status 502")
+	_, err = send(t, answer{status: http.StatusTemporaryRedirect})
+	require.ErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
+	require.ErrorContains(t, err, "HTTP status 307")
 
 	_, err = send(t, answer{status: http.StatusPaymentRequired, problem: `{"type":"https://paymentauth.org/problems/invalid-challenge","detail":"already used"}`})
 	require.ErrorContains(t, err, "already used")

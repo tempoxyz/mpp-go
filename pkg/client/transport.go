@@ -291,9 +291,9 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusPaymentRequired {
-			if unknown != nil && resp.StatusCode >= http.StatusBadRequest {
+			if unknown != nil && resp.StatusCode >= http.StatusMultipleChoices {
 				if _, receiptErr := mpp.ReceiptFromResponse(resp); receiptErr != nil {
-					// An error answering the Credential sent again doesn't
+					// A redirect or error answering the Credential sent again doesn't
 					// say that its payment failed, unless a Receipt says that
 					// it settled.
 					closeUnread(resp)
