@@ -560,7 +560,7 @@ func TestUnknownSettlementStopsAutomaticMCPPayment(t *testing.T) {
 			assert.Empty(t, data.Challenges)
 			assert.Equal(t, string(mpp.ErrorTypePaymentOutcomeUnknown), data.Problem["type"])
 			assert.Len(t, payer.credentials(), 1)
-			assert.Len(t, method.recorded(), 1, "an uncertain settlement must not be resubmitted")
+			assert.Equal(t, []string{"A", "A", "A"}, method.recorded(), "only the same Credential is sent again, up to the limit")
 		})
 	}
 }
