@@ -552,6 +552,9 @@ func (i *Intent) validateTransaction(
 			return mpp.ErrVerificationFailed("failed to compute transaction hash")
 		}
 		if err := i.rejectUsedCredential(ctx, tempo.ChargeStoreKey(hash.Hex()), "transaction hash already used"); err != nil {
+			if mpp.ErrorCode(err) == "credential_replayed" {
+				return i.transactionReplayError(ctx, validated.rpc, hash.Hex(), credential.Challenge.ID)
+			}
 			return err
 		}
 		// A transaction already on chain pays only when this server
