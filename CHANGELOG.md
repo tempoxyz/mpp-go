@@ -1,5 +1,11 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.15.1`
+
+### Patch Changes
+
+- Fixed Tempo push payments that presented a transaction hash before confirmation. Added an expiry reason to HTTP errors for expired offers while preserving the no-method error match. (by @brendanjryan, [#455](https://github.com/tempoxyz/mpp-go/pull/455))
+
 ## `github.com/tempoxyz/mpp-go@0.15.0`
 
 ### Minor Changes
