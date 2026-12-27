@@ -146,6 +146,10 @@ func (i *Intent) broadcastTransaction(
 				return nil, err
 			}
 			if !accepted {
+				// Another payment holds the hash, which stays claimed:
+				// release the sponsored claim, as mppx does, so every retry
+				// gets the same answer.
+				included = false
 				return nil, i.transactionReplayError(storeCtx, rpc, txHash, credential.Challenge.ID)
 			}
 		}

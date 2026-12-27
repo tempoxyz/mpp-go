@@ -206,6 +206,49 @@ func TestChargeFlow_OwnBroadcastCountedByHashPayment(t *testing.T) {
 	}
 }
 
+// Every retry of a sponsored broadcast that a hash payment counted fails
+// verification, not only the first: a refused settlement releases the
+// sponsored claim, as mppx does.
+func TestChargeFlow_SponsoredBroadcastCountedByHashPayment(t *testing.T) {
+	ctx := context.Background()
+	request := buildRequest(t, true, nil)
+	rpc := newMockRPC(request)
+	failReceiptFetch := true
+	rpc.onGetReceipt = func(hash string) (*temporpc.JSONRPCResponse, error) {
+		if failReceiptFetch && len(rpc.sentRawTxs) > 0 {
+			failReceiptFetch = false
+			return nil, fmt.Errorf("temporary receipt rpc failure")
+		}
+		return &temporpc.JSONRPCResponse{Result: rpc.receipts[hash]}, nil
+	}
+	credential, err := newClientMethod(t, rpc, tempo.CredentialTypeTransaction).CreateCredential(ctx, buildChallenge(t, request))
+	require.NoError(t, err)
+	st := tempo.NewMemoryStore()
+	intent, err := NewIntent(IntentConfig{Store: st, RPC: rpc, FeePayerPrivateKey: feePayerKey})
+	require.NoError(t, err)
+	_, err = intent.Verify(ctx, credential, request.Map())
+	require.ErrorIs(t, err, mpp.ErrorTypePaymentOutcomeUnknown)
+	require.Len(t, rpc.sentRawTxs, 1)
+
+	// A hash payment claims the included transfer without an owner.
+	hash := mustTxHash(rpc.sentRawTxs[0])
+	rpc.receipts[hash]["transactionHash"] = hash
+	claimed, err := store.TryClaim(ctx, st, tempo.ChargeStoreKey(hash), neverExpires)
+	require.NoError(t, err)
+	require.True(t, claimed)
+
+	rpc.onCall = drainedBalanceCall
+	for range 3 {
+		_, err = intent.Verify(ctx, credential, request.Map())
+		require.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
+		require.ErrorContains(t, err, "transaction hash already used")
+	}
+	assert.Len(t, rpc.sentRawTxs, 1)
+	_, exists, err := st.Get(ctx, tempo.ChargeStoreKey(hash))
+	require.NoError(t, err)
+	assert.True(t, exists, "the hash stays claimed")
+}
+
 // A transaction this server broadcast for one challenge never settles a
 // credential for another challenge once it is on chain.
 func TestChargeFlow_IncludedBroadcastRejectedForAnotherChallenge(t *testing.T) {
