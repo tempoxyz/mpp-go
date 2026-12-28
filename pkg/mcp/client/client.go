@@ -254,20 +254,6 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 				return result, &ReconciliationError{Credential: last, Cause: cause}
 			}
-			// A payment layer's own refusal is a final decision, not a
-			// server answer to retry: a decline, an origin refusal, or a
-			// no-compatible-method error from an inner layer must not
-			// start another payment round.
-			if errors.Is(err, ErrPaymentDeclined) {
-				return result, err
-			}
-			if errors.Is(err, mppclient.ErrNoMethodFound) {
-				return result, err
-			}
-			var originRefusal *originRefusalError
-			if errors.As(err, &originRefusal) {
-				return result, err
-			}
 			data, invalidPayload, ok := paymentRequired(result, err)
 			if !ok {
 				if sentPush != nil && err != nil {
@@ -294,7 +280,11 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			// paying a new Challenge could pay twice, so the answer is final,
 			// as in the HTTP Transport.
 			expired := last != nil && data.Problem["type"] == string(mpp.ErrorTypePaymentExpired)
-			if attempt == maxPaymentAttempts {
+			// A payment layer's own refusal is a final decision, even when
+			// it carries the server's payment-required answer: like the
+			// retry limit, it never starts another payment round, but keeps
+			// a Credential that must be reconciled.
+			if attempt == maxPaymentAttempts || isPaymentRefusal(err) {
 				if sentPush != nil {
 					return result, &ReconciliationError{Credential: sentPush, Cause: err}
 				}
@@ -603,6 +593,13 @@ type originRefusalError struct {
 
 func (e *originRefusalError) Error() string { return e.err.Error() }
 func (e *originRefusalError) Unwrap() error { return e.err }
+
+// isPaymentRefusal reports whether err is a payment layer's own refusal to
+// pay: a decline, a no-compatible-method error or an origin refusal.
+func isPaymentRefusal(err error) bool {
+	var originRefusal *originRefusalError
+	return errors.Is(err, ErrPaymentDeclined) || errors.Is(err, mppclient.ErrNoMethodFound) || errors.As(err, &originRefusal)
+}
 
 func withCredential(original *mcp.CallToolParams, credential *mpp.Credential) *mcp.CallToolParams {
 	params := *original

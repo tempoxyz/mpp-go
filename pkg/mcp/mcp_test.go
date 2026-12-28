@@ -1,10 +1,14 @@
 package mcp_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -665,6 +669,11 @@ func TestCallerSuppliedHashNeverCreatesReplacementTransfer(t *testing.T) {
 }
 
 func TestHashPaymentPreservesReconciliationAfterFailure(t *testing.T) {
+	fresh, err := json.Marshal(mpp.MCPPaymentRequiredData{HTTPStatus: 402, Challenges: []*mpp.Challenge{
+		{ID: "replacement", Realm: realm, Method: "test", Intent: "charge", Request: map[string]any{"currency": "A", "amount": "1"}},
+	}})
+	require.NoError(t, err)
+	freshAnswer := &jsonrpc.Error{Code: mpp.MCPPaymentRequiredCode, Message: "payment required", Data: fresh}
 	for _, supplied := range []bool{false, true} {
 		for _, failure := range []struct {
 			name string
@@ -673,6 +682,9 @@ func TestHashPaymentPreservesReconciliationAfterFailure(t *testing.T) {
 			{"internal", &jsonrpc.Error{Code: -32603, Message: "internal error"}},
 			{"payment without challenge", &jsonrpc.Error{Code: mpp.MCPPaymentVerificationFailedCode, Message: "unknown outcome", Data: json.RawMessage(`{"httpStatus":500,"challenges":[]}`)}},
 			{"transport", errors.New("connection closed")},
+			{"declined", fmt.Errorf("over budget: %w", mcpclient.ErrPaymentDeclined)},
+			{"declined with the server's answer", fmt.Errorf("%w: %w", mcpclient.ErrPaymentDeclined, freshAnswer)},
+			{"no compatible method with the server's answer", fmt.Errorf("%w: %w", client.ErrNoMethodFound, freshAnswer)},
 			{"success", nil},
 		} {
 			t.Run(fmt.Sprintf("%s/supplied=%t", failure.name, supplied), func(t *testing.T) {
@@ -713,6 +725,64 @@ func TestHashPaymentPreservesReconciliationAfterFailure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The HTTP client a Streamable HTTP session sends with may itself pay HTTP 402
+// answers. When it refuses one that answers the paid tool call, the tool's
+// hash payment was already made: the call keeps that Credential to reconcile.
+func TestHashPaymentPreservesReconciliationWhenHTTPClientRefuses(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		methods []client.Method
+		want    error
+	}{
+		{"no compatible method", []client.Method{&otherClientMethod{}}, client.ErrNoMethodFound},
+		{"declined", []client.Method{&testClientMethod{token: "valid"}}, client.ErrPaymentDeclined},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			method := &testMethod{}
+			srv := newServer(chargeHandler(newPayment(t, method)))
+			tools := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+			// The gateway in front of the server charges for paid tool calls.
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if bytes.Contains(body, []byte(mpp.MCPCredentialMetaKey)) {
+					server.WritePaymentResponse(w, mpp.ErrPaymentRequired(realm, ""),
+						mpptest.NewChallenge(secretKey, realm, "test", "charge", map[string]any{"amount": "1", "currency": "gateway"}))
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				tools.ServeHTTP(w, r)
+			}))
+			t.Cleanup(gateway.Close)
+
+			httpClient, err := client.NewHTTPClient(test.methods, client.WithOnChallenge(
+				func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+					return nil, errors.New("over budget")
+				}))
+			require.NoError(t, err)
+			payer := &hashClientMethod{testClientMethod: testClientMethod{token: "valid"}}
+			c := mcpclient.Wrap(newClient(), mcpclient.Config{Methods: []client.Method{payer}})
+			session, err := mcpclient.Connect(context.Background(), c, &mcp.StreamableClientTransport{
+				Endpoint: gateway.URL, HTTPClient: httpClient, DisableStandaloneSSE: true,
+			}, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = session.Close() })
+
+			_, err = callPremium(context.Background(), session, nil)
+			require.ErrorIs(t, err, test.want)
+			assert.Equal(t, []string{"A"}, payer.credentials(), "exactly one payment")
+			assert.Empty(t, method.recorded(), "the paid call did not reach the server")
+			require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+			var reconciliation *mcpclient.ReconciliationError
+			require.ErrorAs(t, err, &reconciliation)
+			assert.Equal(t, "0xsettled", reconciliation.Credential.Payload["hash"])
+		})
 	}
 }
 
