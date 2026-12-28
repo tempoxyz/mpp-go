@@ -251,7 +251,7 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 		closeRequestBody(req)
 		return nil, err
 	}
-	resp, err := c.payingHTTPClient(transport).Do(req)
+	resp, err := c.payingHTTPClient(transport).Do(req) //nolint:gosec // G704: an HTTP client sends the caller's request URL
 	if err != nil {
 		err = restorePaymentOutcomeUnknown(err, state)
 	}
