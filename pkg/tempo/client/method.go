@@ -342,6 +342,10 @@ func (m *Method) Intent() string {
 // anything, a challenge parsed with a legacy \uXXXX escape in an ID-bound
 // auth-param (mpp.Challenge.LegacyUnicodeEscape).
 //
+// For a hash push, it waits for a successful transaction receipt. If the
+// broadcast outcome is unknown, reconcile the TransactionHash on the
+// client.PaymentOutcomeUnknownError before trying another payment.
+//
 // Concurrent calls for the same challenge share one in-flight signing, so they
 // cannot produce two independently settleable transactions. Once that signing
 // finishes, successfully or not, a later call signs afresh. Calls share a
@@ -375,9 +379,15 @@ func (m *Method) CreateCredential(ctx context.Context, challenge *mpp.Challenge)
 			return nil, ctx.Err()
 		}
 		if call.err != nil {
+			// A push may already be on chain even if the leading caller
+			// timed out. Never sign a second transfer in that case.
+			var unknown *mppclient.PaymentOutcomeUnknownError
+			if errors.As(call.err, &unknown) {
+				return nil, call.err
+			}
 			// The leading call's own context ended. Ours is still live, so
 			// sign again (or join a newer signing) instead of failing with it.
-			if (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+			if (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) || errors.Is(call.err, errPushDeadline)) && ctx.Err() == nil {
 				continue
 			}
 			var pending *ZoneSettlementPendingError
@@ -430,6 +440,103 @@ func cloneCredential(credential *mpp.Credential) *mpp.Credential {
 	clone.Payload = maps.Clone(credential.Payload)
 	clone.Challenge.Opaque = maps.Clone(credential.Challenge.Opaque)
 	return &clone
+}
+
+var errPushDeadline = errors.New("tempo client: caller deadline too soon to confirm a push payment")
+
+// Reserve one second for presenting the Credential and require at least
+// one second to submit and confirm. Longer waits are capped at 15 seconds.
+const (
+	pushPresentation    = time.Second
+	pushPollInterval    = 100 * time.Millisecond
+	pushMinConfirmation = time.Second + pushPollInterval
+	pushMaxConfirmation = 15 * time.Second
+)
+
+// ValidBefore is a whole Unix second. Check the signed lifetime, not
+// just the unrounded time available for confirmation.
+func pushFits(now time.Time, window time.Duration) bool {
+	return window >= pushMinConfirmation && now.Add(window-pushPollInterval).Truncate(time.Second).Sub(now) >= time.Second
+}
+
+func (m *Method) pushWindow(expires string) (time.Duration, error) {
+	if expires == "" {
+		return pushMaxConfirmation, nil
+	}
+	expiry, err := mpp.ParseExpires(expires)
+	if err != nil {
+		return 0, err
+	}
+	now := m.clock()
+	window := expiry.Add(-pushPresentation).Sub(now)
+	if !pushFits(now, window) {
+		return 0, errors.New("tempo client: challenge expires too soon to confirm a push payment")
+	}
+	return min(window, pushMaxConfirmation), nil
+}
+
+func (m *Method) pushBudget(ctx context.Context, expires string) (time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	window, err := m.pushWindow(expires)
+	if err != nil {
+		return 0, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		window = min(window, time.Until(deadline)-pushPresentation)
+		if !pushFits(m.clock(), window) {
+			return 0, errPushDeadline
+		}
+	}
+	return window, nil
+}
+
+// submitPush broadcasts once. A server can look up the hash as soon as it
+// receives the Credential, so submission alone is not enough.
+func (m *Method) submitPush(ctx context.Context, rpc tempo.RPCClient, challenge *mpp.Challenge, rawTx string) (string, error) {
+	signed, err := tempotx.ComputeHash(rawTx)
+	if err != nil {
+		return "", fmt.Errorf("tempo client: compute transaction hash: %w", err)
+	}
+	hash := signed.Hex()
+	unknown := func(cause error) error {
+		return &mppclient.PaymentOutcomeUnknownError{Challenge: challenge, TransactionHash: hash, Err: cause}
+	}
+	// Check again after signing: preparation can consume either budget.
+	window, err := m.pushBudget(ctx, challenge.Expires)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+	// A lost or malformed reply does not rule out inclusion. Reserve
+	// time to look up the locally signed hash without broadcasting again.
+	sendCtx, cancelSend := context.WithTimeout(ctx, window-window/3)
+	sent, sendErr := rpc.SendRawTransaction(sendCtx, rawTx)
+	cancelSend()
+	if sendErr == nil && !strings.EqualFold(sent, hash) {
+		sendErr = errors.New("tempo client: unexpected transaction hash")
+	}
+	receipt := waitForReceipt(ctx, rpc, hash, window, pushPollInterval, min(2*time.Second, window/3), func(r map[string]any) bool {
+		status, valid := receiptStatus(r["status"])
+		return valid && status <= 1 && strings.EqualFold(stringValue(r["transactionHash"]), hash)
+	})
+	if receipt == nil {
+		if sendErr != nil {
+			return "", unknown(errors.Join(sendErr, ctx.Err()))
+		}
+		if ctx.Err() != nil {
+			return "", unknown(ctx.Err())
+		}
+		return "", unknown(errors.New("tempo client: could not confirm transaction receipt"))
+	}
+	if status, _ := receiptStatus(receipt["status"]); status == 0 {
+		return "", errors.New("tempo client: push transaction reverted")
+	}
+	// The payment is confirmed. A merchant may accept it during
+	// its grace period; never discard the hash or pay again here.
+	return hash, nil
 }
 
 func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
@@ -585,7 +692,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		memo = tempo.EncodeAttribution(challenge.Realm, m.clientID, challenge.ID)
 	}
 
-	rawTx, err := m.buildTransfer(ctx, rpc, request, memo, chainID, challenge.Expires, sponsored)
+	rawTx, err := m.buildTransfer(ctx, rpc, request, memo, chainID, challenge.Expires, credentialType)
 	if err != nil {
 		return nil, err
 	}
@@ -606,9 +713,9 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		if _, err := mpp.FormatCredential(preflight); err != nil {
 			return nil, err
 		}
-		hash, err := rpc.SendRawTransaction(ctx, rawTx)
+		hash, err := m.submitPush(ctx, rpc, challenge, rawTx)
 		if err != nil {
-			return nil, fmt.Errorf("tempo client: send raw transaction: %w", err)
+			return nil, err
 		}
 		payload.Hash = hash
 	} else {
@@ -681,8 +788,9 @@ func (m *Method) buildTransfer(
 	memo string,
 	chainID int64,
 	challengeExpires string,
-	sponsored bool,
+	credentialType tempo.CredentialType,
 ) (string, error) {
+	sponsored := request.MethodDetails.FeePayer && credentialType == tempo.CredentialTypeTransaction
 	transfers, err := buildTransfers(request, memo)
 	if err != nil {
 		return "", err
@@ -763,7 +871,7 @@ func (m *Method) buildTransfer(
 			feeToken = feetoken.Payer(ctx, rpc, m.account(), chainID, token, amount)
 		}
 		builder.SetNonce(nonce).SetFeeToken(feeToken)
-		if challengeExpires != "" {
+		if challengeExpires != "" && credentialType != tempo.CredentialTypeHash {
 			validBefore, err := unsponsoredValidBefore(challengeExpires, m.clock())
 			if err != nil {
 				return "", err
@@ -783,6 +891,21 @@ func (m *Method) buildTransfer(
 		}
 		tx.KeyAuthorization = authorization
 	}
+	var pushExpiry int64
+	if credentialType == tempo.CredentialTypeHash {
+		// Sign only for the period in which we can still observe inclusion,
+		// even if the server supplied no expiry. Round down to whole seconds.
+		now := m.clock()
+		window, err := m.pushBudget(ctx, challengeExpires)
+		if err != nil {
+			return "", err
+		}
+		pushExpiry = now.Add(window - pushPollInterval).Unix()
+		if pushExpiry <= 0 || !pushFits(now, window) {
+			return "", errors.New("tempo client: invalid push expiry")
+		}
+		tx.ValidBefore = uint64(pushExpiry)
+	}
 	if sponsored {
 		// Preparation (gas and keychain RPCs) is asynchronous: check again
 		// immediately before signing, against both the challenge expiry and
@@ -799,6 +922,9 @@ func (m *Method) buildTransfer(
 		return "", fmt.Errorf("tempo client: sign transaction: %w", err)
 	}
 
+	if credentialType == tempo.CredentialTypeHash && m.clock().Unix() >= pushExpiry {
+		return "", errors.New("tempo client: push transaction expired during signing")
+	}
 	serialized, err := tempotx.Serialize(tx, nil)
 	if err != nil {
 		return "", fmt.Errorf("tempo client: serialize transaction: %w", err)
@@ -891,6 +1017,10 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 		if !request.Allows(tempo.CredentialTypeTransaction) || m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
 			return false
 		}
+	}
+	if request.Amount != "0" && m.resolveCredentialType(request) == tempo.CredentialTypeHash && !m.mayPayFromZone(challenge, request) {
+		_, err = m.pushWindow(challenge.Expires)
+		return err == nil
 	}
 	if !request.MethodDetails.FeePayer || request.Amount == "0" ||
 		m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {

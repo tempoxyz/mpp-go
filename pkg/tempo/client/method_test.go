@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	mppclient "github.com/tempoxyz/mpp-go/pkg/client"
 	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -37,6 +38,9 @@ type mockRPC struct {
 	gasPrice    string
 	estimateGas string
 	sentRawTxs  []string
+	sendErr     error
+	wrongReply  bool
+	receipt     func(context.Context, string) any
 }
 
 func (m *mockRPC) GetChainID(context.Context) (uint64, error) {
@@ -49,11 +53,24 @@ func (m *mockRPC) GetTransactionCount(context.Context, string) (uint64, error) {
 
 func (m *mockRPC) SendRawTransaction(_ context.Context, serialized string) (string, error) {
 	m.sentRawTxs = append(m.sentRawTxs, serialized)
-	return "0x2120c5a4e1f6b7d9c3a8e2f4b6d8a0c2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4", nil
+	if m.wrongReply {
+		return "0xdead", nil
+	}
+	if m.sendErr != nil {
+		return "", m.sendErr
+	}
+	hash, err := tempotx.ComputeHash(serialized)
+	return hash.Hex(), err
 }
 
-func (m *mockRPC) SendRequest(_ context.Context, method string, _ ...interface{}) (*temporpc.JSONRPCResponse, error) {
+func (m *mockRPC) SendRequest(ctx context.Context, method string, params ...interface{}) (*temporpc.JSONRPCResponse, error) {
 	switch method {
+	case "eth_getTransactionReceipt":
+		hash := params[0].(string)
+		if m.receipt != nil {
+			return &temporpc.JSONRPCResponse{Result: m.receipt(ctx, hash)}, nil
+		}
+		return &temporpc.JSONRPCResponse{Result: map[string]any{"transactionHash": hash, "status": "0x1"}}, nil
 	case "eth_gasPrice":
 		return &temporpc.JSONRPCResponse{Result: m.gasPrice}, nil
 	case "eth_estimateGas":
@@ -176,11 +193,11 @@ func TestCreateCredentialHashWithAttributionMemo(t *testing.T) {
 	if !assert.NoErrorf(t, err, "ParseChargeCredentialPayload() error = %v", err) {
 		return
 	}
-	if !assert.Equal(t, tempo.CredentialTypeHash, payload.Type) ||
-		!assert.Equal(t, "0x2120c5a4e1f6b7d9c3a8e2f4b6d8a0c2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4", payload.Hash) ||
-		!assert.Len(t, rpc.sentRawTxs, 1) {
-		return
-	}
+	require.Equal(t, tempo.CredentialTypeHash, payload.Type)
+	require.Len(t, rpc.sentRawTxs, 1)
+	hash, err := tempotx.ComputeHash(rpc.sentRawTxs[0])
+	require.NoError(t, err)
+	require.Equal(t, hash.Hex(), payload.Hash)
 	tx, err := deserializeTestTx(rpc.sentRawTxs[0])
 	if !assert.NoErrorf(t, err, "Deserialize() error = %v", err) ||
 		!assert.Len(t, tx.Calls, 1) {
@@ -896,4 +913,253 @@ func TestCreateCredentialPolicyErrorText(t *testing.T) {
 			assert.Empty(t, rpc.sentRawTxs)
 		})
 	}
+}
+
+func TestPushConfirmationWindow(t *testing.T) {
+	t.Parallel()
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late_receipt=%t", late), func(t *testing.T) {
+			now := time.Now()
+			rpc := &mockRPC{chainID: 42431, receipt: func(ctx context.Context, hash string) any {
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.LessOrEqual(t, time.Until(deadline), 15*time.Second)
+				now = now.Add(5*time.Minute + time.Millisecond)
+				return map[string]any{"transactionHash": hash, "status": "0x1"}
+			}}
+			m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
+			require.NoError(t, err)
+			m.now = func() time.Time { return now }
+			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
+			if !late {
+				ch.Expires = now.Add(time.Second).Format(time.RFC3339Nano)
+				require.False(t, m.CanHandleChallenge(ch))
+			}
+			cred, err := m.CreateCredential(t.Context(), ch)
+			if !late {
+				require.Nil(t, cred)
+				require.Empty(t, rpc.sentRawTxs)
+				require.ErrorContains(t, err, "expires too soon")
+				return
+			}
+			require.Len(t, rpc.sentRawTxs, 1)
+			require.NoError(t, err)
+			require.NotNil(t, cred)
+			hash, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
+			require.NoError(t, hashErr)
+			require.Equal(t, hash.Hex(), cred.Payload["hash"])
+		})
+	}
+}
+
+func TestPushBudget(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"short deadline", "short offer", "short but usable deadline", "no expiry"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			if scenario != "short offer" && scenario != "no expiry" {
+				timeout := 10 * time.Second
+				if scenario == "short deadline" {
+					timeout = time.Second
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+				defer cancel()
+			}
+			rpc := &mockRPC{chainID: 42431, receipt: func(lookup context.Context, hash string) any {
+				deadline, ok := lookup.Deadline()
+				require.True(t, ok)
+				require.LessOrEqual(t, time.Until(deadline), 2*time.Second)
+				return map[string]any{"transactionHash": hash, "status": "0x1"}
+			}}
+			m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
+			require.NoError(t, err)
+			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
+			if scenario == "short offer" {
+				ch.Expires = time.Now().Add(10 * time.Second).Format(time.RFC3339Nano)
+			}
+			if scenario == "no expiry" {
+				ch.Expires = ""
+			}
+			require.True(t, m.CanHandleChallenge(ch))
+			cred, err := m.CreateCredential(ctx, ch)
+			if scenario == "short deadline" {
+				require.Empty(t, rpc.sentRawTxs)
+				require.ErrorContains(t, err, "deadline")
+				require.Nil(t, cred)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, cred)
+			require.Len(t, rpc.sentRawTxs, 1)
+			tx, err := deserializeTestTx(rpc.sentRawTxs[0])
+			require.NoError(t, err)
+			limit := 9 * time.Second
+			if scenario == "no expiry" {
+				limit = 15 * time.Second
+			}
+			require.Greater(t, tx.ValidBefore, uint64(time.Now().Unix()))
+			require.LessOrEqual(t, tx.ValidBefore, uint64(time.Now().Add(limit).Unix()))
+			require.Contains(t, []string{"1b", "1c"}, rpc.sentRawTxs[0][len(rpc.sentRawTxs[0])-2:])
+		})
+	}
+}
+
+func TestPushReceipt(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"pending then included", "stalled then included", "incomplete then included", "reverted", "wrong hash", "invalid status", "canceled", "disconnected", "refused", "lost reply then included", "wrong reply then included"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reads := 0
+			rpc := &mockRPC{chainID: 42431}
+			rpc.receipt = func(lookup context.Context, hash string) any {
+				reads++
+				status := "0x1"
+				switch scenario {
+				case "stalled then included":
+					if reads == 1 {
+						<-lookup.Done()
+						return nil
+					}
+					deadline, ok := lookup.Deadline()
+					require.True(t, ok)
+					require.Greater(t, time.Until(deadline), 2*time.Second)
+					if reads == 2 {
+						require.LessOrEqual(t, time.Until(deadline), 4*time.Second)
+						<-lookup.Done()
+						return nil
+					}
+				case "incomplete then included":
+					if reads == 1 {
+						return map[string]any{"transactionHash": hash}
+					}
+				case "pending then included":
+					if reads == 1 {
+						return nil
+					}
+				case "reverted":
+					status = "0x0"
+				case "invalid status":
+					if reads == 2 {
+						cancel()
+					}
+					status = "0x2"
+				case "wrong hash":
+					if reads == 2 {
+						cancel()
+					}
+					hash = "0x" + strings.Repeat("0", 64)
+				case "lost reply then included", "wrong reply then included":
+					signed, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
+					require.NoError(t, hashErr)
+					require.Equal(t, signed.Hex(), hash)
+					if reads == 1 {
+						return nil
+					}
+				case "canceled", "disconnected", "refused":
+					cancel()
+					return nil
+				}
+				return map[string]any{"transactionHash": hash, "status": status}
+			}
+			switch scenario {
+			case "wrong reply then included":
+				rpc.wrongReply = true
+			case "disconnected", "lost reply then included":
+				rpc.sendErr = errors.New("connection reset")
+			case "refused":
+				rpc.sendErr = &temporpc.JSONRPCError{Code: -32000, Message: "insufficient funds"}
+			}
+			m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
+			require.NoError(t, err)
+			ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
+			cred, err := m.CreateCredential(ctx, ch)
+			require.Len(t, rpc.sentRawTxs, 1)
+			if rpc.sendErr != nil && !strings.HasSuffix(scenario, "then included") {
+				var unknown *mppclient.PaymentOutcomeUnknownError
+				require.ErrorAs(t, err, &unknown)
+				require.ErrorIs(t, err, rpc.sendErr)
+				hash, hashErr := tempotx.ComputeHash(rpc.sentRawTxs[0])
+				require.NoError(t, hashErr)
+				require.ErrorContains(t, err, hash.Hex())
+				require.Equal(t, hash.Hex(), unknown.TransactionHash)
+			}
+			if strings.HasSuffix(scenario, "then included") {
+				require.NoError(t, err)
+				require.NotNil(t, cred)
+				if scenario == "stalled then included" {
+					require.Equal(t, 3, reads)
+				} else {
+					require.Equal(t, 2, reads)
+				}
+			} else {
+				require.Error(t, err)
+				require.Nil(t, cred)
+			}
+		})
+	}
+}
+
+func TestCanceledPushDoesNotRebroadcastForWaiter(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	submitted := make(chan struct{}, 1)
+	rpc := &mockRPC{chainID: 42431, receipt: func(ctx context.Context, _ string) any {
+		submitted <- struct{}{}
+		<-ctx.Done()
+		return nil
+	}}
+	m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { return nil }})
+	require.NoError(t, err)
+	ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
+	done := make(chan error, 2)
+	pay := func(ctx context.Context) { _, err := m.CreateCredential(ctx, ch); done <- err }
+	go pay(ctx)
+	select {
+	case <-submitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no receipt lookup")
+	}
+	go pay(t.Context())
+	waitForSigningWaiters(t, m, 1)
+	cancel()
+	for range 2 {
+		var unknown *mppclient.PaymentOutcomeUnknownError
+		err := <-done
+		require.ErrorAs(t, err, &unknown)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotEmpty(t, unknown.TransactionHash)
+		require.Nil(t, unknown.Credential)
+	}
+	require.Len(t, rpc.sentRawTxs, 1)
+}
+
+func TestShortDeadlineDoesNotRefusePushForLiveWaiter(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	rpc := &mockRPC{chainID: 42431}
+	m, err := New(Config{PrivateKey: testPrivateKey, ChainID: 42431, CredentialType: tempo.CredentialTypeHash, RPC: rpc, PaymentPolicy: func(context.Context, tempo.ChargeRequest) error { entered <- struct{}{}; <-release; return nil }})
+	require.NoError(t, err)
+	ch := buildChallenge(t, tempo.ChargeRequestParams{Amount: "0.50", Currency: testCurrency, Recipient: testRecipient, Decimals: 6, ChainID: 42431})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	leader, waiter := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := m.CreateCredential(ctx, ch); leader <- err }()
+	<-entered
+	go func() { _, err := m.CreateCredential(t.Context(), ch); waiter <- err }()
+	waitForSigningWaiters(t, m, 1)
+	close(release)
+	require.ErrorContains(t, <-leader, "deadline")
+	require.NoError(t, <-waiter)
+	require.Len(t, rpc.sentRawTxs, 1)
+}
+
+func TestPushRejectsRoundedShortWindow(t *testing.T) {
+	now := time.Now().Truncate(time.Second).Add(990 * time.Millisecond)
+	m := &Method{now: func() time.Time { return now }}
+	_, err := m.pushWindow(now.Add(2105 * time.Millisecond).Format(time.RFC3339Nano))
+	require.Error(t, err)
 }

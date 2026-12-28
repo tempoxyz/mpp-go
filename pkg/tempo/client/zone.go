@@ -1518,22 +1518,33 @@ func (m *Method) waitForZoneReceipt(ctx context.Context, rpc tempo.RPCClient, ha
 	if timeout == 0 {
 		timeout = zoneReceiptTimeout
 	}
+	return waitForReceipt(ctx, rpc, hash, timeout, zoneReceiptPollInterval, timeout+zoneReceiptLookupTimeout, nil)
+}
+
+func waitForReceipt(ctx context.Context, rpc tempo.RPCClient, hash string, timeout, interval, lookupTimeout time.Duration, complete func(map[string]any) bool) map[string]any {
 	deadline := time.Now().Add(timeout)
 	// Bound each lookup too, so a stalled Zone RPC cannot hold the wait past
 	// its timeout; the last lookup gets zoneReceiptLookupTimeout to answer.
 	ctx, cancel := context.WithDeadline(ctx, deadline.Add(zoneReceiptLookupTimeout))
 	defer cancel()
 	for {
-		response, err := rpc.SendRequest(ctx, "eth_getTransactionReceipt", hash)
-		if err == nil && response.CheckError() == nil {
-			if receipt, ok := response.Result.(map[string]any); ok && len(receipt) > 0 {
+		lookup, cancelLookup := context.WithTimeout(ctx, lookupTimeout)
+		response, err := rpc.SendRequest(lookup, "eth_getTransactionReceipt", hash)
+		// Increase the allowance for a slow RPC without handing the
+		// entire remaining budget to the first retry.
+		if lookupTimeout < timeout && errors.Is(lookup.Err(), context.DeadlineExceeded) {
+			lookupTimeout = min(2*lookupTimeout, timeout)
+		}
+		cancelLookup()
+		if err == nil && response != nil && response.CheckError() == nil {
+			if receipt, ok := response.Result.(map[string]any); ok && len(receipt) > 0 && (complete == nil || complete(receipt)) {
 				return receipt
 			}
 		}
-		if !time.Now().Add(zoneReceiptPollInterval).Before(deadline) {
+		if !time.Now().Add(interval).Before(deadline) {
 			return nil
 		}
-		timer := time.NewTimer(zoneReceiptPollInterval)
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

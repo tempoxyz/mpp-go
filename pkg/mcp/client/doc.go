@@ -24,7 +24,7 @@
 // var reconciliation *mcpclient.ReconciliationError
 //
 //	if errors.As(err, &reconciliation) {
-//	    // Persist reconciliation.Credential and check its transaction outcome.
+//	    // Check the Credential, or the transaction hash in the cause if confirmation failed before presentation.
 //	    return err
 //	}
 //

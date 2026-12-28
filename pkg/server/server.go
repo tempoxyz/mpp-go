@@ -697,7 +697,7 @@ func selectChargeOffer(authorization string, requests []map[string]any) int {
 		return 0
 	}
 	for i, request := range requests {
-		if mpp.ChallengeBoundJSONEqual(echoed, request) {
+		if requestBindingEqual(echoed, request) {
 			return i
 		}
 	}

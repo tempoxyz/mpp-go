@@ -38,8 +38,8 @@ func SelectChallengeCandidates(
 	if t.configErr != nil {
 		return nil, t.configErr
 	}
-	ranked, legacy := t.challengeCandidates(challenges, t.paymentPreferences, time.Now().UTC())
-	if len(ranked) == 0 && legacy {
+	ranked, excluded := t.challengeCandidates(challenges, t.paymentPreferences, time.Now().UTC())
+	if errors.Is(excluded, mpp.ErrLegacyUnicodeEscapedChallenge) {
 		return nil, mpp.ErrLegacyUnicodeEscapedChallenge
 	}
 	candidates := make([]ChallengeCandidate, len(ranked))
