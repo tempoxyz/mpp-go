@@ -1,5 +1,13 @@
 # Changelog
 
+## `github.com/tempoxyz/mpp-go@0.15.2`
+
+### Patch Changes
+
+- Fixed Tempo charge recovery to return `verification-failed` when a hash payment already counted the mined transfer, as mppx does. Ordinary replays still return `invalid-challenge`. (by @brendanjryan, [#454](https://github.com/tempoxyz/mpp-go/pull/454))
+- Stopped an outer MCP client payment layer from paying after an inner layer refused to pay (a decline, an origin refusal or no compatible method). (by @grandizzy, [#452](https://github.com/tempoxyz/mpp-go/pull/452))
+- Changed the HTTP `client.Transport` and the MCP client to send the same Credential again when a server answers it with `payment-outcome-unknown`, as mppx does, except one the caller attached or a push Credential. Neither pays another Challenge for that request, and both return the unknown outcome with the Credential when no payment settles. (by @brendanjryan, [#459](https://github.com/tempoxyz/mpp-go/pull/459))
+
 ## `github.com/tempoxyz/mpp-go@0.15.1`
 
 ### Patch Changes
