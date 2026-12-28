@@ -3,6 +3,7 @@ package mcp_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -149,4 +150,33 @@ func TestMCPOutcomeUnknownIsFinalForCallerCredentialAndReceipt(t *testing.T) {
 		require.False(t, result.IsError)
 		assert.Equal(t, 2, calls)
 	})
+}
+
+// A payment layer's refusal after payment-outcome-unknown ends the call, even
+// when it carries an answer that offers the same Challenge again, and the
+// Credential is reported.
+func TestMCPOutcomeUnknownThenRefusalKeepsCredential(t *testing.T) {
+	charge := roundChallenge(realm, "10000", "1")
+	payer := &roundPayer{}
+	answers := []error{
+		paymentRequiredError(t, "", charge),
+		paymentError(t, mpp.MCPPaymentRequiredCode, 402, string(mpp.ErrorTypePaymentOutcomeUnknown)),
+		fmt.Errorf("%w: %w", mcpclient.ErrPaymentDeclined, paymentRequiredError(t, "", charge)),
+	}
+	calls := 0
+	handler := mcpclient.Middleware(roundConfig(payer))(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		calls++
+		if calls > len(answers) {
+			return &mcp.CallToolResult{}, nil
+		}
+		return nil, answers[calls-1]
+	})
+
+	_, err := handler(context.Background(), "tools/call", &mcp.ClientRequest[mcp.Params]{Session: new(mcp.ClientSession), Params: &mcp.CallToolParams{Name: "premium"}})
+	require.ErrorIs(t, err, mcpclient.ErrPaymentDeclined)
+	var reconciliation *mcpclient.ReconciliationError
+	require.ErrorAs(t, err, &reconciliation)
+	assert.Equal(t, charge.ID, reconciliation.Credential.Challenge.ID)
+	assert.Equal(t, 3, calls)
+	assert.Equal(t, []string{charge.ID}, payer.paidIDs(), "one payment")
 }

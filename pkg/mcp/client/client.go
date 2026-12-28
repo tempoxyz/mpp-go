@@ -329,8 +329,9 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if unknown {
 				// Only the Credential whose outcome is unknown may be sent
 				// again, when its Challenge is among those offered, as in the
-				// HTTP Transport: nothing is selected or paid.
-				if attempt == maxPaymentAttempts || invalidPayload || !offersChallenge(data, lastKey) {
+				// HTTP Transport: nothing is selected or paid. A payment
+				// layer's own refusal is final here too.
+				if attempt == maxPaymentAttempts || invalidPayload || isPaymentRefusal(err) || !offersChallenge(data, lastKey) {
 					cause := err
 					if cause == nil {
 						cause = errors.New("mpp: tool result requires payment after the sent credential was answered with payment-outcome-unknown")
@@ -340,7 +341,11 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: withCredential(params, last)})
 				continue
 			}
-			if attempt == maxPaymentAttempts {
+			// A payment layer's own refusal is a final decision, even when
+			// it carries the server's payment-required answer: like the
+			// retry limit, it never starts another payment round, but keeps
+			// a Credential that must be reconciled.
+			if attempt == maxPaymentAttempts || isPaymentRefusal(err) {
 				if sentPush != nil {
 					return result, &ReconciliationError{Credential: sentPush, Cause: err}
 				}
@@ -560,7 +565,8 @@ func (config *Config) pay(
 			installed[i] = method.Name() + "." + method.Intent()
 		}
 		return nil, credentialKey{}, nil, true, fmt.Errorf(
-			"mpp: no compatible payment method; server offers: %s; client has: %s: %w",
+			"%w: server offers: %s; client has: %s: %w",
+			mppclient.ErrNoMethodFound,
 			strings.Join(available, ", "),
 			strings.Join(installed, ", "),
 			cause,
@@ -576,7 +582,7 @@ func (config *Config) pay(
 		payable = append(payable, candidate)
 	}
 	if len(payable) == 0 {
-		return nil, credentialKey{}, nil, false, fmt.Errorf("%w: %w", rejected, cause)
+		return nil, credentialKey{}, nil, false, &originRefusalError{err: fmt.Errorf("%w: %w", rejected, cause)}
 	}
 	selected := payable[0]
 	key, err = newCredentialKey(selected.Challenge)
@@ -718,6 +724,24 @@ func (e afterCreateError) Error() string {
 // ErrPaymentDeclined.
 func (e afterCreateError) Is(target error) bool {
 	return target != ErrPaymentDeclined && errors.Is(e.err, target)
+}
+
+// originRefusalError marks an error as an origin refusal from a payment
+// layer's checkOrigin, so an outer layer recognizes it and does not treat
+// it as a server answer to retry. Unwrap keeps the full error chain intact
+// for errors.Is and errors.As.
+type originRefusalError struct {
+	err error
+}
+
+func (e *originRefusalError) Error() string { return e.err.Error() }
+func (e *originRefusalError) Unwrap() error { return e.err }
+
+// isPaymentRefusal reports whether err is a payment layer's own refusal to
+// pay: a decline, a no-compatible-method error or an origin refusal.
+func isPaymentRefusal(err error) bool {
+	var originRefusal *originRefusalError
+	return errors.Is(err, ErrPaymentDeclined) || errors.Is(err, mppclient.ErrNoMethodFound) || errors.As(err, &originRefusal)
 }
 
 func withCredential(original *mcp.CallToolParams, credential *mpp.Credential) *mcp.CallToolParams {
