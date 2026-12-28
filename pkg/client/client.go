@@ -117,7 +117,10 @@ func keyForMethod(method Method) methodKey {
 	return methodKey{name: method.Name(), intent: method.Intent()}
 }
 
-// Client is an HTTP client with automatic 402 payment handling.
+// Client is an HTTP client with automatic 402 payment handling. It is a thin
+// wrapper over Transport, the single payment engine: Do sends each request
+// through an http.Client whose Transport is built from the Client's methods
+// and options, as NewHTTPClient and NewHTTPTransport do.
 type Client struct {
 	methods            []Method
 	httpClient         *http.Client
@@ -127,6 +130,9 @@ type Client struct {
 	orderChallenges    OrderChallenges
 	requireHTTPS       *bool
 	spending           spending
+	// err is the configuration error a Transport built from the Client's
+	// options reports, found by New. Do returns it before sending anything.
+	err error
 }
 
 // Option configures a Client, and the http.Client and Transport that
@@ -135,8 +141,12 @@ type Option func(*Client)
 
 // WithHTTPClient sets a custom http.Client. Its Transport must not be, or
 // send through, a payment Transport (such as an http.Client from
-// NewHTTPClient): requests then fail without paying, since the inner
-// Transport would pay before this Client's options apply.
+// NewHTTPClient): the inner Transport would pay before this Client's options
+// apply. A payment Transport the http.Client's Transport is, or reaches
+// through RoundTrippers that implement Unwrap() http.RoundTripper, is
+// reported by Client.Err and refused by NewHTTPClient and NewHTTPTransport
+// when they are built; Client.Do then fails without sending. One hidden
+// behind a RoundTripper without Unwrap fails each request without paying.
 func WithHTTPClient(c *http.Client) Option {
 	return func(cl *Client) {
 		cl.httpClient = c
@@ -194,7 +204,9 @@ func WithRequireHTTPS(enabled bool) Option {
 // (WithRequireHTTPS) refuses to pay a Challenge for a URL that is not HTTPS.
 var ErrHTTPSRequired = errors.New("mpp: HTTPS is required to send a payment credential")
 
-// New creates a Client with the given payment methods.
+// New creates a Client with the given payment methods. It cannot return an
+// error: a configuration error, such as an inner payment Transport or an
+// unknown payment preference key, is available from Err and fails every Do.
 func New(methods []Method, opts ...Option) *Client {
 	c := &Client{
 		methods:    append([]Method(nil), methods...),
@@ -203,28 +215,43 @@ func New(methods []Method, opts ...Option) *Client {
 	for _, opt := range opts {
 		opt(c)
 	}
+	_, c.err = c.newHTTPTransport(c.baseTransport())
 	return c
+}
+
+// Err returns the configuration error that fails every Do: an inner payment
+// Transport (see WithHTTPClient), unknown payment preference keys, an invalid
+// spending limit or a negative retry count. It is nil for a valid Client, and
+// reports at construction what Do would otherwise report at request time.
+func (c *Client) Err() error { return c.err }
+
+// baseTransport returns the RoundTripper that sends the Client's requests.
+func (c *Client) baseTransport() http.RoundTripper {
+	if c.httpClient == nil {
+		return http.DefaultTransport
+	}
+	return c.httpClient.Transport
 }
 
 // Do sends an HTTP request, handling 402 responses automatically.
 // If a 402 is received with a WWW-Authenticate: Payment header,
 // it finds a matching method, creates credentials, and retries.
 func (c *Client) Do(req *http.Request) (*http.Response, error) {
-	inner := c.httpClient.Transport
-	if inner == nil {
-		inner = http.DefaultTransport
+	if c.err != nil {
+		closeRequestBody(req)
+		return nil, c.err
 	}
-	origin := requestOrigin(req.URL)
-	state := &paymentState{origin: origin}
+	state := &paymentState{origin: requestOrigin(req.URL)}
 	req = req.WithContext(withPaymentState(req.Context(), state))
 
-	transport := newTransport(c.methods, inner, c.transportConfig())
-
-	// Use a copy of the http.Client with our payment-aware transport.
-	hc := *c.httpClient
-	hc.Transport = transport
-	hc.CheckRedirect = sameOriginCheckRedirect(hc.CheckRedirect)
-	resp, err := hc.Do(req)
+	// The Transport is built per call because the http.Client's Transport may
+	// change after New; it validates the same configuration New checked.
+	transport, err := c.newHTTPTransport(c.baseTransport())
+	if err != nil {
+		closeRequestBody(req)
+		return nil, err
+	}
+	resp, err := c.payingHTTPClient(transport).Do(req)
 	if err != nil {
 		err = restorePaymentOutcomeUnknown(err, state)
 	}
@@ -317,20 +344,29 @@ func (c *Client) transportConfig() *transportConfig {
 // timeout error rather than a PaymentOutcomeUnknownError.
 func NewHTTPClient(methods []Method, opts ...Option) (*http.Client, error) {
 	c := New(methods, opts...)
-	base := c.httpClient
-	if base == nil {
-		base = http.DefaultClient
+	if c.err != nil {
+		return nil, c.err
 	}
-	transport, err := c.newHTTPTransport(base.Transport)
+	transport, err := c.newHTTPTransport(c.baseTransport())
 	if err != nil {
 		return nil, err
 	}
 	// Redirects stay on the original origin, so the Transport may pay them.
 	transport.payRedirects = true
+	return c.payingHTTPClient(transport), nil
+}
+
+// payingHTTPClient returns a copy of the Client's http.Client that sends
+// through transport and refuses every cross-origin redirect.
+func (c *Client) payingHTTPClient(transport *Transport) *http.Client {
+	base := c.httpClient
+	if base == nil {
+		base = http.DefaultClient
+	}
 	hc := *base
 	hc.Transport = transport
 	hc.CheckRedirect = sameOriginCheckRedirect(base.CheckRedirect)
-	return &hc, nil
+	return &hc
 }
 
 // NewHTTPTransport returns a payment-aware http.RoundTripper that sends
@@ -342,10 +378,12 @@ func NewHTTPClient(methods []Method, opts ...Option) (*http.Client, error) {
 // whether the caller chose that origin: use NewHTTPClient or Client for
 // redirect-safe payments.
 //
-// inner must not be another payment Transport, which fails here, or reach
-// one through a RoundTripper that wraps it, which fails each request before
-// it is sent: the inner Transport would pay a 402 with its own methods,
-// spending options and hooks before this one could apply its own.
+// inner must not be another payment Transport, or reach one through
+// RoundTrippers that expose what they wrap with Unwrap() http.RoundTripper,
+// which fails here. One hidden behind a RoundTripper without Unwrap fails
+// each request before it is sent. Either way the inner Transport would pay a
+// 402 with its own methods, spending options and hooks before this one could
+// apply its own.
 func NewHTTPTransport(methods []Method, inner http.RoundTripper, opts ...Option) (*Transport, error) {
 	return New(methods, opts...).newHTTPTransport(inner)
 }
