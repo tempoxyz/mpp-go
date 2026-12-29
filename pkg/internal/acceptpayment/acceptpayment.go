@@ -5,11 +5,14 @@
 package acceptpayment
 
 import (
+	"errors"
 	"fmt"
 	"mime"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/tempoxyz/mpp-go/pkg/internal/authparam"
 )
 
 // Entry is one Accept-Payment payment range: a method and intent, either of
@@ -152,43 +155,14 @@ func Rank(n int, offer func(i int) (method, intent string), entries []Entry) []i
 // commas in quoted extension parameters. The standard library handles each
 // resulting entry with mime.ParseMediaType but does not expose its list scanner.
 func splitHeaderList(value string, limit int) ([]string, error) {
-	var parts []string
-	inQuote := false
-	escaped := false
-	start := 0
-	add := func(raw string) error {
-		part := strings.TrimSpace(raw)
-		if part == "" {
-			return nil
-		}
-		if limit > 0 && len(parts) >= limit {
-			return fmt.Errorf("mpp: too many Accept-Payment entries (maximum %d)", limit)
-		}
-		parts = append(parts, part)
-		return nil
-	}
-	for i := range len(value) {
-		switch ch := value[i]; {
-		case escaped:
-			escaped = false
-		case inQuote && ch == '\\':
-			escaped = true
-		case ch == '"':
-			inQuote = !inQuote
-		case ch == ',' && !inQuote:
-			if err := add(value[start:i]); err != nil {
-				return nil, err
-			}
-			start = i + 1
-		}
-	}
-	if inQuote || escaped {
+	parts, err := authparam.Split(value, func(comma int) int { return comma + 1 }, limit, true)
+	switch {
+	case errors.Is(err, authparam.ErrTooMany):
+		return nil, fmt.Errorf("mpp: too many Accept-Payment entries (maximum %d)", limit)
+	case errors.Is(err, authparam.ErrUnterminated):
 		return nil, fmt.Errorf("mpp: malformed quoted Accept-Payment parameter")
 	}
-	if err := add(value[start:]); err != nil {
-		return nil, err
-	}
-	return parts, nil
+	return parts, err
 }
 
 func validHeaderQuality(value string) bool {
