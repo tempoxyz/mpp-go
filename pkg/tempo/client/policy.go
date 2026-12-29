@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
 
@@ -57,42 +58,43 @@ func AllPolicies(policies ...PaymentPolicy) PaymentPolicy {
 // which suits the Tempo stablecoins, which all have 6 decimals. An invalid
 // maxAmount or negative decimals rejects every payment.
 func MaxAmount(currency, maxAmount string, decimals int) PaymentPolicy {
-	limit, err := parseUnits(maxAmount, decimals)
+	limit, err := mpp.ParseDecimal(maxAmount, decimals)
 	if err != nil {
 		err = fmt.Errorf("%w: invalid MaxAmount %q: %w", ErrPaymentPolicy, maxAmount, err)
 		return func(context.Context, tempo.ChargeRequest) error { return err }
 	}
-	return maxAtomicAmount(currency, limit, decimals, "MaxAmount "+maxAmount)
+	return maxAtomicAmount(currency, limit, "MaxAmount "+maxAmount)
 }
 
 // MaxAtomicAmount returns a PaymentPolicy that rejects a single payment above
 // maxAmount base units, like mppx's maxAtomicAmount. currency works as in
 // MaxAmount. A nil or negative maxAmount rejects every payment.
 func MaxAtomicAmount(currency string, maxAmount *big.Int) PaymentPolicy {
-	if maxAmount == nil || maxAmount.Sign() < 0 {
-		err := fmt.Errorf("%w: invalid MaxAtomicAmount %v", ErrPaymentPolicy, maxAmount)
+	limit, err := mpp.NewAmount(maxAmount)
+	if err != nil {
+		err = fmt.Errorf("%w: invalid MaxAtomicAmount %v", ErrPaymentPolicy, maxAmount)
 		return func(context.Context, tempo.ChargeRequest) error { return err }
 	}
-	limit := new(big.Int).Set(maxAmount)
-	return maxAtomicAmount(currency, limit, -1, "MaxAtomicAmount "+limit.String())
+	return maxAtomicAmount(currency, limit, "MaxAtomicAmount "+limit.String())
 }
 
-// maxAtomicAmount rejects a payment above limit base units. With decimals of
-// zero or more, its error gives the amount in display units too.
-func maxAtomicAmount(currency string, limit *big.Int, decimals int, label string) PaymentPolicy {
+// maxAtomicAmount rejects a payment above limit. When limit knows its
+// decimals, its error gives the amount in display units too.
+func maxAtomicAmount(currency string, limit mpp.Amount, label string) PaymentPolicy {
 	return func(_ context.Context, request tempo.ChargeRequest) error {
 		if currency != "" && !strings.EqualFold(currency, request.Currency) {
 			return fmt.Errorf("%w: currency %s is not %s", ErrPaymentPolicy, request.Currency, currency)
 		}
-		amount, ok := new(big.Int).SetString(request.Amount, 10)
-		if !ok {
+		amount, err := mpp.ParseAtomic(request.Amount)
+		if err != nil {
 			return fmt.Errorf("%w: invalid amount %q", ErrPaymentPolicy, request.Amount)
 		}
 		if amount.Cmp(limit) > 0 {
-			if decimals < 0 {
-				return fmt.Errorf("%w: amount %s base units exceeds %s", ErrPaymentPolicy, amount, label)
+			if decimals, ok := limit.Decimals(); ok {
+				display, _ := amount.WithDecimals(decimals).FormatDecimal()
+				return fmt.Errorf("%w: amount %s (%s base units) exceeds %s (%s base units)", ErrPaymentPolicy, display, amount, label, limit)
 			}
-			return fmt.Errorf("%w: amount %s (%s base units) exceeds %s (%s base units)", ErrPaymentPolicy, formatUnits(amount, decimals), amount, label, limit)
+			return fmt.Errorf("%w: amount %s base units exceeds %s", ErrPaymentPolicy, amount, label)
 		}
 		return nil
 	}
@@ -114,52 +116,6 @@ func AllowChainIDs(ids ...int64) PaymentPolicy {
 		}
 		return nil
 	}
-}
-
-// formatUnits converts a non-negative base-unit amount to a decimal amount
-// with the given decimals, without trailing fractional zeros.
-func formatUnits(amount *big.Int, decimals int) string {
-	digits := amount.String()
-	if decimals == 0 {
-		return digits
-	}
-	if len(digits) <= decimals {
-		digits = strings.Repeat("0", decimals-len(digits)+1) + digits
-	}
-	whole, frac := digits[:len(digits)-decimals], strings.TrimRight(digits[len(digits)-decimals:], "0")
-	if frac == "" {
-		return whole
-	}
-	return whole + "." + frac
-}
-
-// parseUnits converts a non-negative decimal amount to base units.
-func parseUnits(value string, decimals int) (*big.Int, error) {
-	if decimals < 0 {
-		return nil, fmt.Errorf("decimals must not be negative")
-	}
-	value = strings.TrimSpace(value)
-	intPart, fracPart, _ := strings.Cut(value, ".")
-	if intPart == "" && fracPart == "" {
-		return nil, fmt.Errorf("amount is required")
-	}
-	for _, digit := range intPart + fracPart {
-		if digit < '0' || digit > '9' {
-			return nil, fmt.Errorf("not a non-negative decimal amount")
-		}
-	}
-	if trimmed := strings.TrimRight(fracPart, "0"); len(trimmed) > decimals {
-		return nil, fmt.Errorf("more than %d decimals", decimals)
-	}
-	if len(fracPart) > decimals {
-		fracPart = fracPart[:decimals]
-	}
-	fracPart += strings.Repeat("0", decimals-len(fracPart))
-	units, ok := new(big.Int).SetString("0"+intPart+fracPart, 10)
-	if !ok {
-		return nil, fmt.Errorf("not a decimal amount")
-	}
-	return units, nil
 }
 
 // MaxAmountAnyCurrency applies the same per-payment limit to every currency.

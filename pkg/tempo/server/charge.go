@@ -450,8 +450,8 @@ func validationTransferDetails(request tempo.ChargeRequest, push bool) []map[str
 	details := make([]map[string]any, 0, len(transfers))
 	for _, transfer := range transfers {
 		detail := map[string]any{
-			"amount":    transfer.amount,
-			"recipient": transfer.recipient,
+			"amount":    transfer.amount.String(),
+			"recipient": transfer.recipient.String(),
 		}
 		if transfer.memo != "" {
 			detail["memo"] = transfer.memo

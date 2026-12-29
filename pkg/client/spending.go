@@ -396,10 +396,11 @@ func RequirementFor(challenge *mpp.Challenge) (Requirement, error) {
 		return Requirement{}, errors.New("mpp: cannot check spending limits: challenge names no currency")
 	}
 	rawAmount, _ := request["amount"].(string)
-	amount, ok := new(big.Int).SetString(rawAmount, 10)
-	if !ok || rawAmount == "" || strings.TrimLeft(rawAmount, "0123456789") != "" {
+	parsedAmount, err := mpp.ParseAtomic(rawAmount)
+	if err != nil {
 		return Requirement{}, errors.New("mpp: cannot check spending limits: challenge amount is not an atomic integer")
 	}
+	amount := parsedAmount.Atomic()
 	recipient, ok := optionalString(request["recipient"])
 	if !ok {
 		return Requirement{}, errors.New("mpp: cannot check spending limits: challenge recipient is not a string")
@@ -458,11 +459,11 @@ func splitsOf(value any) ([]Split, error) {
 			return nil, invalid
 		}
 		rawAmount, _ := entry["amount"].(string)
-		amount, ok := new(big.Int).SetString(rawAmount, 10)
-		if !ok || rawAmount == "" || strings.TrimLeft(rawAmount, "0123456789") != "" {
+		amount, err := mpp.ParseAtomic(rawAmount)
+		if err != nil {
 			return nil, invalid
 		}
-		splits = append(splits, Split{Recipient: recipient, Amount: amount})
+		splits = append(splits, Split{Recipient: recipient, Amount: amount.Atomic()})
 	}
 	return splits, nil
 }

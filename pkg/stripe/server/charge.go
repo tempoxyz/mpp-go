@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"runtime/debug"
@@ -255,8 +254,12 @@ func (m *Method) BuildChargeRequest(params server.ChargeParams) (map[string]any,
 		return nil, err
 	}
 	if minimum, ok := stripe.MinimumChargeAmount(currency); ok {
-		amount, _ := new(big.Int).SetString(request["amount"].(string), 10)
-		if amount.Cmp(big.NewInt(minimum)) < 0 {
+		amount, err := mpp.ParseAtomic(request["amount"].(string))
+		if err != nil {
+			return nil, err
+		}
+		// An amount beyond int64 is above every minimum.
+		if units, fits := amount.Int64(); fits && units < minimum {
 			return nil, fmt.Errorf("stripe: amount %s is below Stripe's minimum charge of %d for %s: %w", amount, minimum, strings.ToLower(currency), server.ErrOfferUnavailable)
 		}
 	}
@@ -848,8 +851,9 @@ func validateSettlement(amount string, settlement *ConnectSettlement) error {
 	if settlement == nil {
 		return nil
 	}
-	paymentAmount, err := strconv.ParseInt(amount, 10, 64)
-	if err != nil || paymentAmount < 0 {
+	parsed, err := mpp.ParseAtomic(amount)
+	paymentAmount, fits := parsed.Int64()
+	if err != nil || !fits {
 		return mpp.ErrVerificationFailed("Stripe amount must be a non-negative integer.")
 	}
 	if err := validateAmount(settlement.ApplicationFeeAmount, paymentAmount, "applicationFeeAmount"); err != nil {

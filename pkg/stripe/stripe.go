@@ -70,6 +70,13 @@ type ChargeRequest struct {
 	MethodDetails MethodDetails
 }
 
+// AtomicAmount returns the request's amount as a typed Amount in the
+// currency's smallest unit. ParseChargeRequest already checked that it is
+// one.
+func (r ChargeRequest) AtomicAmount() (mpp.Amount, error) {
+	return mpp.ParseAtomic(r.Amount)
+}
+
 // MethodDetails are the Stripe-specific fields of a charge request.
 type MethodDetails struct {
 	// NetworkID is the seller's Stripe Business Network profile ID.
@@ -96,7 +103,7 @@ func NormalizeChargeRequest(params ChargeRequestParams) (map[string]any, error) 
 	if len(params.PaymentMethodTypes) == 0 {
 		return nil, fmt.Errorf("stripe: paymentMethodTypes must not be empty")
 	}
-	amount, err := mpp.ParseAmount(params.Amount, params.Decimals)
+	amount, err := mpp.ParseDecimal(params.Amount, params.Decimals)
 	if err != nil {
 		return nil, fmt.Errorf("stripe: invalid amount: %w", err)
 	}
@@ -148,7 +155,7 @@ func ParseChargeRequest(request map[string]any) (ChargeRequest, error) {
 	if parsed.Amount, err = requiredString(request, "amount"); err != nil {
 		return ChargeRequest{}, err
 	}
-	if !isAtomicAmount(parsed.Amount) {
+	if _, err := mpp.ParseAtomic(parsed.Amount); err != nil {
 		return ChargeRequest{}, &fieldError{field: "amount", reason: "must be a non-negative integer"}
 	}
 	if parsed.Currency, err = requiredString(request, "currency"); err != nil {
@@ -262,20 +269,6 @@ func unprefixed(err error) error {
 		return fmt.Errorf("%s %s", fe.field, fe.reason)
 	}
 	return err
-}
-
-// isAtomicAmount reports whether amount is a base-10 integer of digits
-// only, as amounts in a currency's smallest unit are.
-func isAtomicAmount(amount string) bool {
-	if amount == "" {
-		return false
-	}
-	for _, r := range amount {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 func requiredString(values map[string]any, field string) (string, error) {

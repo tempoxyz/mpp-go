@@ -485,7 +485,7 @@ func TestChargeFlow_MethodDetailsMemoIsRequiredExactly(t *testing.T) {
 	assert.ErrorIs(t, err, mpp.ErrorTypeVerificationFailed)
 
 	// The server memo is compared case-insensitively.
-	upper := []decodedTransfer{{amount: request.Amount, recipient: request.Recipient, hasMemo: true, memo: "0x" + strings.Repeat("AB", 32)}}
+	upper := []decodedTransfer{{amount: testAmount(request.Amount), recipient: testAddress(request.Recipient), hasMemo: true, memo: "0x" + strings.Repeat("AB", 32)}}
 	assert.True(t, matchTransfers(upper, expectedTransfers(request), testRealm, "challenge-1"))
 }
 
@@ -570,7 +570,7 @@ func TestMatchTransfers_PushRequiresAttribution(t *testing.T) {
 	const challengeID = "challenge-1"
 	request := tempo.ChargeRequest{Amount: "1000000", Recipient: testRecipient}
 	transfer := func(memo string) []decodedTransfer {
-		return []decodedTransfer{{amount: "1000000", recipient: testRecipient, hasMemo: memo != "", memo: memo}}
+		return []decodedTransfer{{amount: testAmount("1000000"), recipient: testAddress(testRecipient), hasMemo: memo != "", memo: memo}}
 	}
 	bound := tempo.EncodeAttribution(testRealm, "", challengeID)
 	for name, tt := range map[string]struct {
