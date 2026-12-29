@@ -2,7 +2,6 @@ package chargeserver
 
 import (
 	"context"
-	"math/big"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -26,7 +25,7 @@ func hashPaymentFundedByCurrency(ctx context.Context, credential *mpp.Credential
 		return false
 	}
 	transaction, ok := response.Result.(map[string]any)
-	if !ok || !strings.EqualFold(asString(transaction["from"]), validated.sender.Hex()) {
+	if !ok || !tempo.AddressFromCommon(validated.sender).EqualString(asString(transaction["from"])) {
 		return false
 	}
 	var calls []any
@@ -36,6 +35,10 @@ func hashPaymentFundedByCurrency(ctx context.Context, credential *mpp.Credential
 		calls = []any{map[string]any{"to": to, "input": transaction["input"], "value": transaction["value"]}}
 	}
 	request := validated.request
+	terms, err := request.Terms()
+	if err != nil {
+		return false
+	}
 	expected := expectedPushTransfers(request)
 	if len(calls) != len(expected) {
 		return false
@@ -43,7 +46,7 @@ func hashPaymentFundedByCurrency(ctx context.Context, credential *mpp.Credential
 	actual := make([]decodedTransfer, 0, len(calls))
 	for _, rawCall := range calls {
 		call, ok := rawCall.(map[string]any)
-		if !ok || !strings.EqualFold(asString(call["to"]), request.Currency) {
+		if !ok || !terms.Currency.EqualString(asString(call["to"])) {
 			return false
 		}
 		if value, ok := call["value"].(string); ok && value != "" {
@@ -80,12 +83,13 @@ func transactionMatches(tx *tempotx.Tx, request tempo.ChargeRequest, realm, chal
 // transactionTransfers decodes a transaction's calls, which must all be
 // plain TIP-20 transfers of the charge currency, one per expected transfer.
 func transactionTransfers(tx *tempotx.Tx, request tempo.ChargeRequest) ([]decodedTransfer, bool) {
-	if len(tx.Calls) != len(request.MethodDetails.Splits)+1 || len(tx.AccessList) != 0 {
+	terms, err := request.Terms()
+	if err != nil || len(tx.Calls) != len(request.MethodDetails.Splits)+1 || len(tx.AccessList) != 0 {
 		return nil, false
 	}
 	actual := make([]decodedTransfer, 0, len(tx.Calls))
 	for _, call := range tx.Calls {
-		if call.To == nil || !strings.EqualFold(call.To.Hex(), request.Currency) {
+		if call.To == nil || *call.To != terms.Currency.Common() {
 			return nil, false
 		}
 		if call.Value != nil && call.Value.Sign() != 0 {
@@ -123,34 +127,46 @@ func receiptMatches(receipt map[string]any, credential *mpp.Credential, request 
 // TransferWithMemo with its paired Transfer log.
 func receiptTransfers(receipt map[string]any, request tempo.ChargeRequest, sourceAddress string) ([]decodedTransfer, bool) {
 	logs, ok := receipt["logs"].([]any)
-	if !ok {
+	terms, err := request.Terms()
+	if !ok || err != nil {
 		return nil, false
+	}
+	var source tempo.Address
+	if sourceAddress != "" {
+		if source, err = tempo.ParseAddress(sourceAddress); err != nil {
+			return nil, false
+		}
 	}
 	expected := expectedTransfers(request)
 	actual := make([]decodedTransfer, 0, len(logs))
 	for _, rawLog := range logs {
 		entry, ok := rawLog.(map[string]any)
-		if !ok || !strings.EqualFold(asString(entry["address"]), request.Currency) {
+		if !ok || !terms.Currency.EqualString(asString(entry["address"])) {
 			continue
 		}
 		topics, ok := entry["topics"].([]any)
 		if !ok || len(topics) < 3 {
 			continue
 		}
-		fromAddress := tempo.ParseTopicAddress(asString(topics[1]))
-		toAddress := tempo.ParseTopicAddress(asString(topics[2]))
+		// Only a Transfer or TransferWithMemo log is decoded: any other log of
+		// the currency, whatever its topics, is skipped.
+		decoded, ok := decodeLogTransfer(topics, entry)
+		if !ok {
+			continue
+		}
+		fromAddress, okFrom := tempo.AddressFromTopic(asString(topics[1]))
+		toAddress, okTo := tempo.AddressFromTopic(asString(topics[2]))
+		if !okFrom || !okTo {
+			return nil, false
+		}
 		// A Zone portal's payout pays a withdrawal, which only its zone
 		// credential redeems; a settlement transaction batches many, so its
 		// hash can't be claimed for one. Skip portal transfers whatever the
 		// source, so a hash credential never redeems them.
-		if zone.IsPortalAddress(common.HexToAddress(fromAddress)) {
+		if zone.IsPortalAddress(fromAddress.Common()) {
 			continue
 		}
-		if sourceAddress != "" && !strings.EqualFold(fromAddress, sourceAddress) {
-			continue
-		}
-		decoded, ok := decodeLogTransfer(topics, entry)
-		if !ok {
+		if sourceAddress != "" && !fromAddress.Equal(source) {
 			continue
 		}
 		decoded.recipient = toAddress
@@ -162,12 +178,13 @@ func receiptTransfers(receipt map[string]any, request tempo.ChargeRequest, sourc
 	return canonicalReceiptTransfers(actual)
 }
 
-func isFeeControllerTransfer(fromAddress, recipient, amount string, expected []expectedTransfer) bool {
-	if !strings.EqualFold(fromAddress, feeControllerAddress.Hex()) && !strings.EqualFold(recipient, feeControllerAddress.Hex()) {
+func isFeeControllerTransfer(fromAddress, recipient tempo.Address, amount mpp.Amount, expected []expectedTransfer) bool {
+	feeController := tempo.AddressFromCommon(feeControllerAddress)
+	if fromAddress != feeController && recipient != feeController {
 		return false
 	}
 	for _, transfer := range expected {
-		if strings.EqualFold(transfer.recipient, recipient) && transfer.amount == amount {
+		if transfer.recipient == recipient && transfer.amount.Equal(amount) {
 			return false
 		}
 	}
@@ -206,7 +223,7 @@ func pairedTransferIndex(transfers []decodedTransfer, memoIndex int, skipped []b
 		if index == memoIndex || transfer.hasMemo || skipped[index] {
 			continue
 		}
-		if transfer.amount == withMemo.amount && strings.EqualFold(transfer.recipient, withMemo.recipient) {
+		if transfer.amount.Equal(withMemo.amount) && transfer.recipient == withMemo.recipient {
 			return index
 		}
 	}
@@ -214,20 +231,20 @@ func pairedTransferIndex(transfers []decodedTransfer, memoIndex int, skipped []b
 }
 
 type expectedTransfer struct {
-	amount       string
+	amount       mpp.Amount
 	allowAnyMemo bool
 	memo         string
-	recipient    string
+	recipient    tempo.Address
 	// requireAttribution requires the attribution memo for the challenge's
 	// realm and ID.
 	requireAttribution bool
 }
 
 type decodedTransfer struct {
-	amount    string
+	amount    mpp.Amount
 	hasMemo   bool
 	memo      string
-	recipient string
+	recipient tempo.Address
 }
 
 // expectedPushTransfers is expectedTransfers for a push (hash) credential:
@@ -265,33 +282,28 @@ func expectedTransactionTransfers(request tempo.ChargeRequest, digest string) []
 // transaction must make. Each transfer's attribution memo is optional here;
 // validateTransaction then requires one bound to the challenge on some
 // transfer of an unsponsored transaction without a methodDetails.memo.
+//
+// A request whose amounts or addresses do not parse, or whose splits exceed
+// the total, has none, so nothing matches it.
 func expectedTransfers(request tempo.ChargeRequest) []expectedTransfer {
-	transfers := make([]expectedTransfer, 0, len(request.MethodDetails.Splits)+1)
-	primaryAmount, _ := new(big.Int).SetString(request.Amount, 10)
-	for _, split := range request.MethodDetails.Splits {
-		splitAmount, ok := new(big.Int).SetString(split.Amount, 10)
-		if ok {
-			primaryAmount.Sub(primaryAmount, splitAmount)
-		}
-		splitTransfer := expectedTransfer{
-			amount:       split.Amount,
-			recipient:    split.Recipient,
-			allowAnyMemo: split.Memo == "",
-			memo:         split.Memo,
-		}
-		transfers = append(transfers, splitTransfer)
-	}
 	// The primary transfer carries the server's methodDetails.memo exactly
 	// when one is set. Otherwise its attribution memo is optional, as for a
 	// split without a memo: it may carry none or any memo but an attribution
 	// memo for another challenge or realm.
-	primary := expectedTransfer{
-		amount:       primaryAmount.String(),
-		recipient:    request.Recipient,
-		allowAnyMemo: request.MethodDetails.Memo == "",
-		memo:         request.MethodDetails.Memo,
+	transfers, err := request.Transfers(request.MethodDetails.Memo)
+	if err != nil {
+		return nil
 	}
-	return append([]expectedTransfer{primary}, transfers...)
+	expected := make([]expectedTransfer, 0, len(transfers))
+	for _, transfer := range transfers {
+		expected = append(expected, expectedTransfer{
+			amount:       transfer.Amount,
+			recipient:    transfer.Recipient,
+			allowAnyMemo: transfer.Memo == "",
+			memo:         transfer.Memo,
+		})
+	}
+	return expected
 }
 
 func decodeCallTransfer(data []byte) (decodedTransfer, bool) {
@@ -313,8 +325,8 @@ func decodeCallTransfer(data []byte) (decodedTransfer, bool) {
 		return decodedTransfer{}, false
 	}
 	decoded := decodedTransfer{
-		recipient: common.HexToAddress("0x" + dataHex[8+24:8+64]).Hex(),
-		amount:    new(big.Int).SetBytes(common.FromHex("0x" + dataHex[72:136])).String(),
+		recipient: tempo.AddressFromCommon(common.HexToAddress("0x" + dataHex[8+24:8+64])),
+		amount:    mpp.AmountFromBytes(common.FromHex("0x" + dataHex[72:136])),
 	}
 	switch selector {
 	case tempo.TransferSelector:
@@ -329,11 +341,15 @@ func decodeCallTransfer(data []byte) (decodedTransfer, bool) {
 }
 
 func decodeLogTransfer(topics []any, entry map[string]any) (decodedTransfer, bool) {
-	amount, err := tempo.ParseHexBigInt(asString(entry["data"]))
+	raw, err := tempo.ParseHexBigInt(asString(entry["data"]))
 	if err != nil {
 		return decodedTransfer{}, false
 	}
-	decoded := decodedTransfer{amount: amount.String()}
+	amount, err := mpp.NewAmount(raw)
+	if err != nil {
+		return decodedTransfer{}, false
+	}
+	decoded := decodedTransfer{amount: amount}
 	switch topic0 := asString(topics[0]); {
 	case strings.EqualFold(topic0, tempo.TransferTopic.Hex()):
 		return decoded, true
@@ -359,7 +375,7 @@ func matchTransfers(actual []decodedTransfer, expected []expectedTransfer, realm
 			if used[index] {
 				continue
 			}
-			if !strings.EqualFold(got.recipient, want.recipient) || got.amount != want.amount {
+			if got.recipient != want.recipient || !got.amount.Equal(want.amount) {
 				continue
 			}
 			if want.requireAttribution {
@@ -466,7 +482,7 @@ func matchPushTransfers(actual []decodedTransfer, expected []expectedTransfer, b
 		// attribution memo, used when none carries it.
 		match, fallback, unbound := -1, -1, false
 		for index, got := range actual {
-			if used[index] || !strings.EqualFold(got.recipient, want.recipient) || got.amount != want.amount {
+			if used[index] || got.recipient != want.recipient || !got.amount.Equal(want.amount) {
 				continue
 			}
 			bound := got.hasMemo && binding.bound(got.memo)

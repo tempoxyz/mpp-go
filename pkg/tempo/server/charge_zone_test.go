@@ -775,6 +775,24 @@ func TestReceiptMatchesSkipsPortalTransfers(t *testing.T) {
 	}
 }
 
+// A log of the charge currency that is neither a Transfer nor a
+// TransferWithMemo is skipped whatever its topics, while a Transfer with a
+// malformed address topic still rejects the receipt.
+func TestReceiptMatchesSkipsNonTransferLogsWithShortTopics(t *testing.T) {
+	t.Parallel()
+	s := newZoneSetup(t, nil)
+	challenge, memo := s.challenge(t, server.ChargeParams{})
+	request, err := tempo.ParseChargeRequest(challenge.Request)
+	require.NoError(t, err)
+	credential := &mpp.Credential{Challenge: challenge.ToEcho(), Payload: map[string]any{"type": "hash", "hash": zoneSettlementHash}}
+	payer := common.HexToAddress(zoneTestOther)
+	logs := zoneTransferLogs(payer, common.HexToAddress(zoneTestMerchant), big.NewInt(1_000_000), memo)
+	other := map[string]any{"address": testCurrency, "topics": []any{common.HexToHash("0xabcd").Hex(), "0x1", "0x2"}, "data": "0x"}
+	assert.True(t, receiptMatches(map[string]any{"logs": append([]any{other}, logs...)}, credential, request, ""))
+	malformed := map[string]any{"address": testCurrency, "topics": []any{tempo.TransferTopic.Hex(), "0x1", "0x2"}, "data": "0x01"}
+	assert.False(t, receiptMatches(map[string]any{"logs": append([]any{malformed}, logs...)}, credential, request, ""))
+}
+
 // zoneTransferLogs returns the TIP-20 Transfer and TransferWithMemo logs of a
 // transfer of amount from from to to with memo.
 func zoneTransferLogs(from, to common.Address, amount *big.Int, memo string) []any {

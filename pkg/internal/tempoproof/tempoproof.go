@@ -6,7 +6,6 @@ package tempoproof
 
 import (
 	"fmt"
-	"math/big"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -23,17 +22,8 @@ func IsProofChallenge(challenge *mpp.Challenge) bool {
 
 // IsZeroAmount reports whether value is a base-10 integer amount equal to zero.
 func IsZeroAmount(value any) bool {
-	amount := strings.TrimSpace(fmt.Sprint(value))
-	if amount == "" {
-		return false
-	}
-	for _, digit := range amount {
-		if digit < '0' || digit > '9' {
-			return false
-		}
-	}
-	parsed, ok := new(big.Int).SetString(amount, 10)
-	return ok && parsed.Sign() == 0
+	parsed, err := mpp.ParseAtomic(strings.TrimSpace(fmt.Sprint(value)))
+	return err == nil && parsed.IsZero()
 }
 
 // OriginOwnsRealm reports whether u is an HTTPS URL on the default port

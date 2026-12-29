@@ -8,6 +8,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
 var (
@@ -60,12 +62,20 @@ func MatchTransferCalldata(dataHex string, request ChargeRequest, realm, challen
 	if _, err := hex.DecodeString(dataHex); err != nil {
 		return false
 	}
-	toAddress := "0x" + dataHex[8+24:8+64]
+	recipient, err := ParseAddress(request.Recipient)
+	if err != nil {
+		return false
+	}
+	wantAmount, err := mpp.ParseAtomic(request.Amount)
+	if err != nil {
+		return false
+	}
 	amount, ok := new(big.Int).SetString(dataHex[72:136], 16)
 	if !ok {
 		return false
 	}
-	if !strings.EqualFold(toAddress, request.Recipient) || amount.String() != request.Amount {
+	to := AddressFromCommon(common.HexToAddress("0x" + dataHex[8+24:8+64]))
+	if !to.Equal(recipient) || amount.Cmp(wantAmount.Atomic()) != 0 {
 		return false
 	}
 	if selector == TransferSelector {

@@ -3,6 +3,7 @@ package chargeclient
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -555,8 +556,12 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 	// cost unless sponsored: only a TIP-20 token, whose transfer cost the
 	// protocol fixes, may be that call target. A zero-amount proof calls
 	// nothing.
-	if request.Amount != "0" && !isTIP20Address(request.Currency) {
-		return nil, fmt.Errorf("%w: %s", errNonTIP20Currency, request.Currency)
+	terms, err := request.Terms()
+	if err != nil {
+		return nil, err
+	}
+	if !terms.Amount.IsZero() && !isTIP20Address(terms.Currency) {
+		return nil, fmt.Errorf("%w: %s", errNonTIP20Currency, terms.Currency)
 	}
 
 	credentialType := m.resolveCredentialType(request)
@@ -584,7 +589,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 	if expectedChainID != 0 && chainID != expectedChainID {
 		return nil, fmt.Errorf("tempo client: chain id mismatch (rpc=%d, expected=%d)", chainID, expectedChainID)
 	}
-	if request.Amount == "0" {
+	if terms.Amount.IsZero() {
 		if err := paymentctx.Authorize(ctx, nil); err != nil {
 			return nil, err
 		}
@@ -617,7 +622,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 	if err != nil {
 		return nil, err
 	}
-	if !fromZone && m.zone != nil && request.Amount != "0" && chainID == m.zone.parentChainID {
+	if !fromZone && m.zone != nil && chainID == m.zone.parentChainID {
 		// A retry the Zone cannot pay (pull only, without the Zone, with
 		// splits or a memo) is still the same payment as an unresolved
 		// withdrawal for other terms to its recipient, so it is not paid on
@@ -634,8 +639,7 @@ func (m *Method) createCredential(ctx context.Context, challenge *mpp.Challenge)
 		authorize := func(ctx context.Context, total *big.Int) error {
 			charged := request
 			charged.Amount = total.String()
-			amount, _ := new(big.Int).SetString(request.Amount, 10)
-			if err := m.authorizePayment(ctx, charged, chainID, new(big.Int).Sub(total, amount)); err != nil {
+			if err := m.authorizePayment(ctx, charged, chainID, new(big.Int).Sub(total, terms.Amount.Atomic())); err != nil {
 				return fmt.Errorf("tempo client: charge amount plus Zone withdrawal fee (%s): %w", total, err)
 			}
 			return nil
@@ -791,19 +795,31 @@ func (m *Method) buildTransfer(
 	credentialType tempo.CredentialType,
 ) (string, error) {
 	sponsored := request.MethodDetails.FeePayer && credentialType == tempo.CredentialTypeTransaction
-	transfers, err := buildTransfers(request, memo)
+	terms, err := request.Terms()
 	if err != nil {
 		return "", err
+	}
+	transfers, err := terms.Transfers(memo)
+	if err != nil {
+		return "", fmt.Errorf("tempo client: %w", err)
+	}
+	calls := make([]string, 0, len(transfers))
+	for _, transfer := range transfers {
+		data, err := transfer.Calldata()
+		if err != nil {
+			return "", err
+		}
+		calls = append(calls, data)
 	}
 
 	gasPrice, err := m.gasPrice(ctx, rpc)
 	if err != nil {
 		return "", err
 	}
-	token := common.HexToAddress(request.Currency)
+	token := terms.Currency.Common()
 	gasLimit := tempo.DefaultGasLimit
 	if len(transfers) == 1 {
-		dataHex := transferDataHex(transfers[0])
+		dataHex := calls[0]
 		// Name the signing access key in the estimate so the node checks its
 		// spending limits, as viem does. A key this transaction still has to
 		// authorize is not on the keychain yet, so its estimate runs as the
@@ -838,8 +854,8 @@ func (m *Method) buildTransfer(
 		SetMaxPriorityFeePerGas(new(big.Int).Set(gasPrice)).
 		SetGas(gasLimit).
 		SetNonceKey(big.NewInt(0))
-	for _, transfer := range transfers {
-		builder.AddCall(token, big.NewInt(0), common.FromHex(transferDataHex(transfer)))
+	for _, data := range calls {
+		builder.AddCall(token, big.NewInt(0), common.FromHex(data))
 	}
 
 	var validBefore uint64
@@ -867,8 +883,7 @@ func (m *Method) buildTransfer(
 			// balance does not cover both, pay gas in another supported fee
 			// token that covers it, as mppx does. An access key keeps the
 			// payment currency, which its spending limits cover.
-			amount, _ := new(big.Int).SetString(request.Amount, 10)
-			feeToken = feetoken.Payer(ctx, rpc, m.account(), chainID, token, amount)
+			feeToken = feetoken.Payer(ctx, rpc, m.account(), chainID, token, terms.Amount.Atomic())
 		}
 		builder.SetNonce(nonce).SetFeeToken(feeToken)
 		if challengeExpires != "" && credentialType != tempo.CredentialTypeHash {
@@ -942,10 +957,9 @@ const tip20AddressPrefix = "20c000000000000000000000"
 // token address, which the Tempo charge spec requires it to be.
 var errNonTIP20Currency = errors.New("tempo client: charge currency is not a TIP-20 token address")
 
-// isTIP20Address reports whether address, a 0x-prefixed hex address, has the
-// TIP-20 token address prefix.
-func isTIP20Address(address string) bool {
-	return strings.HasPrefix(strings.TrimPrefix(strings.ToLower(address), "0x"), tip20AddressPrefix)
+// isTIP20Address reports whether address has the TIP-20 token address prefix.
+func isTIP20Address(address tempo.Address) bool {
+	return strings.HasPrefix(hex.EncodeToString(address.Common().Bytes()), tip20AddressPrefix)
 }
 
 // ErrSponsoredChallengeExpiresTooSoon reports a sponsored (fee-payer) charge
@@ -996,21 +1010,26 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 	if err != nil {
 		return true
 	}
+	terms, err := request.Terms()
+	if err != nil {
+		return true
+	}
+	paid := !terms.Amount.IsZero()
 	// createCredential pays only a TIP-20 currency: leave any other for
 	// another offer.
-	if request.Amount != "0" && !isTIP20Address(request.Currency) {
+	if paid && !isTIP20Address(terms.Currency) {
 		return false
 	}
 	// A challenge with a server memo can't be paid by push, so one that takes
 	// only push can't be paid at all: leave it for another offer, as mppx.
-	if request.Amount != "0" && request.MethodDetails.Memo != "" && !request.Allows(tempo.CredentialTypeTransaction) {
+	if paid && request.MethodDetails.Memo != "" && !request.Allows(tempo.CredentialTypeTransaction) {
 		return false
 	}
 	// Likewise a sponsored charge is paid only with a transaction credential
 	// (req-tempo-charge-031), or from a Zone, whose withdrawal uses no fee
 	// payer: skip one this method would answer by push, so a transport can
 	// pay another offer.
-	if request.Amount != "0" && request.MethodDetails.FeePayer {
+	if paid && request.MethodDetails.FeePayer {
 		if m.mayPayFromZone(challenge, request) {
 			return true
 		}
@@ -1018,11 +1037,11 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 			return false
 		}
 	}
-	if request.Amount != "0" && m.resolveCredentialType(request) == tempo.CredentialTypeHash && !m.mayPayFromZone(challenge, request) {
+	if paid && m.resolveCredentialType(request) == tempo.CredentialTypeHash && !m.mayPayFromZone(challenge, request) {
 		_, err = m.pushWindow(challenge.Expires)
 		return err == nil
 	}
-	if !request.MethodDetails.FeePayer || request.Amount == "0" ||
+	if !request.MethodDetails.FeePayer || !paid ||
 		m.resolveCredentialType(request) != tempo.CredentialTypeTransaction {
 		return true
 	}
@@ -1034,7 +1053,7 @@ func (m *Method) CanHandleChallenge(challenge *mpp.Challenge) bool {
 // the configured Zone, as paysFromZone decides without reading the chain: it
 // resumes an outstanding withdrawal, or a new one can settle before expiry.
 func (m *Method) mayPayFromZone(challenge *mpp.Challenge, request tempo.ChargeRequest) bool {
-	if m.zone == nil || request.Amount == "0" {
+	if m.zone == nil || request.IsZeroAmount() {
 		return false
 	}
 	if m.credentialType != "" && m.credentialType != tempo.CredentialTypeHash {
@@ -1217,47 +1236,6 @@ func (m *Method) signProof(chainID int64, challengeID, realm string) (string, er
 	signature.S.FillBytes(raw[32:64])
 	raw[64] = signature.YParity
 	return hexutil.Encode(raw), nil
-}
-
-type transfer struct {
-	amount    *big.Int
-	memo      string
-	recipient string
-}
-
-func buildTransfers(request tempo.ChargeRequest, memo string) ([]transfer, error) {
-	totalAmount, ok := new(big.Int).SetString(request.Amount, 10)
-	if !ok {
-		return nil, fmt.Errorf("tempo client: invalid amount %q", request.Amount)
-	}
-	primaryAmount := new(big.Int).Set(totalAmount)
-	transfers := make([]transfer, 0, len(request.MethodDetails.Splits)+1)
-	for _, split := range request.MethodDetails.Splits {
-		splitAmount, ok := new(big.Int).SetString(split.Amount, 10)
-		if !ok {
-			return nil, fmt.Errorf("tempo client: invalid split amount %q", split.Amount)
-		}
-		primaryAmount.Sub(primaryAmount, splitAmount)
-		transfers = append(transfers, transfer{
-			amount:    splitAmount,
-			memo:      split.Memo,
-			recipient: split.Recipient,
-		})
-	}
-	transfers = append([]transfer{{
-		amount:    primaryAmount,
-		memo:      memo,
-		recipient: request.Recipient,
-	}}, transfers...)
-	return transfers, nil
-}
-
-func transferDataHex(transfer transfer) string {
-	if transfer.memo != "" {
-		dataHex, _ := tempo.EncodeTransferWithMemo(transfer.recipient, transfer.amount, transfer.memo)
-		return dataHex
-	}
-	return tempo.EncodeTransfer(transfer.recipient, transfer.amount)
 }
 
 // TODO(tempo-go): replace these JSON-RPC helpers with shared transaction-prep

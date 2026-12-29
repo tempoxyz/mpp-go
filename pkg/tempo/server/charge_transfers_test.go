@@ -14,9 +14,28 @@ import (
 	temporpc "github.com/tempoxyz/tempo-go/pkg/client"
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
+
+// testAmount parses an atomic amount, panicking on a typo in a test.
+func testAmount(value string) mpp.Amount {
+	amount, err := mpp.ParseAtomic(value)
+	if err != nil {
+		panic(err)
+	}
+	return amount
+}
+
+// testAddress parses a hex address, panicking on a typo in a test.
+func testAddress(value string) tempo.Address {
+	address, err := tempo.ParseAddress(value)
+	if err != nil {
+		panic(err)
+	}
+	return address
+}
 
 func TestDecodeCallTransferRejectsPaddedCalldata(t *testing.T) {
 	t.Parallel()
@@ -209,7 +228,7 @@ func TestMatchTransfers_RejectsConflictingSplitAttributionMemos(t *testing.T) {
 		t.Run(tt.primary+"/"+tt.split, func(t *testing.T) {
 			t.Parallel()
 			transfer := func(amount, recipient, memo string) decodedTransfer {
-				return decodedTransfer{amount: amount, recipient: recipient, hasMemo: memo != "", memo: memo}
+				return decodedTransfer{amount: testAmount(amount), recipient: testAddress(recipient), hasMemo: memo != "", memo: memo}
 			}
 			actual := []decodedTransfer{
 				transfer("800000", testRecipient, memos[tt.primary]),
@@ -238,8 +257,8 @@ func TestMatchTransfers_AcceptsConfiguredAttributionShapedSplitMemo(t *testing.T
 		},
 	})
 	actual := []decodedTransfer{
-		{amount: "800000", recipient: testRecipient, hasMemo: true, memo: tempo.EncodeAttribution(testRealm, "", challengeID)},
-		{amount: "200000", recipient: splitRecipient, hasMemo: true, memo: configured},
+		{amount: testAmount("800000"), recipient: testAddress(testRecipient), hasMemo: true, memo: tempo.EncodeAttribution(testRealm, "", challengeID)},
+		{amount: testAmount("200000"), recipient: testAddress(splitRecipient), hasMemo: true, memo: configured},
 	}
 	assert.True(t, matchTransfers(actual, expected, testRealm, challengeID))
 
@@ -353,16 +372,16 @@ func TestCanonicalReceiptTransfers_PairsDuplicateMemoTransfersWithDistinctBaseLo
 	t.Parallel()
 
 	transfers := []decodedTransfer{
-		{amount: "500000", recipient: testRecipient},
-		{amount: "500000", hasMemo: true, memo: "0x01", recipient: testRecipient},
-		{amount: "500000", recipient: testRecipient},
-		{amount: "500000", hasMemo: true, memo: "0x02", recipient: testRecipient},
+		{amount: testAmount("500000"), recipient: testAddress(testRecipient)},
+		{amount: testAmount("500000"), hasMemo: true, memo: "0x01", recipient: testAddress(testRecipient)},
+		{amount: testAmount("500000"), recipient: testAddress(testRecipient)},
+		{amount: testAmount("500000"), hasMemo: true, memo: "0x02", recipient: testAddress(testRecipient)},
 	}
 
 	got, ok := canonicalReceiptTransfers(transfers)
 	want := []decodedTransfer{
-		{amount: "500000", hasMemo: true, memo: "0x01", recipient: testRecipient},
-		{amount: "500000", hasMemo: true, memo: "0x02", recipient: testRecipient},
+		{amount: testAmount("500000"), hasMemo: true, memo: "0x01", recipient: testAddress(testRecipient)},
+		{amount: testAmount("500000"), hasMemo: true, memo: "0x02", recipient: testAddress(testRecipient)},
 	}
 
 	assert.True(t, ok)
@@ -373,11 +392,11 @@ func TestCanonicalReceiptTransfers_RejectsUnpairedMemoTransfers(t *testing.T) {
 	t.Parallel()
 
 	transfers := []decodedTransfer{
-		{amount: "500000", recipient: testRecipient},
-		{amount: "500000", hasMemo: true, memo: "0x01", recipient: testRecipient},
-		{amount: "500000", recipient: testRecipient},
-		{amount: "500000", hasMemo: true, memo: "0x02", recipient: testRecipient},
-		{amount: "500000", hasMemo: true, memo: "0x03", recipient: testRecipient},
+		{amount: testAmount("500000"), recipient: testAddress(testRecipient)},
+		{amount: testAmount("500000"), hasMemo: true, memo: "0x01", recipient: testAddress(testRecipient)},
+		{amount: testAmount("500000"), recipient: testAddress(testRecipient)},
+		{amount: testAmount("500000"), hasMemo: true, memo: "0x02", recipient: testAddress(testRecipient)},
+		{amount: testAmount("500000"), hasMemo: true, memo: "0x03", recipient: testAddress(testRecipient)},
 	}
 
 	got, ok := canonicalReceiptTransfers(transfers)

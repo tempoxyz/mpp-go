@@ -3,15 +3,16 @@ package tempo
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
-	"math/big"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/tempoparams"
 )
 
@@ -186,15 +187,15 @@ func NormalizeChargeRequest(params ChargeRequestParams) (ChargeRequest, error) {
 	if decimals == 0 {
 		decimals = DefaultDecimals
 	}
-	amount, err := parseUnitsString(params.Amount, decimals)
+	amount, err := parseDecimalAmount(params.Amount, decimals)
 	if err != nil {
 		return ChargeRequest{}, err
 	}
-	currency, err := normalizeAddress("currency", params.Currency)
+	currency, err := parseAddress("currency", params.Currency)
 	if err != nil {
 		return ChargeRequest{}, err
 	}
-	recipient, err := normalizeAddress("recipient", params.Recipient)
+	recipient, err := parseAddress("recipient", params.Recipient)
 	if err != nil {
 		return ChargeRequest{}, err
 	}
@@ -214,9 +215,9 @@ func NormalizeChargeRequest(params ChargeRequestParams) (ChargeRequest, error) {
 		return ChargeRequest{}, err
 	}
 	request := ChargeRequest{
-		Amount:      amount,
-		Currency:    currency,
-		Recipient:   recipient,
+		Amount:      amount.String(),
+		Currency:    currency.String(),
+		Recipient:   recipient.String(),
 		Description: params.Description,
 		ExternalID:  params.ExternalID,
 		MethodDetails: MethodDetails{
@@ -247,19 +248,22 @@ func ParseChargeRequest(input map[string]any) (ChargeRequest, error) {
 	if request.Amount == "" || request.Currency == "" || request.Recipient == "" {
 		return ChargeRequest{}, fmt.Errorf("tempo: charge request requires amount, currency, and recipient")
 	}
-	amount, err := parseBaseUnitAmount(request.Amount)
+	amount, err := parseAtomicAmount(request.Amount)
 	if err != nil {
 		return ChargeRequest{}, err
 	}
 	request.Amount = amount.String()
-	request.Currency, err = normalizeAddress("currency", request.Currency)
+	currency, err := parseAddress("currency", request.Currency)
 	if err != nil {
 		return ChargeRequest{}, err
 	}
-	request.Recipient, err = normalizeAddress("recipient", request.Recipient)
+	request.Currency = currency.String()
+	recipient, err := parseAddress("recipient", request.Recipient)
 	if err != nil {
 		return ChargeRequest{}, err
 	}
+	request.Recipient = recipient.String()
+	var splitAmounts []mpp.Amount
 	if raw, ok := input["methodDetails"].(map[string]any); ok {
 		if chainID, ok, err := asInt64(raw["chainId"]); err != nil {
 			return ChargeRequest{}, err
@@ -272,7 +276,7 @@ func ParseChargeRequest(input map[string]any) (ChargeRequest, error) {
 		if err != nil {
 			return ChargeRequest{}, err
 		}
-		request.MethodDetails.Splits, err = parseSplits(raw["splits"])
+		request.MethodDetails.Splits, splitAmounts, err = parseSplits(raw["splits"])
 		if err != nil {
 			return ChargeRequest{}, err
 		}
@@ -285,7 +289,7 @@ func ParseChargeRequest(input map[string]any) (ChargeRequest, error) {
 			return ChargeRequest{}, err
 		}
 	}
-	if err := validateCanonicalSplits(request.Amount, request.MethodDetails.Splits); err != nil {
+	if err := validateSplitAmounts(amount, splitAmounts); err != nil {
 		return ChargeRequest{}, err
 	}
 	return request, nil
@@ -432,54 +436,6 @@ func (r ChargeRequest) Map() map[string]any {
 	return request
 }
 
-func parseUnitsString(value string, decimals int) (string, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return "", fmt.Errorf("tempo: amount is required")
-	}
-	if decimals < 0 {
-		return "", fmt.Errorf("tempo: decimals must be non-negative")
-	}
-	if strings.HasPrefix(value, "-") {
-		return "", fmt.Errorf("tempo: amount must be non-negative")
-	}
-	intPart, fracPart := value, ""
-	if dot := strings.IndexByte(value, '.'); dot >= 0 {
-		intPart = value[:dot]
-		fracPart = value[dot+1:]
-	}
-	// A bare "." carries no digits on either side of the separator. Without
-	// this guard it normalizes to "0", which silently turns a charge into a
-	// zero-amount one that a proof credential can satisfy for free.
-	if intPart == "" && fracPart == "" {
-		return "", fmt.Errorf("tempo: invalid amount %q", value)
-	}
-	if intPart == "" {
-		intPart = "0"
-	}
-	for _, ch := range intPart + fracPart {
-		if ch < '0' || ch > '9' {
-			return "", fmt.Errorf("tempo: invalid amount %q", value)
-		}
-	}
-	if len(fracPart) > decimals {
-		for _, ch := range fracPart[decimals:] {
-			if ch != '0' {
-				return "", fmt.Errorf("tempo: amount %q with %d decimals produces fractional base units", value, decimals)
-			}
-		}
-		fracPart = fracPart[:decimals]
-	}
-	for len(fracPart) < decimals {
-		fracPart += "0"
-	}
-	combined := strings.TrimLeft(intPart+fracPart, "0")
-	if combined == "" {
-		return "0", nil
-	}
-	return combined, nil
-}
-
 // normalizeTransactionHash canonicalizes a transaction hash to 0x-prefixed
 // lowercase hex. Nodes resolve `0xH`, `H` and mixed-case spellings to the
 // same transaction, so the replay-protection key has to be derived from one
@@ -603,7 +559,7 @@ func validateSupportedModes(modes []ChargeMode) error {
 	return nil
 }
 
-func normalizeSplits(splits []SplitParams, decimals int, totalAmount string) ([]Split, error) {
+func normalizeSplits(splits []SplitParams, decimals int, total mpp.Amount) ([]Split, error) {
 	if len(splits) == 0 {
 		return nil, nil
 	}
@@ -611,12 +567,13 @@ func normalizeSplits(splits []SplitParams, decimals int, totalAmount string) ([]
 		return nil, fmt.Errorf("tempo: splits must contain at most 10 entries")
 	}
 	canonical := make([]Split, 0, len(splits))
+	amounts := make([]mpp.Amount, 0, len(splits))
 	for _, split := range splits {
-		amount, err := parseUnitsString(split.Amount, decimals)
+		amount, err := parseDecimalAmount(split.Amount, decimals)
 		if err != nil {
 			return nil, err
 		}
-		recipient, err := normalizeAddress("split recipient", split.Recipient)
+		recipient, err := parseAddress("split recipient", split.Recipient)
 		if err != nil {
 			return nil, err
 		}
@@ -624,17 +581,20 @@ func normalizeSplits(splits []SplitParams, decimals int, totalAmount string) ([]
 		if err != nil {
 			return nil, err
 		}
-		canonical = append(canonical, Split{Amount: amount, Recipient: recipient, Memo: memo})
+		canonical = append(canonical, Split{Amount: amount.String(), Recipient: recipient.String(), Memo: memo})
+		amounts = append(amounts, amount)
 	}
-	if err := validateCanonicalSplits(totalAmount, canonical); err != nil {
+	if err := validateSplitAmounts(total, amounts); err != nil {
 		return nil, err
 	}
 	return canonical, nil
 }
 
-func parseSplits(value any) ([]Split, error) {
+// parseSplits parses methodDetails.splits into canonical splits and their
+// parsed amounts, in the same order.
+func parseSplits(value any) ([]Split, []mpp.Amount, error) {
 	if value == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var rawSplits []map[string]any
 	switch typed := value.(type) {
@@ -643,60 +603,60 @@ func parseSplits(value any) ([]Split, error) {
 		for _, rawSplit := range typed {
 			splitMap, ok := rawSplit.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("tempo: split must be an object")
+				return nil, nil, fmt.Errorf("tempo: split must be an object")
 			}
 			rawSplits = append(rawSplits, splitMap)
 		}
 	case []map[string]any:
 		rawSplits = typed
 	default:
-		return nil, fmt.Errorf("tempo: splits must be an array")
+		return nil, nil, fmt.Errorf("tempo: splits must be an array")
 	}
 	if len(rawSplits) == 0 {
-		return nil, fmt.Errorf("tempo: splits must contain at least one entry")
+		return nil, nil, fmt.Errorf("tempo: splits must contain at least one entry")
 	}
 	if len(rawSplits) > 10 {
-		return nil, fmt.Errorf("tempo: splits must contain at most 10 entries")
+		return nil, nil, fmt.Errorf("tempo: splits must contain at most 10 entries")
 	}
 	splits := make([]Split, 0, len(rawSplits))
+	amounts := make([]mpp.Amount, 0, len(rawSplits))
 	for _, splitMap := range rawSplits {
-		// Canonicalize like the total amount in ParseChargeRequest: verifiers
-		// compare split amounts as decimal strings against decoded transfers.
-		amount, err := parseBaseUnitAmount(asString(splitMap["amount"]))
+		// Canonicalize like the total amount in ParseChargeRequest: the
+		// string form is the amount's base-10 digits.
+		amount, err := parseAtomicAmount(asString(splitMap["amount"]))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		recipient, err := normalizeAddress("split recipient", asString(splitMap["recipient"]))
+		recipient, err := parseAddress("split recipient", asString(splitMap["recipient"]))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		memo, err := normalizeMemo(asString(splitMap["memo"]))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		splits = append(splits, Split{Amount: amount.String(), Recipient: recipient, Memo: memo})
+		splits = append(splits, Split{Amount: amount.String(), Recipient: recipient.String(), Memo: memo})
+		amounts = append(amounts, amount)
 	}
-	return splits, nil
+	return splits, amounts, nil
 }
 
-func validateCanonicalSplits(totalAmount string, splits []Split) error {
+// validateSplitAmounts checks that every split amount is positive and that the
+// splits sum to less than total, which leaves the primary transfer a positive
+// remainder.
+func validateSplitAmounts(total mpp.Amount, splits []mpp.Amount) error {
 	if len(splits) == 0 {
 		return nil
 	}
-	total, err := parseBaseUnitAmount(totalAmount)
-	if err != nil {
-		return err
-	}
-	splitTotal := new(big.Int)
-	for _, split := range splits {
-		amount, err := parseBaseUnitAmount(split.Amount)
-		if err != nil {
-			return err
-		}
+	splitTotal := mpp.Amount{}
+	for _, amount := range splits {
 		if amount.Sign() <= 0 {
 			return fmt.Errorf("tempo: split amounts must be positive")
 		}
-		splitTotal.Add(splitTotal, amount)
+		var err error
+		if splitTotal, err = splitTotal.Add(amount); err != nil {
+			return err
+		}
 	}
 	if splitTotal.Cmp(total) >= 0 {
 		return fmt.Errorf("tempo: split total must be less than the total amount")
@@ -704,28 +664,49 @@ func validateCanonicalSplits(totalAmount string, splits []Split) error {
 	return nil
 }
 
-func parseBaseUnitAmount(value string) (*big.Int, error) {
+// parseAtomicAmount parses a wire amount of base units, ignoring surrounding
+// space, and reports a Tempo error.
+func parseAtomicAmount(value string) (mpp.Amount, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return nil, fmt.Errorf("tempo: amount is required")
+		return mpp.Amount{}, fmt.Errorf("tempo: amount is required")
 	}
-	for _, ch := range value {
-		if ch < '0' || ch > '9' {
-			return nil, fmt.Errorf("tempo: invalid amount %q", value)
-		}
+	amount, err := mpp.ParseAtomic(value)
+	if err != nil {
+		return mpp.Amount{}, fmt.Errorf("tempo: invalid amount %q", value)
 	}
-	parsed, ok := new(big.Int).SetString(value, 10)
-	if !ok {
-		return nil, fmt.Errorf("tempo: invalid amount %q", value)
-	}
-	return parsed, nil
+	return amount, nil
 }
 
-func normalizeAddress(field, value string) (string, error) {
-	if !common.IsHexAddress(value) {
-		return "", fmt.Errorf("tempo: %s must be a 20-byte hex address", field)
+// parseDecimalAmount parses a display-unit amount with the given decimals and
+// reports a Tempo error.
+func parseDecimalAmount(value string, decimals int) (mpp.Amount, error) {
+	value = strings.TrimSpace(value)
+	switch {
+	case value == "":
+		return mpp.Amount{}, fmt.Errorf("tempo: amount is required")
+	case decimals < 0:
+		return mpp.Amount{}, fmt.Errorf("tempo: decimals must be non-negative")
+	case strings.HasPrefix(value, "-"):
+		return mpp.Amount{}, fmt.Errorf("tempo: amount must be non-negative")
 	}
-	return common.HexToAddress(value).Hex(), nil
+	amount, err := mpp.ParseDecimal(value, decimals)
+	switch {
+	case errors.Is(err, mpp.ErrFractionalAmount):
+		return mpp.Amount{}, fmt.Errorf("tempo: amount %q with %d decimals produces fractional base units", value, decimals)
+	case err != nil:
+		return mpp.Amount{}, fmt.Errorf("tempo: invalid amount %q", value)
+	}
+	return amount, nil
+}
+
+// parseAddress parses an address field, naming the field in the error.
+func parseAddress(field, value string) (Address, error) {
+	address, err := ParseAddress(value)
+	if err != nil {
+		return Address{}, fmt.Errorf("tempo: %s must be a 20-byte hex address", field)
+	}
+	return address, nil
 }
 
 func normalizeMemo(value string) (string, error) {

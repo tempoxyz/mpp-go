@@ -419,7 +419,7 @@ func (m *Method) paysFromZone(challenge *mpp.Challenge, request tempo.ChargeRequ
 // paid: its server refuses any credential for it, so a payment on Tempo would
 // be lost.
 func (m *Method) paysFromZoneFrom(challenge *mpp.Challenge, request tempo.ChargeRequest, chainID int64, origin string, originKnown bool) (bool, error) {
-	if m.zone == nil || request.Amount == "0" || m.zone.parentChainID != chainID {
+	if m.zone == nil || request.IsZeroAmount() || m.zone.parentChainID != chainID {
 		return false, nil
 	}
 	if m.credentialType != "" && m.credentialType != tempo.CredentialTypeHash {
@@ -1042,7 +1042,7 @@ func (m *Method) createZoneCredential(ctx context.Context, rpc tempo.RPCClient, 
 		return nil, err
 	}
 
-	recipient := common.HexToAddress(request.Recipient)
+	recipient := expected.to
 	start, err := m.zoneSettlementStart(ctx, rpc, pending)
 	if err == nil {
 		var settlement zone.Settlement
@@ -1212,15 +1212,15 @@ type zoneWithdrawalRequest struct {
 // Zone: the challenge amount of its currency to its recipient, from the Zone
 // signer, bound to the challenge by its memo.
 func (m *Method) zoneWithdrawalRequest(challenge *mpp.Challenge, request tempo.ChargeRequest) (zoneWithdrawalRequest, error) {
-	amount, ok := new(big.Int).SetString(request.Amount, 10)
-	if !ok {
-		return zoneWithdrawalRequest{}, fmt.Errorf("tempo client: invalid amount %q", request.Amount)
+	terms, err := request.Terms()
+	if err != nil {
+		return zoneWithdrawalRequest{}, err
 	}
 	return zoneWithdrawalRequest{
 		sender: m.zone.signer.Address(),
-		token:  common.HexToAddress(request.Currency),
-		to:     common.HexToAddress(request.Recipient),
-		amount: amount,
+		token:  terms.Currency.Common(),
+		to:     terms.Recipient.Common(),
+		amount: terms.Amount.Atomic(),
 		memo:   common.HexToHash(tempo.EncodeAttribution(challenge.Realm, m.clientID, challenge.ID)),
 	}, nil
 }

@@ -193,7 +193,7 @@ func (m *Method) BuildChargeRequest(params mppserver.ChargeParams) (map[string]a
 	// transaction, as in mppx: zero-amount charges are paid with a proof,
 	// push-only charges are broadcast by the client, and a request carrying a
 	// credential is verified against its echoed expiry instead.
-	if feePayer && request.Amount != "0" && request.Allows(tempo.CredentialTypeTransaction) && !carriesPaymentCredential(params) {
+	if feePayer && !request.IsZeroAmount() && request.Allows(tempo.CredentialTypeTransaction) && !carriesPaymentCredential(params) {
 		if err := validateSponsoredChallengeExpiry(params.Expires, time.Now()); err != nil {
 			return nil, err
 		}

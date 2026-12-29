@@ -63,7 +63,7 @@ func (i *Intent) validateCredential(
 	// As in mppx, a zero-amount charge is paid only with a proof, sponsored
 	// or not; a sponsored charge accepts a push (hash) credential, which the
 	// client broadcast and paid fees for itself.
-	if request.Amount == "0" && payload.Type != tempo.CredentialTypeProof {
+	if request.IsZeroAmount() && payload.Type != tempo.CredentialTypeProof {
 		return nil, mpp.ErrInvalidPayload("zero-amount challenges require a proof credential")
 	}
 	if !request.Allows(payload.Type) {
@@ -278,11 +278,12 @@ func (i *Intent) validateZone(
 		calls = []any{map[string]any{"to": to, "input": transaction["input"]}}
 	}
 	withdrawal, ok := zone.FindWithdrawal(calls, portal, senderTag)
-	if !ok ||
+	terms, termsErr := request.Terms()
+	if !ok || termsErr != nil ||
 		withdrawal.GasLimit != 0 ||
-		!strings.EqualFold(withdrawal.To.Hex(), request.Recipient) ||
-		!strings.EqualFold(withdrawal.Token.Hex(), request.Currency) ||
-		withdrawal.Amount.String() != request.Amount {
+		withdrawal.To != terms.Recipient.Common() ||
+		withdrawal.Token != terms.Currency.Common() ||
+		withdrawal.Amount == nil || withdrawal.Amount.Cmp(terms.Amount.Atomic()) != 0 {
 		return mpp.ErrVerificationFailed("zone withdrawal not found")
 	}
 	memo := hexutil.Encode(withdrawal.Memo[:])
@@ -339,7 +340,7 @@ func (i *Intent) validateProof(
 ) error {
 	request := validated.request
 	source := validated.source
-	if request.Amount != "0" {
+	if !request.IsZeroAmount() {
 		return mpp.ErrInvalidPayload("proof credentials are only valid for zero-amount challenges")
 	}
 	// Replays are answered before the signature is verified, as the
