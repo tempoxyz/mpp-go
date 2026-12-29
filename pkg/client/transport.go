@@ -24,6 +24,7 @@ import (
 
 	"github.com/tempoxyz/mpp-go/pkg/internal/bodydigest"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentlifecycle"
 	"github.com/tempoxyz/mpp-go/pkg/internal/tempoproof"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
@@ -59,6 +60,11 @@ type credentialKey struct {
 	id     string
 	method methodKey
 	echo   string
+}
+
+// String returns the key as the lifecycle keys a Challenge.
+func (k credentialKey) String() string {
+	return k.id + "\x00" + k.method.name + "\x00" + k.method.intent + "\x00" + k.echo
 }
 
 func newCredentialKey(echo mpp.ChallengeEcho) credentialKey {
@@ -213,19 +219,20 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	req, final := withFinalPayments(req)
 	baseRequest, preferences := t.prepareRequest(req)
 	request := baseRequest
-	// sentCredential identifies the Challenge sentCred answers: the
-	// Credential the last request carried, which is the only one a later
-	// round may send again (after payment-expired, a paid HEAD request or a
-	// push Credential), as in mppx's client Fetch.
-	var sentCredential credentialKey
+	// sentCred is the Credential the last request carried, and sentChallenge
+	// the Challenge it answers: the only Credential a later round may send
+	// again (after payment-expired, a paid HEAD request or a push Credential),
+	// as in mppx's client Fetch. The lifecycle decides whether it may go
+	// again; these hold what goes.
 	var sentMethod Method
 	// sentHeader and sentAuthorization are the field and value that carried the
 	// Credential the Transport sent last, to send it again as it was.
 	var sentHeader, sentAuthorization string
-	// unknown is set once payment-outcome-unknown answers a Credential the
-	// Transport sent: the payment may still settle, so for the rest of the
-	// request only that Credential may be sent again, and a request that stops
-	// without a settled payment returns this error, as mppx reports it.
+	// unknown is the error for payment-outcome-unknown answering a Credential
+	// the Transport sent: the payment may still settle, so for the rest of the
+	// request only that Credential may be sent again (the lifecycle's Unknown),
+	// and a request that stops without a settled payment returns this error,
+	// as mppx reports it.
 	var unknown *PaymentOutcomeUnknownError
 	// digest is the request body's digest, read once for every offer of
 	// every round that binds one.
@@ -236,7 +243,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	// Payment-Authorization that the client cannot parse (callerUnreadable)
 	// may name a payment already made, so the client does not pay again for
 	// it.
-	sent, callerUnreadable, sentChallenge, sentCred := callerCredential(baseRequest.Header)
+	callerSent, callerUnreadable, sentChallenge, sentCred := callerCredential(baseRequest.Header)
 	// Only a Credential the caller set, readable or in a credential field,
 	// is refused over plain HTTP: a Payment-shaped value in another header
 	// that does not parse is metadata, not a Credential.
@@ -246,10 +253,13 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			return nil, err
 		}
 	}
-	callerPaid, callerCred := sent, sentCred
+	options := paymentlifecycle.Options{Attached: callerSent, MaxRounds: t.maxRetries}
 	if sentChallenge != nil && sentCred != nil {
-		sentCredential = newCredentialKey(sentCred.Challenge)
+		options.AttachedKey = newCredentialKey(sentCred.Challenge).String()
 	}
+	// The lifecycle decides whether this request may create a new Credential,
+	// send the last one again, or stop.
+	lifecycle := paymentlifecycle.New(options)
 	// A 402 returned after this Transport sent its own Credential is the
 	// answer to that Credential. A Transport this one is nested in (through
 	// a wrapper that changes the request's target, which enclosedBy does not
@@ -258,12 +268,12 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	// caller (or to an outer Transport), which handles its own answer, so its
 	// 402 is not marked.
 	defer func() {
-		if err == nil && sent && !callerPaid && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
+		if sent := lifecycle.State().Sent; err == nil && sent != nil && !sent.Attached && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
 			final.mark(resp)
 		}
 	}()
 
-	for retries := 0; ; retries++ {
+	for {
 		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, enclosingTarget(request)))
 		resp, err = t.inner.RoundTrip(marked)
 		if resp != nil && resp.Request != nil {
@@ -277,8 +287,10 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				resp.Request = withoutEnclosingMark(resp.Request)
 			}
 		}
+		state := lifecycle.State()
 		if err != nil {
-			if sent {
+			_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventFailed})
+			if state.Sent != nil {
 				// The server may have settled the payment before the
 				// connection failed: retrying could pay twice.
 				return nil, recordPaymentUnknown(req, &PaymentOutcomeUnknownError{
@@ -291,7 +303,8 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusPaymentRequired {
-			if unknown != nil && resp.StatusCode >= http.StatusMultipleChoices {
+			_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventAnswer, Receipt: resp.Header.Get(mpp.HeaderPaymentReceipt) != ""})
+			if state.Unknown && resp.StatusCode >= http.StatusMultipleChoices {
 				if _, receiptErr := mpp.ReceiptFromResponse(resp); receiptErr != nil {
 					// A redirect or error answering the Credential sent again doesn't
 					// say that its payment failed, unless a Receipt says that
@@ -302,83 +315,137 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			}
 			return resp, nil
 		}
+		// answer ends the request with the 402 as the server's final answer.
+		answer := func() (*http.Response, error) {
+			_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventAnswer})
+			return resp, nil
+		}
 		if final.marked(resp) {
 			// A Transport nested inside this one already sent a Credential
 			// for this request, and this 402 answers it: paying a new
 			// Challenge could pay twice.
-			return resp, nil
+			return answer()
 		}
 
 		problem := responseProblem(resp)
-		if problem != nil && problem.Type == mpp.ErrorTypePaymentOutcomeUnknown {
-			if !sent {
-				return resp, nil
-			}
-			// Preserve the sent credential for explicit reconciliation without
-			// authorizing a different payment from any accompanying offers.
-			outcome := &PaymentOutcomeUnknownError{
-				Challenge: sentChallenge, Credential: sentCred,
-				Err: problem, TransactionHash: pushedTransactionHash(sentCred),
-			}
-			// As mppx does, the Credential the Transport sent goes again,
-			// unchanged and without asking any hook: it settles the same
-			// payment. A Credential the caller set, and a push Credential,
-			// whose payment is already on chain, are left to reconcile.
-			if callerPaid || sentCred == nil || isPushCredential(sentCred) || retries >= t.maxRetries {
-				closeUnread(resp)
-				return nil, recordPaymentUnknown(req, outcome)
-			}
-			unknown = outcome
-			retry, cloneErr := t.cloneRequest(baseRequest)
-			closeUnread(resp)
-			if cloneErr != nil {
-				return nil, recordPaymentUnknown(req, unknown)
-			}
-			setPaymentCredential(retry.Header, sentHeader, sentAuthorization)
-			request = retry
-			continue
+		var problemType mpp.ErrorType
+		if problem != nil {
+			problemType = problem.Type
 		}
-		if unknown != nil {
-			// Any other 402 doesn't say that the payment whose outcome was
-			// unknown failed either: only its Credential may be sent again,
-			// when the Challenge it answers is offered again, as in mppx. An
-			// OnChallenge hook can answer another one than was selected.
-			resend := retries < t.maxRetries &&
-				(problem == nil || (problem.Type != mpp.ErrorTypeInvalidChallenge && problem.Type != mpp.ErrorTypeInvalidPayload)) &&
-				t.offersChallenge(resp.Header, newCredentialKey(sentCred.Challenge))
-			var retry *http.Request
-			if resend {
-				retry, err = t.cloneRequest(baseRequest)
-				resend = err == nil
-			}
-			closeUnread(resp)
-			if !resend {
-				return nil, recordPaymentUnknown(req, unknown.withLaterAnswer(resp, problem))
-			}
-			setPaymentCredential(retry.Header, sentHeader, sentAuthorization)
-			request = retry
-			continue
+		if problemType == mpp.ErrorTypePaymentOutcomeUnknown && state.Sent == nil {
+			return answer()
 		}
-
 		// An expired caller or Stripe credential may already have settled: the
 		// Transport cannot tell whether the server checked expiry before it
 		// charged (this SDK's server does; another server may answer
 		// payment-expired after a slow charge settled). Let the caller
 		// reconcile it instead of automatically authorizing a replacement, as
 		// mppx's fetch client does for any Credential it sent.
-		if (callerPaid || (sent && sentChallenge != nil && sentChallenge.Method == "stripe")) && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired {
-			return resp, nil
+		stripeSent := state.Sent != nil && sentChallenge != nil && sentChallenge.Method == "stripe"
+		if !state.Unknown && problemType == mpp.ErrorTypePaymentExpired && (state.Attached() || stripeSent) {
+			return answer()
 		}
 
-		// pushedByTransport reports whether the last request carried a push
-		// credential the Transport sent (a hash credential's transfer or a
-		// zone credential's withdrawal, already on chain). A 402 offering a
-		// new Challenge to it is reported with the transaction hash below,
-		// even on the last round the retry limit allows.
-		pushedByTransport := sent && !callerPaid && sentCred != nil && isPushCredential(sentCred)
-		atRetryLimit := retries >= t.maxRetries
-		if atRetryLimit && !pushedByTransport {
-			return resp, nil
+		// pushed reports whether the last request carried a push credential (a
+		// hash credential's transfer or a zone credential's withdrawal,
+		// already on chain) or one the client cannot parse: its payment may
+		// have settled, so no new Challenge is paid. pushedByTransport reports
+		// that the Transport sent the push credential: a 402 offering a new
+		// Challenge to it is reported with the transaction hash below, even on
+		// the last round the retry limit allows.
+		pushed := state.Sent != nil && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
+		pushedByTransport := state.Sent != nil && !state.Attached() && sentCred != nil && isPushCredential(sentCred)
+		// A response to HEAD carries no body, so a 402 to a paid HEAD retry
+		// cannot say whether the Credential was rejected or already settled
+		// (invalid-challenge): it may be a replay, so no new Challenge is paid.
+		// Only a Credential that was sent counts: a Payment-shaped value in
+		// another header is metadata. A push Credential is handled above.
+		unknownHead := state.Sent != nil && sentCred != nil && !pushed && problem == nil && baseRequest.Method == http.MethodHead
+		// The lifecycle reads the answer. It ends the request after the last
+		// round, after invalid-challenge answering a sent Credential (possibly
+		// a replay) and after payment-outcome-unknown answering a Credential
+		// the Transport cannot send again. payment-expired answering a
+		// Credential the Transport sent, payment-outcome-unknown answering one
+		// it can send again, a push Credential and a paid HEAD request, whose
+		// payment may have settled, leave it resend-only: only that Credential
+		// may go again, since paying a new Challenge could pay twice.
+		next, err := t.advance(lifecycle, resp, paymentlifecycle.Event{
+			Type:       paymentlifecycle.EventChallenge,
+			Problem:    problemType,
+			Broadcast:  pushed && problemType == mpp.ErrorTypePaymentOutcomeUnknown,
+			ResendOnly: pushed || unknownHead,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if next.Status == paymentlifecycle.StatusDone {
+			if problemType == mpp.ErrorTypePaymentOutcomeUnknown {
+				// Preserve the sent credential for explicit reconciliation without
+				// authorizing a different payment from any accompanying offers.
+				// A Credential the caller set, and a push Credential, whose
+				// payment is already on chain, are left to reconcile.
+				closeUnread(resp)
+				return nil, recordPaymentUnknown(req, &PaymentOutcomeUnknownError{
+					Challenge: sentChallenge, Credential: sentCred,
+					Err: problem, TransactionHash: pushedTransactionHash(sentCred),
+				})
+			}
+			if state.Unknown {
+				closeUnread(resp)
+				return nil, recordPaymentUnknown(req, unknown.withLaterAnswer(resp, problem))
+			}
+			// The offers of an invalid-challenge answer are still ranked and
+			// checked, so an OrderChallenges or origin error is reported
+			// rather than the 402; no Credential is created or sent for it.
+			if !pushedByTransport && next.Reason != paymentlifecycle.ReasonInvalidChallenge {
+				return resp, nil
+			}
+		}
+		if next.Unknown && next.Status == paymentlifecycle.StatusChallenged {
+			// As mppx does, the Credential the Transport sent goes again,
+			// unchanged and without asking any hook: it settles the same
+			// payment. payment-outcome-unknown offers no Challenge, so it goes
+			// without one; any other 402 doesn't say that the payment whose
+			// outcome was unknown failed either, so the Credential goes again
+			// only when the Challenge it answers is offered again, as in mppx.
+			// An OnChallenge hook can answer another one than was selected.
+			later := problemType != mpp.ErrorTypePaymentOutcomeUnknown
+			if !later {
+				unknown = &PaymentOutcomeUnknownError{
+					Challenge: sentChallenge, Credential: sentCred,
+					Err: problem, TransactionHash: pushedTransactionHash(sentCred),
+				}
+			}
+			key := next.SentKey()
+			if later && (problemType == mpp.ErrorTypeInvalidPayload || !t.offersChallenge(resp.Header, newCredentialKey(sentCred.Challenge).String())) {
+				key = ""
+			}
+			selection, err := t.advance(lifecycle, resp, paymentlifecycle.Event{Type: paymentlifecycle.EventSelect, Key: key})
+			if err != nil {
+				return nil, err
+			}
+			var retry *http.Request
+			resend := selection.Status == paymentlifecycle.StatusSelected
+			if resend {
+				var cloneErr error
+				retry, cloneErr = t.cloneRequest(baseRequest)
+				if resend = cloneErr == nil; !resend {
+					_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventFailed})
+				}
+			}
+			closeUnread(resp)
+			if !resend {
+				if later {
+					return nil, recordPaymentUnknown(req, unknown.withLaterAnswer(resp, problem))
+				}
+				return nil, recordPaymentUnknown(req, unknown)
+			}
+			if _, err := lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventSend, Resent: true}); err != nil {
+				return nil, err
+			}
+			setPaymentCredential(retry.Header, sentHeader, sentAuthorization)
+			request = retry
+			continue
 		}
 
 		challenges, errs := t.parseChallenges(resp.Header)
@@ -386,7 +453,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		var reconcile Method
 		if pushedByTransport {
 			reconcile = sentMethod
-		} else if callerPaid && sentCred != nil && isPushCredential(sentCred) {
+		} else if state.Attached() && sentCred != nil && isPushCredential(sentCred) {
 			// A caller-supplied push has no recorded payer. Only restore
 			// its exact offer when the origin validator is unambiguous.
 			methods := t.methods[methodKey{name: sentCred.Challenge.Method, intent: sentCred.Challenge.Intent}]
@@ -394,7 +461,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				reconcile = methods[0]
 			}
 		}
-		candidates, excluded, reoffered := t.rankChallenges(challenges, preferences, time.Now().UTC(), reconcile, sentCredential)
+		candidates, excluded, reoffered := t.rankChallenges(challenges, preferences, time.Now().UTC(), reconcile, next.SentKey())
 		if len(candidates) > 0 && t.orderChallenges != nil {
 			candidates, err = t.orderCandidates(baseRequest.Context(), candidates)
 			if err != nil && pushedByTransport {
@@ -413,7 +480,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			// A 402 answering a paid retry without a payable challenge (such
 			// as a rejected credential) is the server's final answer. A 402
 			// to the unpaid request is an error, as in mppx.
-			if sent {
+			if state.Sent != nil {
 				return resp, nil
 			}
 			drainAndClose(resp.Body)
@@ -423,26 +490,10 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			}
 			return nil, missing
 		}
-		invalidPayload := problem != nil && problem.Type == mpp.ErrorTypeInvalidPayload
+		invalidPayload := problemType == mpp.ErrorTypeInvalidPayload
 		// payable reports whether this round may pay a new Challenge: not
-		// after an invalid-challenge answer to a sent Credential (possibly a
-		// replay), a sent push Credential or an unreadable caller Credential,
-		// whose 402 is returned below.
-		replayed := sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge
-		// A response to HEAD carries no body, so a 402 to a paid HEAD retry
-		// cannot say whether the Credential was rejected or already settled
-		// (invalid-challenge): it may be a replay, so no new Challenge is paid.
-		// Only a Credential that was sent counts: a Payment-shaped value in
-		// another header is metadata. A push Credential is handled below.
-		pushed := sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable)
-		unknownHead := sent && sentCred != nil && !pushed && problem == nil && baseRequest.Method == http.MethodHead
-		// payment-expired answering a sent Credential does not say whether it
-		// settled: servers check expiry before the payment, so a request that
-		// was paid and is sent again after the Challenge expires gets the same
-		// answer. Only that same Credential may be sent again: paying a new
-		// Challenge could pay twice, so its 402 is returned below.
-		expired := sent && sentCred != nil && !pushed && problem != nil && problem.Type == mpp.ErrorTypePaymentExpired
-		payable := !replayed && !unknownHead && !pushed && !expired
+		// when the lifecycle is resend-only or done (see above).
+		payable := next.Status == paymentlifecycle.StatusChallenged && !next.ResendOnly
 		if t.requireHTTPS && payable {
 			// Refused before any offer is approved (WithAuthorize,
 			// WithMaxPayment) or any Credential is created, so nothing is
@@ -506,46 +557,57 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			return nil, &ChallengesRejectedError{Rejections: rejected}
 		}
 
-		if sent && problem != nil && problem.Type == mpp.ErrorTypeInvalidChallenge {
-			// invalid-challenge answering a sent credential can mean it was
-			// already settled (a replay): paying the fresh Challenge would pay
-			// twice, so the 402 is final.
-			return resp, nil
-		}
 		key := newCredentialKey(selected.challenge.ToEcho())
-		if (unknownHead || expired) && key != sentCredential {
-			// Only resending the same Credential is safe here; see unknownHead
-			// and expired.
-			return resp, nil
-		}
-		// When this round may not pay (see unknownHead, expired and pushed),
-		// the Challenge the last request answered, offered again, gets the
-		// same Credential. Otherwise, as in mppx, every round gets a new
-		// Credential, even for that same Challenge: a 402 such as
-		// verification-failed rejected the Credential, so sending it again
-		// would only get the same answer (a Stripe charge's resent
-		// Credential is answered as already processed). An invalid-payload
-		// problem rejects the Credential itself, so it is never sent again.
+		var selection paymentlifecycle.State
+		// cred is the Credential sent again, when the round only resends.
 		var cred *mpp.Credential
-		if !payable && sent && sentCred != nil && key == sentCredential && !invalidPayload {
-			cred = sentCred
-		}
-		if cred == nil && sent && ((sentCred != nil && isPushCredential(sentCred)) || callerUnreadable) {
-			// A push credential's payment (a hash credential's transfer or a
-			// zone credential's withdrawal) is already on chain: resending it
-			// is safe, but paying a new challenge would pay twice. When the
-			// Transport sent it, it returns the transaction hash to reconcile,
-			// as mppx does. A credential the caller set, or one the client
-			// cannot parse, is the caller's to reconcile: the 402 is returned.
-			if pushedByTransport {
-				return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
+		switch {
+		case next.Status == paymentlifecycle.StatusDone:
+			// The retry limit, or invalid-challenge, ended the request, but
+			// the Credential it answers is a push payment the Transport sent:
+			// the 402 is final only when it offers that same Challenge again
+			// (and doesn't reject its payload); any other offer is answered
+			// with the transaction hash to reconcile.
+			if next.Reason == paymentlifecycle.ReasonInvalidChallenge || (key.String() == next.SentKey() && !invalidPayload) {
+				return resp, nil
 			}
-			return resp, nil
-		}
-		if atRetryLimit {
-			// The same Challenge is offered again, but the retry limit
-			// allows no more rounds.
-			return resp, nil
+			return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
+		case next.ResendOnly:
+			// When this round may not pay (see above), the Challenge the last
+			// request answered, offered again, gets the same Credential.
+			// Otherwise, as in mppx, every round gets a new Credential, even
+			// for that same Challenge: a 402 such as verification-failed
+			// rejected the Credential, so sending it again would only get the
+			// same answer (a Stripe charge's resent Credential is answered as
+			// already processed). An invalid-payload problem rejects the
+			// Credential itself, so it is never sent again.
+			resendKey := key.String()
+			if invalidPayload {
+				resendKey = ""
+			}
+			selection, err = t.advance(lifecycle, resp, paymentlifecycle.Event{Type: paymentlifecycle.EventSelect, Key: resendKey})
+			if err != nil {
+				return nil, err
+			}
+			if selection.Status != paymentlifecycle.StatusSelected {
+				// Only resending the same Credential is safe here. A push
+				// credential's payment (a hash credential's transfer or a zone
+				// credential's withdrawal) is already on chain: when the
+				// Transport sent it, it returns the transaction hash to
+				// reconcile, as mppx does. A credential the caller set, or one
+				// the client cannot parse, is the caller's to reconcile: the
+				// 402 is returned.
+				if pushedByTransport {
+					return nil, pushedPaymentUnknown(req, resp, sentChallenge, sentCred, problem)
+				}
+				return resp, nil
+			}
+			cred = sentCred
+		default:
+			selection, err = t.advance(lifecycle, resp, paymentlifecycle.Event{Type: paymentlifecycle.EventSelect, Key: key.String()})
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// Prepare the retry before paying for it. A credential created for a
@@ -553,6 +615,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		// the server.
 		retry, err := t.cloneRequest(baseRequest)
 		if err != nil {
+			_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventFailed})
 			drainAndClose(resp.Body)
 			// The inner RoundTripper already received, and closed, the
 			// request body: closing it again here would double-close it.
@@ -561,16 +624,17 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 
 		created := cred == nil
 		if created {
-			cred, err = t.createCredential(baseRequest.Context(), selected, challengeOrigin(request.URL), authorize)
+			cred, err = t.createCredentialFor(baseRequest.Context(), lifecycle, selection, selected, challengeOrigin(request.URL), authorize)
 			if err != nil {
 				if retry.Body != nil {
 					_ = retry.Body.Close()
 				}
-				var unknown *PaymentOutcomeUnknownError
-				if errors.As(err, &unknown) {
+				var outcome *PaymentOutcomeUnknownError
+				if errors.As(err, &outcome) {
+					_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventFailed})
 					if state := paymentStateFrom(req.Context()); state != nil {
 						state.mu.Lock()
-						state.unknown = unknown
+						state.unknown = outcome
 						state.mu.Unlock()
 					}
 					// A stalled 402 body must not delay reconciliation after broadcast.
@@ -581,8 +645,10 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				// before any credential was created: nothing was paid, so
 				// the 402 is the answer, returned with its body unread.
 				if hookDeclined(err) {
+					_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventDecline})
 					return resp, nil
 				}
+				_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventFailed})
 				drainAndClose(resp.Body)
 				return nil, err
 			}
@@ -598,6 +664,17 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 
 		authorization, err := mpp.FormatCredential(cred)
 		if err != nil {
+			_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventFailed})
+			if retry.Body != nil {
+				_ = retry.Body.Close()
+			}
+			return nil, err
+		}
+		send := paymentlifecycle.Event{Type: paymentlifecycle.EventSend, Resent: !created}
+		if created {
+			send.Key = key.String()
+		}
+		if _, err := lifecycle.Dispatch(send); err != nil {
 			if retry.Body != nil {
 				_ = retry.Body.Close()
 			}
@@ -606,12 +683,22 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		sentHeader, sentAuthorization = selected.challenge.CredentialHeader(), authorization
 		setPaymentCredential(retry.Header, sentHeader, sentAuthorization)
 		request = retry
-		sentCredential = key
 		sentMethod = selected.method
-		sent, sentChallenge, sentCred = true, selected.challenge, cred
-		// Only the caller's own credential is left for the caller to reconcile.
-		callerPaid = callerCred != nil && cred == callerCred
+		sentChallenge, sentCred = selected.challenge, cred
 	}
+}
+
+// advance feeds event to the lifecycle and returns the state it leads to. An
+// event the lifecycle does not allow is a bug in the flow: resp is closed
+// unread and the error returned, so nothing is paid on a state the flow
+// misread.
+func (t *Transport) advance(lifecycle *paymentlifecycle.Lifecycle, resp *http.Response, event paymentlifecycle.Event) (paymentlifecycle.State, error) {
+	state, err := lifecycle.Dispatch(event)
+	if err != nil {
+		closeUnread(resp)
+		return state, err
+	}
+	return state, nil
 }
 
 // PaymentOutcomeUnknownError is returned by Transport.RoundTrip, and so by
@@ -983,6 +1070,22 @@ func closeRequestBody(req *http.Request) {
 // OnChallenge hook's own Credential is sent, since that Credential did not
 // come from the method that would resume the payment.
 func (t *Transport) createCredential(ctx context.Context, selected challengeCandidate, origin string, authorize func(context.Context, *big.Int) error) (*mpp.Credential, error) {
+	// A selection of its own: one 402 answered by one new Credential.
+	lifecycle := paymentlifecycle.New(paymentlifecycle.Options{MaxRounds: max(t.maxRetries, 1)})
+	if _, err := lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventChallenge}); err != nil {
+		return nil, err
+	}
+	selection, err := lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventSelect, Key: newCredentialKey(selected.challenge.ToEcho()).String()})
+	if err != nil {
+		return nil, err
+	}
+	return t.createCredentialFor(ctx, lifecycle, selection, selected, origin, authorize)
+}
+
+// createCredentialFor is createCredential for the Challenge the lifecycle's
+// selected state selected: the method's CreateCredential runs only through the
+// lifecycle's create transition (see paymentlifecycle.Lifecycle.CreateCredential).
+func (t *Transport) createCredentialFor(ctx context.Context, lifecycle *paymentlifecycle.Lifecycle, selection paymentlifecycle.State, selected challengeCandidate, origin string, authorize func(context.Context, *big.Int) error) (*mpp.Credential, error) {
 	// create runs the method at most once: a method may broadcast a payment on
 	// every call, so a hook that calls createCredential and then returns
 	// (nil, nil), or calls it twice, must not pay twice.
@@ -1010,8 +1113,10 @@ func (t *Transport) createCredential(ctx context.Context, selected challengeCand
 		// again under a new one.
 		ctx = paymentctx.WithOrigin(ctx, origin)
 		ctx = paymentctx.WithAuthorize(ctx, authorize)
-		createdVal, createdErr = paymentctx.RetryPending(ctx, max(t.maxRetries, 1), func() (*mpp.Credential, error) {
-			return selected.method.CreateCredential(ctx, selected.challenge)
+		createdVal, createdErr = lifecycle.CreateCredential(selection, func(create paymentlifecycle.Create) (*mpp.Credential, error) {
+			return paymentctx.RetryPending(ctx, max(t.maxRetries, 1), func() (*mpp.Credential, error) {
+				return create(ctx, selected.method, selected.challenge)
+			})
 		})
 		if createdErr != nil {
 			createdVal = nil
@@ -1202,11 +1307,11 @@ type peekedBody struct {
 // Only report a reason when no candidate survived selection. An ordering hook
 // that later removes a valid offer must not turn that into an expiry error.
 func (t *Transport) challengeCandidates(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time) (candidates []challengeCandidate, excluded error) {
-	ranked, reason, _ := t.rankChallenges(challenges, preferences, now, nil, credentialKey{})
+	ranked, reason, _ := t.rankChallenges(challenges, preferences, now, nil, "")
 	return ranked, reason
 }
 
-func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time, reconcile Method, paid credentialKey) (candidates []challengeCandidate, excluded error, reoffered bool) {
+func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []paymentPreference, now time.Time, reconcile Method, paid string) (candidates []challengeCandidate, excluded error, reoffered bool) {
 	candidates = make([]challengeCandidate, 0, len(challenges))
 	for i := range challenges {
 		ch := &challenges[i]
@@ -1232,7 +1337,7 @@ func (t *Transport) rankChallenges(challenges []mpp.Challenge, preferences []pay
 		// exposing matcher-rejected offers to the ordering hook.
 		if reconcile != nil && ch.Method == reconcile.Name() && ch.Intent == reconcile.Intent() && !ch.LegacyUnicodeEscape() {
 			reoffered = true
-			if newCredentialKey(ch.ToEcho()) == paid {
+			if newCredentialKey(ch.ToEcho()).String() == paid {
 				candidates = append(candidates, challengeCandidate{challenge: ch, method: reconcile, quality: preference.Quality})
 				continue
 			}
@@ -1680,10 +1785,10 @@ func closeUnread(resp *http.Response) {
 
 // offersChallenge reports whether a 402's headers offer the Challenge key
 // identifies.
-func (t *Transport) offersChallenge(header http.Header, key credentialKey) bool {
+func (t *Transport) offersChallenge(header http.Header, key string) bool {
 	challenges, _ := t.parseChallenges(header)
 	for i := range challenges {
-		if newCredentialKey(challenges[i].ToEcho()) == key {
+		if newCredentialKey(challenges[i].ToEcho()).String() == key {
 			return true
 		}
 	}

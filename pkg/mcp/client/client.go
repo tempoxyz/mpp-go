@@ -21,6 +21,7 @@ import (
 
 	mppclient "github.com/tempoxyz/mpp-go/pkg/client"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
+	"github.com/tempoxyz/mpp-go/pkg/internal/paymentlifecycle"
 	"github.com/tempoxyz/mpp-go/pkg/internal/tempoproof"
 	"github.com/tempoxyz/mpp-go/pkg/mcp/internal/payment"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -201,15 +202,19 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		config := w.config.Load()
 		// last is the Credential the last call carried, by the caller or by
-		// this middleware, and lastKey the Challenge it answers. As in
-		// mppx's MCP client and the HTTP Transport, last is sent again only
-		// when the call may not pay again (a push Credential was sent, or
-		// payment-expired answered it) and the answer offers that same
-		// Challenge; any other payment-required answer gets a new
-		// Credential, even for that same Challenge. After an invalid-payload
-		// problem the rejected Credential is never sent again.
+		// this middleware, and the lifecycle's Sent key the Challenge it
+		// answers. As in mppx's MCP client and the HTTP Transport, last is sent
+		// again only when the call may not pay again (a push Credential was
+		// sent, or payment-expired answered it) and the answer offers that same
+		// Challenge; any other payment-required answer gets a new Credential,
+		// even for that same Challenge. After an invalid-payload problem the
+		// rejected Credential is never sent again. The lifecycle decides
+		// whether the call may create a new Credential, send last again or stop:
+		// it counts the rounds, and remembers the unknown outcome of a
+		// Credential this middleware sent (payment-outcome-unknown), after which
+		// only that Credential may be sent again, and a call that ends without a
+		// settled payment returns a ReconciliationError.
 		var last *mpp.Credential
-		var lastKey credentialKey
 		var lastMethod mppclient.Method
 		// sentPush is the last push credential (a Tempo hash or zone
 		// credential, whose payment is already on chain) submitted for this
@@ -217,14 +222,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		// Transport, the call may then only resend it, never pay a new
 		// Challenge, which would pay twice.
 		var sentPush *mpp.Credential
-		// attached reports whether last is the caller's Credential, which this
-		// middleware never sends again after payment-outcome-unknown.
-		attached := false
-		// unknown is set once payment-outcome-unknown answers a Credential
-		// this middleware sent: the payment may still settle, so for the rest
-		// of the call only that Credential may be sent again, and a call that
-		// ends without a settled payment returns a ReconciliationError.
-		unknown := false
+		options := paymentlifecycle.Options{MaxRounds: maxPaymentAttempts}
 		authorization, parseErr := payment.Authorization(params.Meta)
 		if parseErr != nil {
 			return nil, parseErr
@@ -238,8 +236,8 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if keyErr != nil {
 				return nil, keyErr
 			}
-			last, lastKey = credential, key
-			attached = true
+			last = credential
+			options.Attached, options.AttachedKey = true, key.String()
 			if isPushCredential(credential) {
 				sentPush = credential
 				// As in HTTP, allow an exact resend through a single
@@ -255,19 +253,38 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 			}
 		}
+		lifecycle := paymentlifecycle.New(options)
+		// resend sends last again: the lifecycle selects the Challenge it
+		// pays and then sends it, so a Credential is sent again only when it
+		// may be.
+		resend := func(key string) (sent bool, result mcp.Result, err error) {
+			selection, derr := lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventSelect, Key: key})
+			if derr != nil || selection.Status != paymentlifecycle.StatusSelected {
+				return false, nil, nil
+			}
+			if _, derr := lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventSend, Resent: true}); derr != nil {
+				return false, nil, nil
+			}
+			result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: withCredential(params, last)})
+			return true, result, err
+		}
 		result, err := next(ctx, method, req)
-		for attempt := 0; ; attempt++ {
+		for {
+			state := lifecycle.State()
 			// A ReconciliationError from a payment layer nearer the
 			// transport is final: it still carries the server's answer
 			// for diagnostics, but that answer must not start another
 			// payment round here, which could pay twice.
 			var reconciliation *ReconciliationError
 			if errors.As(err, &reconciliation) {
+				_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventAnswer})
 				return result, err
 			}
-			if last != nil && answerProblemType(result, err) == string(mpp.ErrorTypePaymentOutcomeUnknown) {
+			problemType := mpp.ErrorType(answerProblemType(result, err))
+			if state.Sent != nil && problemType == mpp.ErrorTypePaymentOutcomeUnknown {
 				if err == nil && hasReceipt(result) {
 					// A result with a Receipt settled the payment.
+					_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventAnswer, Receipt: true})
 					return result, nil
 				}
 				// payment-outcome-unknown answering a sent Credential means it
@@ -279,10 +296,19 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				// to reconcile. It is checked before the answer is read as
 				// payment-required, which needs a Challenge: this SDK's server
 				// sends it with none.
-				if !attached && sentPush == nil && attempt < maxPaymentAttempts {
-					unknown = true
-					result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: withCredential(params, last)})
-					continue
+				decided, derr := lifecycle.Dispatch(paymentlifecycle.Event{
+					Type:      paymentlifecycle.EventChallenge,
+					Problem:   problemType,
+					Broadcast: sentPush != nil,
+				})
+				if derr != nil {
+					return nil, derr
+				}
+				if decided.Status != paymentlifecycle.StatusDone {
+					if sent, resent, resentErr := resend(decided.SentKey()); sent {
+						result, err = resent, resentErr
+						continue
+					}
 				}
 				cause := err
 				if cause == nil {
@@ -292,7 +318,8 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 			data, invalidPayload, ok := paymentRequired(result, err)
 			if !ok {
-				if unknown && (err != nil || (!hasReceipt(result) && (isToolError(result) || requiresPayment(result)))) {
+				_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventAnswer})
+				if state.Unknown && (err != nil || (!hasReceipt(result) && (isToolError(result) || requiresPayment(result)))) {
 					// An error, or a payment-required result that offers no
 					// Challenge, answering the Credential sent again doesn't
 					// say that its payment failed.
@@ -307,7 +334,28 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 				return result, err
 			}
-			if last != nil && data.Problem["type"] == string(mpp.ErrorTypeInvalidChallenge) {
+			problemType = ""
+			if typ, isString := data.Problem["type"].(string); isString {
+				problemType = mpp.ErrorType(typ)
+			}
+			// payment-expired answering a sent Credential does not say
+			// whether it settled: servers check expiry before the payment, so
+			// a call that was paid and is sent again after the Challenge
+			// expires gets the same answer. Only that same Credential may be
+			// sent again, when the Challenge selected is the one it answers:
+			// paying a new Challenge could pay twice, so the answer is final,
+			// as in the HTTP Transport. A push Credential's payment is
+			// already on chain, so it too may only be sent again.
+			expired := state.Sent != nil && problemType == mpp.ErrorTypePaymentExpired
+			decided, derr := lifecycle.Dispatch(paymentlifecycle.Event{
+				Type:       paymentlifecycle.EventChallenge,
+				Problem:    problemType,
+				ResendOnly: sentPush != nil || expired,
+			})
+			if derr != nil {
+				return nil, derr
+			}
+			if state.Sent != nil && problemType == mpp.ErrorTypeInvalidChallenge {
 				// invalid-challenge answering a sent Credential can mean it
 				// was already settled (a replay): paying the fresh Challenge
 				// would pay twice, so the answer is final, as in the HTTP
@@ -318,34 +366,33 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 				return result, &ReconciliationError{Credential: last, Cause: cause}
 			}
-			// payment-expired answering a sent Credential does not say
-			// whether it settled: servers check expiry before the payment, so
-			// a call that was paid and is sent again after the Challenge
-			// expires gets the same answer. Only that same Credential may be
-			// sent again, when the Challenge selected is the one it answers:
-			// paying a new Challenge could pay twice, so the answer is final,
-			// as in the HTTP Transport.
-			expired := last != nil && data.Problem["type"] == string(mpp.ErrorTypePaymentExpired)
-			if unknown {
+			refusal := isPaymentRefusal(err)
+			if state.Unknown {
 				// Only the Credential whose outcome is unknown may be sent
 				// again, when its Challenge is among those offered, as in the
 				// HTTP Transport: nothing is selected or paid. A payment
 				// layer's own refusal is final here too.
-				if attempt == maxPaymentAttempts || invalidPayload || isPaymentRefusal(err) || !offersChallenge(data, lastKey) {
-					cause := err
-					if cause == nil {
-						cause = errors.New("mpp: tool result requires payment after the sent credential was answered with payment-outcome-unknown")
+				if decided.Status != paymentlifecycle.StatusDone {
+					key := decided.SentKey()
+					if invalidPayload || refusal || !offersChallenge(data, key) {
+						key = ""
 					}
-					return result, &ReconciliationError{Credential: last, Cause: cause}
+					if sent, resent, resentErr := resend(key); sent {
+						result, err = resent, resentErr
+						continue
+					}
 				}
-				result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: withCredential(params, last)})
-				continue
+				cause := err
+				if cause == nil {
+					cause = errors.New("mpp: tool result requires payment after the sent credential was answered with payment-outcome-unknown")
+				}
+				return result, &ReconciliationError{Credential: last, Cause: cause}
 			}
 			// A payment layer's own refusal is a final decision, even when
 			// it carries the server's payment-required answer: like the
 			// retry limit, it never starts another payment round, but keeps
 			// a Credential that must be reconciled.
-			if attempt == maxPaymentAttempts || isPaymentRefusal(err) {
+			if decided.Status == paymentlifecycle.StatusDone || refusal {
 				if sentPush != nil {
 					return result, &ReconciliationError{Credential: sentPush, Cause: err}
 				}
@@ -363,11 +410,11 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			// new one. Only a call that may not pay again resends it, and
 			// never after invalid-payload, which rejects the Credential
 			// itself.
-			var resend *mpp.Credential
-			if (sentPush != nil || expired) && !invalidPayload {
-				resend = last
+			var resending *mpp.Credential
+			if decided.ResendOnly && !invalidPayload {
+				resending = last
 			}
-			paid, key, credential, unpayable, payErr := config.pay(ctx, session, params, data, resend, lastKey, &lastMethod, cause, sentPush != nil || expired)
+			paid, key, credential, unpayable, payErr := config.pay(ctx, session, lifecycle, decided, params, data, resending, &lastMethod, cause)
 			if payErr != nil && sentPush != nil {
 				return result, &ReconciliationError{Credential: sentPush, Cause: errors.Join(err, payErr)}
 			}
@@ -377,7 +424,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				// is kept for reconciliation.
 				return result, &ReconciliationError{Credential: last, Cause: expiredCause(err, payErr)}
 			}
-			if unpayable && last != nil {
+			if unpayable && state.Sent != nil {
 				// A payment-required answer to a Credential without a
 				// Challenge this client may pay (such as a rejected
 				// Credential) is the server's final answer, as in mppx.
@@ -386,8 +433,11 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if payErr != nil {
 				return nil, payErr
 			}
-			attached = attached && credential == last
-			last, lastKey = credential, key
+			send := paymentlifecycle.Event{Type: paymentlifecycle.EventSend, Key: key, Resent: resending != nil && credential == resending}
+			if _, derr := lifecycle.Dispatch(send); derr != nil {
+				return nil, derr
+			}
+			last = credential
 			if isPushCredential(credential) {
 				sentPush = credential
 			}
@@ -415,12 +465,12 @@ func expiredCause(answer, payErr error) error {
 }
 
 // offersChallenge reports whether data offers the Challenge key identifies.
-func offersChallenge(data *mpp.MCPPaymentRequiredData, key credentialKey) bool {
+func offersChallenge(data *mpp.MCPPaymentRequiredData, key string) bool {
 	for _, challenge := range data.Challenges {
 		if challenge == nil {
 			continue
 		}
-		if offered, err := newCredentialKey(challenge); err == nil && offered == key {
+		if offered, err := newCredentialKey(challenge); err == nil && offered.String() == key {
 			return true
 		}
 	}
@@ -452,6 +502,11 @@ func hasReceipt(result mcp.Result) bool {
 type credentialKey struct {
 	id, method, intent string
 	challenge          string
+}
+
+// String returns the key as the lifecycle keys a Challenge.
+func (k credentialKey) String() string {
+	return k.id + "\x00" + k.method + "\x00" + k.intent + "\x00" + k.challenge
 }
 
 func newCredentialKey(challenge *mpp.Challenge) (credentialKey, error) {
@@ -488,33 +543,43 @@ func isPushCredential(credential *mpp.Credential) bool {
 // enforces expiry, preference and wire validity.
 type pushResend struct {
 	mppclient.Method
-	paid credentialKey
+	paid string
 }
 
 func (r *pushResend) CanHandleChallenge(ch *mpp.Challenge) bool {
 	key, err := newCredentialKey(ch)
-	return err == nil && key == r.paid
+	return err == nil && key.String() == r.paid
 }
 
 // pay selects a Challenge and returns a copy of the original call's params
-// with a Credential for it in their metadata, the Challenge's key and the
-// Credential. When last is set and the selected Challenge is the one it
-// answers (lastKey), it sends last again; otherwise it approves and pays the
-// Challenge. With resendOnly (a push Credential was sent, or payment-expired
-// answered the sent Credential), it only resends last and returns
-// ErrPaymentReconciliationRequired instead of creating a Credential.
-// unpayable reports that the answer offers no Challenge a Method may pay.
+// with a Credential for it in their metadata, the key of the Challenge the Credential
+// pays and the Credential. The lifecycle (decided is the state its challenge
+// transition led to) decides what may go: when it is resend-only (a push
+// Credential was sent, or payment-expired answered the sent Credential) and
+// last is set, the selected Challenge is the one last answers, it sends last
+// again; with another Challenge it returns ErrPaymentReconciliationRequired
+// instead of creating a Credential. Otherwise it approves and pays the
+// selected Challenge. unpayable reports that the answer offers no Challenge a
+// Method may pay.
 func (config *Config) pay(
 	ctx context.Context,
 	session *mcp.ClientSession,
+	lifecycle *paymentlifecycle.Lifecycle,
+	decided paymentlifecycle.State,
 	original *mcp.CallToolParams,
 	data *mpp.MCPPaymentRequiredData,
 	last *mpp.Credential,
-	lastKey credentialKey,
 	lastMethod *mppclient.Method,
 	cause error,
-	resendOnly bool,
-) (params *mcp.CallToolParams, key credentialKey, credential *mpp.Credential, unpayable bool, err error) {
+) (params *mcp.CallToolParams, key string, credential *mpp.Credential, unpayable bool, err error) {
+	resendOnly, lastKey := decided.ResendOnly, decided.SentKey()
+	// A round that fails after its Challenge was selected ends the request,
+	// so a helper kept from it creates nothing.
+	defer func() {
+		if status := lifecycle.State().Status; err != nil && (status == paymentlifecycle.StatusSelected || status == paymentlifecycle.StatusPaying) {
+			_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventFailed})
+		}
+	}()
 	offered := make([]mpp.Challenge, 0, len(data.Challenges))
 	for _, challenge := range data.Challenges {
 		if challenge != nil {
@@ -524,7 +589,7 @@ func (config *Config) pay(
 	if len(offered) == 0 {
 		// Every offered Challenge selected an unsupported credential header
 		// and was dropped: none may be paid.
-		return nil, credentialKey{}, nil, true, fmt.Errorf("%w: every offered challenge selects an unsupported credential header: %w: %w",
+		return nil, "", nil, true, fmt.Errorf("%w: every offered challenge selects an unsupported credential header: %w: %w",
 			mppclient.ErrNoMethodFound, mpp.ErrUnsupportedCredentialHeader, cause)
 	}
 	methods := config.Methods
@@ -533,7 +598,7 @@ func (config *Config) pay(
 	}
 	candidates, err := mppclient.SelectChallengeCandidates(offered, methods, config.PaymentPreferences)
 	if err != nil {
-		return nil, credentialKey{}, nil, false, err
+		return nil, "", nil, false, err
 	}
 	// The resend ranks last among handlers for this exact offer.
 	// Only the original payer can validate the existing Credential;
@@ -552,7 +617,7 @@ func (config *Config) pay(
 	if config.OrderChallenges != nil {
 		candidates, err = config.OrderChallenges(ctx, candidates)
 		if err != nil {
-			return nil, credentialKey{}, nil, false, err
+			return nil, "", nil, false, err
 		}
 	}
 	if len(candidates) == 0 {
@@ -564,7 +629,7 @@ func (config *Config) pay(
 		for i, method := range config.Methods {
 			installed[i] = method.Name() + "." + method.Intent()
 		}
-		return nil, credentialKey{}, nil, true, fmt.Errorf(
+		return nil, "", nil, true, fmt.Errorf(
 			"%w: server offers: %s; client has: %s: %w",
 			mppclient.ErrNoMethodFound,
 			strings.Join(available, ", "),
@@ -582,58 +647,72 @@ func (config *Config) pay(
 		payable = append(payable, candidate)
 	}
 	if len(payable) == 0 {
-		return nil, credentialKey{}, nil, false, &originRefusalError{err: fmt.Errorf("%w: %w", rejected, cause)}
+		return nil, "", nil, false, &originRefusalError{err: fmt.Errorf("%w: %w", rejected, cause)}
 	}
 	selected := payable[0]
-	key, err = newCredentialKey(selected.Challenge)
+	selectedKey, err := newCredentialKey(selected.Challenge)
 	if err != nil {
-		return nil, credentialKey{}, nil, false, err
+		return nil, "", nil, false, err
 	}
-	if last != nil && key == lastKey {
-		// The same Challenge again: the outcome of its Credential is still
-		// pending, so send that Credential again rather than paying twice.
-		return withCredential(original, last), key, last, false, nil
+	// A resend-only call selects only the Challenge last answers (never one
+	// whose Credential was rejected as invalid-payload, which is not sent
+	// again).
+	selectKey := selectedKey.String()
+	if resendOnly && last == nil {
+		selectKey = ""
 	}
-	// A hash or zone credential proves an already-broadcast payment, and an
-	// expired Credential may already have settled. A fresh challenge must not
-	// create another payment for the same tool call.
+	selection, err := lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventSelect, Key: selectKey})
+	if err != nil {
+		return nil, "", nil, false, err
+	}
 	if resendOnly {
-		return nil, credentialKey{}, nil, false, ErrPaymentReconciliationRequired
+		if selection.Status == paymentlifecycle.StatusSelected {
+			// The same Challenge again: the outcome of its Credential is still
+			// pending, so send that Credential again rather than paying twice.
+			return withCredential(original, last), selectKey, last, false, nil
+		}
+		// A hash or zone credential proves an already-broadcast payment, and an
+		// expired Credential may already have settled. A fresh challenge must not
+		// create another payment for the same tool call.
+		return nil, "", nil, false, ErrPaymentReconciliationRequired
 	}
 
-	credential, err = createCredential(ctx, config.onChallenge(ctx), selected, cause)
+	credential, err = createCredential(ctx, lifecycle, selection, config.onChallenge(ctx), selected, cause)
 	if err != nil {
 		var unknown *mppclient.PaymentOutcomeUnknownError
 		if errors.As(err, &unknown) {
-			return nil, credentialKey{}, nil, false, &ReconciliationError{Credential: unknown.Credential, Cause: err}
+			return nil, "", nil, false, &ReconciliationError{Credential: unknown.Credential, Cause: err}
 		}
-		return nil, credentialKey{}, nil, false, err
+		if errors.Is(err, ErrPaymentDeclined) {
+			// Declined before a Credential was created: nothing was paid.
+			_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventDecline})
+		}
+		return nil, "", nil, false, err
 	}
 	if credential == nil {
-		return nil, credentialKey{}, nil, false, fmt.Errorf("mpp: method %q created no credential", selected.Challenge.Method)
+		return nil, "", nil, false, fmt.Errorf("mpp: method %q created no credential", selected.Challenge.Method)
 	}
 	// Send the Credential in its canonical wire form.
 	authorization, err := mpp.FormatCredential(credential)
 	if err != nil {
-		return nil, credentialKey{}, nil, false, err
+		return nil, "", nil, false, err
 	}
 	credential, err = mpp.ParseCredential(authorization)
 	if err != nil {
-		return nil, credentialKey{}, nil, false, err
+		return nil, "", nil, false, err
 	}
 	// The Credential is keyed by the Challenge its canonical form echoes,
 	// which a later answer must offer again for it to be resent: an
 	// OnChallenge hook may return one it built itself or changed in place.
-	selectedKey := key
-	key, err = echoCredentialKey(credential.Challenge)
+	paidKey, err := echoCredentialKey(credential.Challenge)
 	if err != nil {
-		return nil, credentialKey{}, nil, false, err
+		return nil, "", nil, false, err
 	}
 	*lastMethod = nil
-	if key == selectedKey {
+	if paidKey == selectedKey {
 		*lastMethod = selected.Method
 	}
-	return withCredential(original, credential), key, credential, false, nil
+	return withCredential(original, credential), paidKey.String(), credential, false, nil
 }
 
 // createCredential runs hook, when set, and otherwise creates the selected
@@ -643,7 +722,7 @@ func (config *Config) pay(
 // wait for the first and get its result. A payment still settling is resumed
 // for the same Challenge, not paid again under a new one. MCP carries no
 // origin for the method to check.
-func createCredential(ctx context.Context, hook OnChallenge, selected mppclient.ChallengeCandidate, cause error) (*mpp.Credential, error) {
+func createCredential(ctx context.Context, lifecycle *paymentlifecycle.Lifecycle, selection paymentlifecycle.State, hook OnChallenge, selected mppclient.ChallengeCandidate, cause error) (*mpp.Credential, error) {
 	var (
 		mu                sync.Mutex
 		created, finished bool
@@ -660,8 +739,10 @@ func createCredential(ctx context.Context, hook OnChallenge, selected mppclient.
 			return nil, errors.New("mpp: challenge hook already returned")
 		}
 		created = true
-		createdVal, createdErr = paymentctx.RetryPending(ctx, maxPaymentAttempts, func() (*mpp.Credential, error) {
-			return selected.Method.CreateCredential(ctx, selected.Challenge)
+		createdVal, createdErr = lifecycle.CreateCredential(selection, func(create paymentlifecycle.Create) (*mpp.Credential, error) {
+			return paymentctx.RetryPending(ctx, maxPaymentAttempts, func() (*mpp.Credential, error) {
+				return create(ctx, selected.Method, selected.Challenge)
+			})
 		})
 		if createdErr != nil {
 			createdVal = nil
