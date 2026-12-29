@@ -2,7 +2,6 @@ package chargeserver
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +12,7 @@ import (
 	"github.com/tempoxyz/mpp-go/internal/expiring"
 	"github.com/tempoxyz/mpp-go/pkg/internal/challengemeta"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
+	"github.com/tempoxyz/mpp-go/pkg/internal/replayledger"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
@@ -23,17 +23,64 @@ import (
 // absorb clock skew between verifiers and the store.
 const replayClaimExpiryGrace = 10 * time.Minute
 
-// claimReplayKey atomically records first use of a replay key with
-// store.TryClaim, as mppx's charge server does, owned by owner when one is
-// given so that store.ReleaseClaim with it releases the claim. With
-// IntentConfig.ExpireReplayKeys, the claim of a credential bound to its
-// challenge lapses once the credential can no longer be accepted; see
-// replayClaimExpiry. Otherwise it lasts until neverExpires. Any value at key
-// that is not a lapsed claim, such as a replay key an earlier release wrote
-// with PutIfAbsent, refuses the claim.
-func (i *Intent) claimReplayKey(ctx context.Context, credential *mpp.Credential, validated *validatedChargeCredential, key string, owner ...string) (bool, error) {
-	accepted, err := store.TryClaim(ctx, i.store, key, i.replayClaimDeadline(credential, validated), owner...)
-	return accepted, mpp.WithPaymentStage(err, stageTryClaim)
+// replays is the replay ledger over the Intent's Store, which holds every
+// replay claim of the charge: transaction hashes, proofs, sponsored
+// transactions and Zone withdrawals.
+func (i *Intent) replays() *replayledger.Ledger {
+	return replayledger.New(i.store)
+}
+
+// Replay claim namespaces and keys, in the key formats mppx writes and
+// earlier releases of this SDK wrote (tempo.Charge*StoreKey): each is a
+// namespace plus the normalized identifier, so Key.String() is the stored key.
+const (
+	proofNamespace   = tempo.ReplayKeyPrefix + "proof:"
+	sponsorNamespace = tempo.ReplayKeyPrefix + "sponsor:"
+	zoneNamespace    = tempo.ReplayKeyPrefix + "zone:"
+	settledNamespace = tempo.ReplayKeyPrefix + "settled:"
+)
+
+// hashKey is the claim of a transaction hash (tempo.ChargeStoreKey).
+func hashKey(hash string) replayledger.Key {
+	return replayledger.Key{Namespace: tempo.ReplayKeyPrefix, ID: strings.TrimPrefix(tempo.ChargeStoreKey(hash), tempo.ReplayKeyPrefix)}
+}
+
+// proofKey is the claim of a proof credential, by challenge ID
+// (tempo.ChargeProofStoreKey).
+func proofKey(challengeID string) replayledger.Key {
+	return replayledger.Key{Namespace: proofNamespace, ID: challengeID}
+}
+
+// sponsoredKey is the claim of a sponsored transaction, by its sender-signed
+// hash (tempo.ChargeSponsoredTransactionStoreKey).
+func sponsoredKey(hash string) replayledger.Key {
+	return replayledger.Key{Namespace: sponsorNamespace, ID: strings.ToLower(hash)}
+}
+
+// zoneWithdrawalKey is the claim of a Zone withdrawal, by portal and sender
+// tag (tempo.ChargeZoneWithdrawalStoreKey).
+func zoneWithdrawalKey(portal, senderTag string) replayledger.Key {
+	return replayledger.Key{Namespace: zoneNamespace, ID: strings.ToLower(portal) + ":" + strings.ToLower(senderTag)}
+}
+
+// claimReplayKey atomically records first use of a replay key in the ledger,
+// as mppx's charge server does with tryClaim. Claims made through attempt
+// are owned by it, so releasing the attempt frees only them; without one the
+// claim is unowned. With IntentConfig.ExpireReplayKeys, the claim of a
+// credential bound to its challenge lapses once the credential can no longer
+// be accepted; see replayClaimExpiry. Otherwise it lasts until neverExpires.
+// Any value at key that is not a lapsed claim, such as a replay key an
+// earlier release wrote with PutIfAbsent, refuses the claim.
+func (i *Intent) claimReplayKey(ctx context.Context, credential *mpp.Credential, validated *validatedChargeCredential, key replayledger.Key, attempt *replayledger.Attempt) (bool, error) {
+	deadline := i.replayClaimDeadline(credential, validated)
+	var result replayledger.ClaimResult
+	var err error
+	if attempt != nil {
+		result, err = attempt.Claim(ctx, key, deadline)
+	} else {
+		result, err = i.replays().Claim(ctx, key, replayledger.Unowned, deadline)
+	}
+	return result == replayledger.Claimed, mpp.WithPaymentStage(err, stageTryClaim)
 }
 
 // replayClaimDeadline returns when a replay claim for credential lapses.
@@ -63,16 +110,6 @@ func (i *Intent) replayClaimDeadline(credential *mpp.Credential, validated *vali
 // expiry (8.64e15 ms, the largest JavaScript Date), which mppx servers
 // sharing the store also read as a live claim.
 var neverExpires = time.UnixMilli(expiring.Never)
-
-// newClaimOwner returns a random owner for one settlement attempt's replay
-// claims.
-func newClaimOwner() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("tempo server: generate replay claim owner: %w", err)
-	}
-	return hex.EncodeToString(b[:]), nil
-}
 
 // replayClaimExpiry returns when a replay key claimed for credential may
 // expire: its challenge's expiry plus replayClaimExpiryGrace.
@@ -220,7 +257,13 @@ func broadcastSponsoredStoreKey(clientHash string) string {
 // (tempo.ChargeSponsoredTransactionStoreKey). Verification still rejects a
 // Challenge reserved under it.
 func legacySponsoredChallengeStoreKey(challengeID string) string {
-	return tempo.ReplayKeyPrefix + "sponsor:" + challengeID
+	return legacySponsoredChallengeKey(challengeID).String()
+}
+
+// legacySponsoredChallengeKey is legacySponsoredChallengeStoreKey as a
+// replay ledger key.
+func legacySponsoredChallengeKey(challengeID string) replayledger.Key {
+	return replayledger.Key{Namespace: sponsorNamespace, ID: challengeID}
 }
 
 // settledRecordType marks a settledRecord, as mppx's mppx:settled.
@@ -364,8 +407,8 @@ func (i *Intent) TakeSettledPayment(ctx context.Context, credential *mpp.Credent
 
 // settledUseKey is the key releases before store.Update claimed (with
 // PutIfAbsent) to use the settled record at key once.
-func settledUseKey(key string) string {
-	return key + ":used"
+func settledUseKey(key string) replayledger.Key {
+	return replayledger.Key{Namespace: settledNamespace, ID: strings.TrimPrefix(key, settledNamespace) + ":used"}
 }
 
 // claimSettledUse claims the settled record's use key, reporting whether
@@ -383,11 +426,11 @@ func (i *Intent) claimSettledUse(ctx context.Context, key string, expiresAt time
 		deadline = expiresAt
 	}
 	useKey := settledUseKey(key)
-	claimed, err := store.TryClaim(ctx, i.store, useKey, deadline)
-	if err == nil && claimed {
+	claimed, err := i.replays().Claim(ctx, useKey, replayledger.Unowned, deadline)
+	if err == nil && claimed == replayledger.Claimed {
 		return true
 	}
-	value, exists, err := i.store.Get(ctx, useKey)
+	value, exists, err := i.store.Get(ctx, useKey.String())
 	if err != nil || !exists {
 		return false
 	}

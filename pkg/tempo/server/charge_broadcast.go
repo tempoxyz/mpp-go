@@ -38,7 +38,7 @@ func (i *Intent) broadcastCredential(
 		if hashPaymentFundedByCurrency(ctx, credential, validated) {
 			options = append(options, mpp.WithFundingCurrency(validated.request.Currency))
 		}
-		accepted, err := i.claimReplayKey(ctx, credential, validated, tempo.ChargeStoreKey(hash))
+		accepted, err := i.claimReplayKey(ctx, credential, validated, hashKey(hash), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -48,7 +48,7 @@ func (i *Intent) broadcastCredential(
 		return mpp.Success(tempo.MethodName, hash, options...), nil
 	case tempo.CredentialTypeProof:
 		challengeID := credential.Challenge.ID
-		accepted, err := i.claimReplayKey(ctx, credential, validated, tempo.ChargeProofStoreKey(challengeID))
+		accepted, err := i.claimReplayKey(ctx, credential, validated, proofKey(challengeID), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -61,8 +61,8 @@ func (i *Intent) broadcastCredential(
 	case tempo.CredentialTypeZone:
 		// One withdrawal pays one challenge: claim its portal and sender tag,
 		// since one settlement transaction can settle several withdrawals.
-		key := tempo.ChargeZoneWithdrawalStoreKey(zone.PortalAddress(validated.payload.ZoneID).Hex(), validated.payload.SenderTag)
-		accepted, err := i.claimReplayKey(ctx, credential, validated, key)
+		key := zoneWithdrawalKey(zone.PortalAddress(validated.payload.ZoneID).Hex(), validated.payload.SenderTag)
+		accepted, err := i.claimReplayKey(ctx, credential, validated, key, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -96,10 +96,13 @@ func (i *Intent) broadcastTransaction(
 	// settlement fails, even after the broadcast, unless the transaction was
 	// included: a reverted transaction, or one whose receipt does not satisfy
 	// the charge, can never pay the challenge, so its credential stays used.
-	var claimedKeys []string
-	// owner owns this attempt's replay claims, so releasing them never
-	// frees a claim another attempt made, as mppx's owned claims.
-	owner, err := newClaimOwner()
+	// The attempt owns this settlement's claims, so releasing them never frees
+	// a claim another attempt made, as mppx's owned claims. A failure after
+	// the send whose outcome is unknown is released too, not kept
+	// (replayledger.Attempt.MarkUnknown): the broadcast record this server
+	// wrote lets the retry settle from the receipt, and a kept claim would
+	// make that retry a replay.
+	attempt, err := i.replays().Begin()
 	if err != nil {
 		return nil, err
 	}
@@ -112,16 +115,14 @@ func (i *Intent) broadcastTransaction(
 	var senderSigned *tempotx.Tx
 	defer func() {
 		if err == nil || included {
+			attempt.Commit()
 			return
 		}
 		// Release with a context the request cannot cancel, so a client
 		// disconnect does not strand the claim.
-		releaseCtx := context.WithoutCancel(ctx)
-		for _, key := range claimedKeys {
-			if releaseErr := store.ReleaseClaim(releaseCtx, i.store, key, owner); releaseErr != nil {
-				receipt = nil
-				err = withReplayReleaseError(err, releaseErr)
-			}
+		if releaseErr := attempt.Release(context.WithoutCancel(ctx)); releaseErr != nil {
+			receipt = nil
+			err = withReplayReleaseError(err, releaseErr)
 		}
 	}()
 	// Store writes and the receipt wait after the send must not depend on the
@@ -137,7 +138,7 @@ func (i *Intent) broadcastTransaction(
 			return nil, mpp.ErrVerificationFailed("transaction receipt does not satisfy the charge request")
 		}
 		if request.MethodDetails.FeePayer {
-			accepted, err := i.claimReplayKey(storeCtx, credential, validated, tempo.ChargeStoreKey(txHash), owner)
+			accepted, err := i.claimReplayKey(storeCtx, credential, validated, hashKey(txHash), attempt)
 			if err != nil {
 				// The payment is on chain but unrecorded: release the
 				// sponsored claim so a retry finds the broadcast record
@@ -170,15 +171,13 @@ func (i *Intent) broadcastTransaction(
 	// once.
 	settleRecovered := func(txHash string, receiptMap map[string]any) (*mpp.Receipt, error) {
 		if !request.MethodDetails.FeePayer {
-			key := tempo.ChargeStoreKey(txHash)
-			accepted, err := i.claimReplayKey(ctx, credential, validated, key, owner)
+			accepted, err := i.claimReplayKey(ctx, credential, validated, hashKey(txHash), attempt)
 			if err != nil {
 				return nil, err
 			}
 			if !accepted {
 				return nil, i.transactionReplayError(ctx, rpc, txHash, credential.Challenge.ID)
 			}
-			claimedKeys = append(claimedKeys, key)
 		}
 		// An included transaction can never be broadcast again, whether or
 		// not it succeeded, so its claims stay.
@@ -192,7 +191,7 @@ func (i *Intent) broadcastTransaction(
 
 	if request.MethodDetails.FeePayer {
 		// Preserve reservations from earlier versions while their credentials remain valid.
-		if err := i.rejectUsedCredential(ctx, legacySponsoredChallengeStoreKey(credential.Challenge.ID), "fee payer challenge already used"); err != nil {
+		if err := i.rejectUsedCredential(ctx, legacySponsoredChallengeKey(credential.Challenge.ID), "fee payer challenge already used"); err != nil {
 			return nil, err
 		}
 		clientTxHash, err := sponsoredTransactionHash(tx, sender)
@@ -200,7 +199,7 @@ func (i *Intent) broadcastTransaction(
 			return nil, mpp.ErrMalformedCredential("failed to hash fee payer transaction")
 		}
 		sponsoredClientHash = clientTxHash
-		sponsoredClaimKey := tempo.ChargeSponsoredTransactionStoreKey(clientTxHash)
+		sponsoredClaimKey := sponsoredKey(clientTxHash)
 		// Answer replays before state-dependent simulations: once the first
 		// payment has moved funds, a replayed simulation can fail and would
 		// otherwise send a fresh 402 challenge. The claim below stays atomic.
@@ -217,14 +216,13 @@ func (i *Intent) broadcastTransaction(
 			return nil, err
 		}
 		if recoveredReceipt != nil {
-			accepted, err := i.claimReplayKey(ctx, credential, validated, sponsoredClaimKey, owner)
+			accepted, err := i.claimReplayKey(ctx, credential, validated, sponsoredClaimKey, attempt)
 			if err != nil {
 				return nil, err
 			}
 			if !accepted {
 				return nil, mpp.ErrCredentialReplayed("sponsored transaction already used")
 			}
-			claimedKeys = append(claimedKeys, sponsoredClaimKey)
 			return settleRecovered(recoveredHash, recoveredReceipt)
 		}
 		// A local fee payer re-signs a retry identically, so its co-signed
@@ -237,14 +235,13 @@ func (i *Intent) broadcastTransaction(
 			}
 			senderSimulated = true
 		}
-		accepted, err := i.claimReplayKey(ctx, credential, validated, sponsoredClaimKey, owner)
+		accepted, err := i.claimReplayKey(ctx, credential, validated, sponsoredClaimKey, attempt)
 		if err != nil {
 			return nil, err
 		}
 		if !accepted {
 			return nil, mpp.ErrCredentialReplayed("sponsored transaction already used")
 		}
-		claimedKeys = append(claimedKeys, sponsoredClaimKey)
 		if err := validateFeePayerDeadline(tx.ValidBefore, i.clock()); err != nil {
 			return nil, err
 		}
@@ -420,14 +417,13 @@ func (i *Intent) broadcastTransaction(
 	}
 
 	if !request.MethodDetails.FeePayer {
-		accepted, err := i.claimReplayKey(ctx, credential, validated, tempo.ChargeStoreKey(signedHash), owner)
+		accepted, err := i.claimReplayKey(ctx, credential, validated, hashKey(signedHash), attempt)
 		if err != nil {
 			return nil, err
 		}
 		if !accepted {
 			return nil, i.transactionReplayError(ctx, rpc, signedHash, credential.Challenge.ID)
 		}
-		claimedKeys = append(claimedKeys, tempo.ChargeStoreKey(signedHash))
 	}
 
 	var receiptMap map[string]any

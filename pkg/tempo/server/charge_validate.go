@@ -17,8 +17,8 @@ import (
 	temposigner "github.com/tempoxyz/tempo-go/pkg/signer"
 	tempotx "github.com/tempoxyz/tempo-go/pkg/transaction"
 
+	"github.com/tempoxyz/mpp-go/pkg/internal/replayledger"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
-	"github.com/tempoxyz/mpp-go/pkg/store"
 	"github.com/tempoxyz/mpp-go/pkg/tempo"
 	"github.com/tempoxyz/mpp-go/pkg/tempo/internal/zone"
 )
@@ -156,7 +156,7 @@ func (i *Intent) validateHash(
 	}
 	// Replays are answered before the receipt lookup; Broadcast still claims
 	// the hash atomically.
-	if err := i.rejectUsedCredential(ctx, tempo.ChargeStoreKey(validated.payload.Hash), "transaction hash already used"); err != nil {
+	if err := i.rejectUsedCredential(ctx, hashKey(validated.payload.Hash), "transaction hash already used"); err != nil {
 		return err
 	}
 	// Refuse a credential past its grace before any RPC.
@@ -344,7 +344,7 @@ func (i *Intent) validateProof(
 	}
 	// Replays are answered before the signature is verified, as the
 	// specification orders it; Broadcast still claims the proof atomically.
-	if err := i.rejectUsedCredential(ctx, tempo.ChargeProofStoreKey(credential.Challenge.ID), "proof credential already used"); err != nil {
+	if err := i.rejectUsedCredential(ctx, proofKey(credential.Challenge.ID), "proof credential already used"); err != nil {
 		return err
 	}
 	if source == nil {
@@ -452,7 +452,7 @@ func (i *Intent) validateTransaction(
 		if err != nil {
 			return mpp.ErrMalformedCredential("failed to hash fee payer transaction")
 		}
-		if err := i.rejectUsedCredential(ctx, tempo.ChargeSponsoredTransactionStoreKey(clientTxHash), "sponsored transaction already used"); err != nil {
+		if err := i.rejectUsedCredential(ctx, sponsoredKey(clientTxHash), "sponsored transaction already used"); err != nil {
 			return err
 		}
 		// Unless it already settled (answered above as a replay) or this
@@ -551,7 +551,7 @@ func (i *Intent) validateTransaction(
 		if err != nil {
 			return mpp.ErrVerificationFailed("failed to compute transaction hash")
 		}
-		if err := i.rejectUsedCredential(ctx, tempo.ChargeStoreKey(hash.Hex()), "transaction hash already used"); err != nil {
+		if err := i.rejectUsedCredential(ctx, hashKey(hash.Hex()), "transaction hash already used"); err != nil {
 			if mpp.ErrorCode(err) == "credential_replayed" {
 				return i.transactionReplayError(ctx, validated.rpc, hash.Hex(), credential.Challenge.ID)
 			}
@@ -601,18 +601,15 @@ func (i *Intent) validateTransaction(
 // rejected before any check that depends on chain state or signatures.
 // Any value counts as used, as for store.TryClaim, except a replay marker
 // whose expiry has passed.
-func (i *Intent) rejectUsedCredential(ctx context.Context, key, reason string) error {
-	value, exists, err := i.store.Get(ctx, key)
+func (i *Intent) rejectUsedCredential(ctx context.Context, key replayledger.Key, reason string) error {
+	used, err := i.replays().Used(ctx, key)
 	if err != nil {
 		return err
 	}
-	if !exists {
-		return nil
+	if used {
+		return mpp.ErrCredentialReplayed(reason)
 	}
-	if expiresAt, isMarker := store.MarkerExpiry(value); isMarker && !expiresAt.After(time.Now()) {
-		return nil
-	}
-	return mpp.ErrCredentialReplayed(reason)
+	return nil
 }
 
 // validateChallengeExpiry requires credential's challenge to carry a
