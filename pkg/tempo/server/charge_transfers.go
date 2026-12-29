@@ -148,6 +148,12 @@ func receiptTransfers(receipt map[string]any, request tempo.ChargeRequest, sourc
 		if !ok || len(topics) < 3 {
 			continue
 		}
+		// Only a Transfer or TransferWithMemo log is decoded: any other log of
+		// the currency, whatever its topics, is skipped.
+		decoded, ok := decodeLogTransfer(topics, entry)
+		if !ok {
+			continue
+		}
 		fromAddress, okFrom := tempo.AddressFromTopic(asString(topics[1]))
 		toAddress, okTo := tempo.AddressFromTopic(asString(topics[2]))
 		if !okFrom || !okTo {
@@ -161,10 +167,6 @@ func receiptTransfers(receipt map[string]any, request tempo.ChargeRequest, sourc
 			continue
 		}
 		if sourceAddress != "" && !fromAddress.Equal(source) {
-			continue
-		}
-		decoded, ok := decodeLogTransfer(topics, entry)
-		if !ok {
 			continue
 		}
 		decoded.recipient = toAddress
