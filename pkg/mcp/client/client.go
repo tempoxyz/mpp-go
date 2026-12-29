@@ -355,6 +355,10 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if derr != nil {
 				return nil, derr
 			}
+			// The call stays resend-only after payment-expired, so a later
+			// answer that is not payment-expired still keeps the sent
+			// Credential for reconciliation.
+			expired = expired || (decided.ResendOnly && sentPush == nil)
 			if state.Sent != nil && problemType == mpp.ErrorTypeInvalidChallenge {
 				// invalid-challenge answering a sent Credential can mean it
 				// was already settled (a replay): paying the fresh Challenge
