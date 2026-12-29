@@ -3,10 +3,7 @@ package chargeserver
 import (
 	"context"
 	"fmt"
-	"maps"
-	"net/url"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -56,9 +53,19 @@ type IntentConfig struct {
 	RPC tempo.RPCClient
 	// RPCURL is used to build an RPC client when RPC is nil.
 	RPCURL string
+	// Sponsorship configures the fee payer and its fee tokens and limits in
+	// one typed value; see Sponsorship. It replaces FeePayerSigner,
+	// FeePayerPrivateKey, FeePayerURL, HostedFeePayer, AllowedFeeTokens,
+	// FeePayerPolicy and FeeToken, and setting any of those with it is an
+	// error.
+	Sponsorship *Sponsorship
 	// FeePayerSigner co-signs sponsored transactions locally when provided.
+	//
+	// Deprecated: use Sponsorship with a SignerFeePayer.
 	FeePayerSigner *temposigner.Signer
 	// FeePayerPrivateKey constructs FeePayerSigner when FeePayerSigner is nil.
+	//
+	// Deprecated: use Sponsorship with a LocalKeyFeePayer.
 	FeePayerPrivateKey string
 	// AllowedFeeTokens lists the fee tokens this verifier will sponsor, as in
 	// mppx. With a local fee payer, they are the fee tokens it may pay gas in,
@@ -68,11 +75,15 @@ type IntentConfig struct {
 	// mppx. When nil, a local fee payer pays in OUSD, the chain's default
 	// currency (USDC.e on mainnet), then pathUSD, as in mppx. A non-nil list
 	// must name at least one valid address.
+	//
+	// Deprecated: use Sponsorship.AllowedFeeTokens.
 	AllowedFeeTokens []string
 	// FeePayerPolicy sets the sponsorship limits applied to every allowed fee
 	// token, as mppx's feePayerPolicy does. Nil fields keep the defaults
 	// (100 gwei max fee and priority fee per gas, 0.05 total fee); a nil
 	// MaxPriorityFeePerGas is lowered to a MaxFeePerGas set below its default.
+	//
+	// Deprecated: use Sponsorship.Policy.
 	FeePayerPolicy *FeePayerPolicy
 	// FeeToken fixes the fee token a local fee payer pays gas in. When empty,
 	// the local fee payer uses the first allowed fee token whose balance
@@ -82,15 +93,21 @@ type IntentConfig struct {
 	// fee token (New
 	// and NewIntent reject one missing from AllowedFeeTokens) and is ignored
 	// for a hosted fee payer.
+	//
+	// Deprecated: use the FeeToken of a LocalKeyFeePayer or SignerFeePayer.
 	FeeToken string
 	// FeePayerURL sponsors charges through a hosted fee-payer service at this
 	// JSON-RPC URL; it is shorthand for HostedFeePayer{URL: FeePayerURL}, as
 	// mppx's feePayer: '<url>'. It cannot be combined with HostedFeePayer or
 	// a local FeePayerSigner.
+	//
+	// Deprecated: use Sponsorship with a URLFeePayer.
 	FeePayerURL string
 	// HostedFeePayer sponsors charges through a hosted fee-payer service, as
 	// mppx's feePayer: {url, headers}; see HostedFeePayer. It cannot be
 	// combined with FeePayerURL or a local FeePayerSigner.
+	//
+	// Deprecated: use Sponsorship with a *HostedFeePayer as its Payer.
 	HostedFeePayer *HostedFeePayer
 	// Store is required to verify payments. Use a persistent store shared by all
 	// replicas, with no eviction of replay keys, such as redisstore or
@@ -296,15 +313,6 @@ func NewIntent(config IntentConfig) (*Intent, error) {
 
 // newIntent also builds relay metadata; relay verification owns its replay store.
 func newIntent(config IntentConfig) (*Intent, error) {
-	feePayerPrivateKey := config.FeePayerPrivateKey
-	feePayerSigner := config.FeePayerSigner
-	if feePayerSigner == nil && feePayerPrivateKey != "" {
-		resolved, err := temposigner.NewSigner(feePayerPrivateKey)
-		if err != nil {
-			return nil, err
-		}
-		feePayerSigner = resolved
-	}
 	credentialGrace := config.CredentialGrace
 	if credentialGrace < 0 || credentialGrace > MaxCredentialGrace {
 		return nil, fmt.Errorf("tempo server: CredentialGrace must be between 0 and %s", MaxCredentialGrace)
@@ -324,56 +332,28 @@ func newIntent(config IntentConfig) (*Intent, error) {
 			return nil, fmt.Errorf("tempo server: Tempo charge requires a Store with atomic ReleaseClaim support when it implements TryClaim")
 		}
 	}
-	feePayerPolicy, feeTokens, err := resolveFeePayerPolicies(config)
+	sponsorship, err := resolveSponsorship(legacySponsorship{
+		signer:           config.FeePayerSigner,
+		privateKey:       config.FeePayerPrivateKey,
+		url:              config.FeePayerURL,
+		hosted:           config.HostedFeePayer,
+		allowedFeeTokens: config.AllowedFeeTokens,
+		policy:           config.FeePayerPolicy,
+		feeToken:         config.FeeToken,
+	}, config.Sponsorship)
 	if err != nil {
 		return nil, err
-	}
-	hosted := config.HostedFeePayer
-	if config.FeePayerURL != "" {
-		if hosted != nil {
-			return nil, fmt.Errorf("tempo server: configure either FeePayerURL or HostedFeePayer, not both")
-		}
-		hosted = &HostedFeePayer{URL: config.FeePayerURL}
-	}
-	if hosted != nil {
-		if hosted.URL == "" {
-			return nil, fmt.Errorf("tempo server: HostedFeePayer requires a URL")
-		}
-		if parsed, err := url.Parse(hosted.URL); err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-			return nil, fmt.Errorf("tempo server: invalid hosted fee payer URL %q", hosted.URL)
-		}
-		if feePayerSigner != nil {
-			return nil, fmt.Errorf("tempo server: configure either a local fee payer (FeePayerSigner or FeePayerPrivateKey) or a hosted fee payer (FeePayerURL or HostedFeePayer), not both")
-		}
-		copied := *hosted
-		copied.Headers = maps.Clone(hosted.Headers)
-		hosted = &copied
-	}
-	var feeToken common.Address
-	if config.FeeToken != "" {
-		if !common.IsHexAddress(config.FeeToken) {
-			return nil, fmt.Errorf("tempo server: invalid fee token %q", config.FeeToken)
-		}
-		if feePayerSigner == nil {
-			return nil, fmt.Errorf("tempo server: FeeToken requires a local fee payer signer")
-		}
-		feeToken = common.HexToAddress(config.FeeToken)
-		// Every sponsored request would fail later with a FeeToken the
-		// explicit allowlist does not name, so refuse it now.
-		if config.AllowedFeeTokens != nil && !slices.Contains(feeTokens, feeToken) {
-			return nil, fmt.Errorf("tempo server: FeeToken %s is not in AllowedFeeTokens", feeToken.Hex())
-		}
 	}
 	return &Intent{
 		rpc:              config.RPC,
 		rpcURL:           config.RPCURL,
 		rpcClients:       new(rpccache.Cache),
-		feePayerSigner:   feePayerSigner,
-		feePayerPolicy:   feePayerPolicy,
-		feeTokens:        feeTokens,
-		feeToken:         feeToken,
-		hostedFeePayer:   hosted,
-		sponsorPolicy:    resolveSponsorPolicy(config),
+		feePayerSigner:   sponsorship.signer,
+		feePayerPolicy:   sponsorship.policies,
+		feeTokens:        sponsorship.feeTokens,
+		feeToken:         sponsorship.feeToken,
+		hostedFeePayer:   sponsorship.hosted,
+		sponsorPolicy:    sponsorship.sponsorPolicy,
 		store:            replayStore,
 		expireReplayKeys: config.ExpireReplayKeys,
 		credentialGrace:  credentialGrace,
