@@ -220,7 +220,7 @@ func TestRelayIntentExposesCredentialHooks(t *testing.T) {
 
 	validation, err := payment.ValidateCredential(context.Background(), credential)
 	require.NoError(t, err)
-	boundRequest, err := relayCredentialRequest(credential)
+	boundRequest, err := mpp.B64Decode(credential.Challenge.Request)
 	require.NoError(t, err)
 	assert.Equal(t, boundRequest, validation.Request)
 	assert.Equal(t, credential, validation.Credential)

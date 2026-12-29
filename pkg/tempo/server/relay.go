@@ -76,14 +76,10 @@ func (r *relayClient) intent(name string) (mppserver.Intent, error) {
 		Validate: func(
 			ctx context.Context,
 			credential *mpp.Credential,
-			_ map[string]any,
+			request map[string]any,
 		) (*mppserver.Validation, error) {
 			if credential == nil {
 				return nil, mpp.ErrMalformedCredential("credential is required")
-			}
-			request, err := relayCredentialRequest(credential)
-			if err != nil {
-				return nil, mpp.ErrMalformedCredential("invalid echoed request")
 			}
 			return r.validate(ctx, credential, request, tempo.MethodName, name)
 		},
@@ -231,13 +227,6 @@ func marshalRelayInput(credential *mpp.Credential) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(canonical.Bytes(), []byte("\n")), nil
-}
-
-func relayCredentialRequest(credential *mpp.Credential) (map[string]any, error) {
-	if credential.Challenge.Request == "" {
-		return nil, nil
-	}
-	return mpp.B64Decode(credential.Challenge.Request)
 }
 
 func (r *relayClient) post(
