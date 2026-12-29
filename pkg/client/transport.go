@@ -137,7 +137,7 @@ func newTransport(methods []Method, inner http.RoundTripper, config *transportCo
 	if err == nil {
 		err = config.spending.validate()
 	}
-	if _, nested := inner.(*Transport); nested && err == nil {
+	if err == nil && reachesPaymentTransport(inner) {
 		err = errNestedTransport
 	}
 	maxRetries := defaultMaxPaymentRetries
@@ -1451,6 +1451,30 @@ func withoutEnclosingMark(req *http.Request) *http.Request {
 		return req
 	}
 	return req.WithContext(context.WithValue(req.Context(), enclosingTransportContextKey{}, nil))
+}
+
+// maxUnwrapDepth bounds the walk of an Unwrap chain, so a RoundTripper that
+// unwraps to itself cannot hang construction.
+const maxUnwrapDepth = 64
+
+// reachesPaymentTransport reports whether rt is a payment Transport, or wraps
+// one through RoundTrippers that implement Unwrap() http.RoundTripper. A
+// wrapper that does not implement it is opaque: a Transport behind it is
+// refused when a request reaches it (enclosedBy).
+func reachesPaymentTransport(rt http.RoundTripper) bool {
+	for range maxUnwrapDepth {
+		switch v := rt.(type) {
+		case nil:
+			return false
+		case *Transport:
+			return true
+		case interface{ Unwrap() http.RoundTripper }:
+			rt = v.Unwrap()
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // errNestedTransport is returned by a Transport whose inner RoundTripper is,
