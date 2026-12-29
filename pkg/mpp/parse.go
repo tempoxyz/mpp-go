@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/tempoxyz/mpp-go/pkg/internal/authparam"
 )
 
 // maxHeaderPayload is the maximum accepted header payload size (16 KB).
@@ -38,78 +40,33 @@ var boundAuthParams = map[string]bool{
 	"header":  true,
 }
 
-// parseAuthParams parses a comma-separated list of key=value or key="value"
-// pairs from an auth-param list (RFC 9110 §11.2). legacy reports whether the
-// raw quoted value of an auth-param bound into the challenge ID held a legacy
-// \uXXXX escape (see ErrLegacyUnicodeEscapedChallenge).
+// parseAuthParams reads the auth-param list of a Payment challenge (RFC 9110
+// §11.2) with the shared tokenizer, stopping at the next challenge of the
+// list. Names are lowercased, as they are case-insensitive. legacy reports
+// whether the raw quoted value of an auth-param bound into the challenge ID
+// held a legacy \uXXXX escape (see ErrLegacyUnicodeEscapedChallenge).
 func parseAuthParams(s string) (params map[string]string, legacy bool, err error) {
 	params = make(map[string]string)
-	for i := 0; i < len(s); {
-		for i < len(s) && (s[i] == ',' || s[i] == ' ' || s[i] == '\t') {
-			i++
-		}
-		if i >= len(s) {
-			break
-		}
-		// A token that is not followed by "=" starts the next challenge in
-		// the list (RFC 9110 §11.6.1), as in mppx.
-		if startsNextChallenge(s, i) {
-			break
-		}
-
-		start := i
-		// Auth-param names are tokens (RFC 9110 §5.6.2), as in mppx.
-		for i < len(s) && isTokenChar(s[i]) {
-			i++
-		}
-		key := s[start:i]
-		if key == "" {
-			return nil, false, fmt.Errorf("mpp: malformed auth-param")
-		}
-		// Auth-param names are case-insensitive (RFC 9110 §11.2).
-		name := strings.ToLower(key)
-
-		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-			i++
-		}
-		if i >= len(s) || s[i] != '=' {
-			return nil, false, fmt.Errorf("mpp: malformed auth-param")
-		}
-		i++
-
-		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-			i++
-		}
-
-		quoted := i < len(s) && s[i] == '"'
-		value, next, escaped, err := readAuthParamValue(s, i)
-		if err != nil {
-			return nil, false, err
-		}
+	// Legacy challenges may contain unescaped quotes in the optional
+	// description. Keep the value up to the quote and ignore the malformed,
+	// non-semantic suffix.
+	tolerate := func(p authparam.Param) bool { return strings.EqualFold(p.Name, "description") }
+	err = authparam.Each(s, tolerate, func(p authparam.Param) error {
+		name := strings.ToLower(p.Name)
 		if _, exists := params[name]; exists {
-			return nil, false, fmt.Errorf("mpp: duplicate auth-param %q", key)
+			return fmt.Errorf("mpp: duplicate auth-param %q", p.Name)
 		}
-		params[name] = value
+		params[name] = p.Value
 		// Only auth-params bound into the challenge ID matter: description
 		// and unknown extensions are not bound, so their legacy escapes
 		// only change how they display.
-		if escaped && boundAuthParams[name] {
+		if p.Legacy && boundAuthParams[name] {
 			legacy = true
 		}
-		i = next
-
-		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-			i++
-		}
-		if i < len(s) && s[i] != ',' {
-			// Legacy challenges may contain unescaped quotes in the optional
-			// description. Keep the value up to the quote and ignore the
-			// malformed, non-semantic suffix.
-			if name == "description" && quoted {
-				break
-			}
-			return nil, false, fmt.Errorf("mpp: malformed auth-param separator")
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
 	}
 	return params, legacy, nil
 }
@@ -117,260 +74,7 @@ func parseAuthParams(s string) (params map[string]string, legacy bool, err error
 // SplitAuthenticate splits a potentially merged authentication header value into
 // individual scheme values while preserving commas inside quoted auth-param values.
 func SplitAuthenticate(header string) []string {
-	header = strings.TrimSpace(header)
-	if header == "" {
-		return nil
-	}
-	var parts []string
-	inQuote := false
-	escaped := false
-	start := 0
-	for i := 0; i < len(header); i++ {
-		switch ch := header[i]; {
-		case escaped:
-			escaped = false
-		case inQuote && ch == '\\':
-			escaped = true
-		case ch == '"':
-			inQuote = !inQuote
-		case ch == ',' && !inQuote:
-			if next := nextChallengeStart(header, i+1); next >= 0 {
-				part := strings.TrimSpace(header[start:i])
-				if part != "" {
-					parts = append(parts, part)
-				}
-				start = next
-			}
-		}
-	}
-	if tail := strings.TrimSpace(header[start:]); tail != "" {
-		parts = append(parts, tail)
-	}
-	return parts
-}
-
-func nextChallengeStart(header string, start int) int {
-	for start < len(header) && (header[start] == ' ' || header[start] == '\t') {
-		start++
-	}
-	end := start
-	for end < len(header) && isTokenChar(header[end]) {
-		end++
-	}
-	if end == start {
-		return -1
-	}
-	// A bare scheme (no token68 or auth-params) ends at a comma or at the
-	// end of the field; an auth-param always has an "=".
-	if end >= len(header) || header[end] == ',' {
-		return start
-	}
-	if header[end] != ' ' && header[end] != '\t' {
-		return -1
-	}
-	// Whitespace may come before an auth-param's "=" (RFC 9110 §11.2), so a
-	// token followed by spaces or tabs and then "=" is a parameter of the
-	// current scheme, not a new one.
-	next := end
-	for next < len(header) && (header[next] == ' ' || header[next] == '\t') {
-		next++
-	}
-	if next < len(header) && header[next] == '=' {
-		return -1
-	}
-	return start
-}
-
-// startsNextChallenge reports whether s[i:] starts another challenge of a
-// WWW-Authenticate list rather than an auth-param: an auth-scheme token
-// followed by whitespace and then anything but "=" (auth-params or a
-// token68). A token followed directly by a character other than "=", by
-// whitespace and a character that can start neither an auth-param nor a
-// token68 (such as ":"), or ending the list, is left to the auth-param
-// parser, which rejects it, so malformed syntax never truncates a challenge.
-func startsNextChallenge(s string, i int) bool {
-	end := i
-	for end < len(s) && isTokenChar(s[end]) {
-		end++
-	}
-	if end == i {
-		return false
-	}
-	next := end
-	for next < len(s) && (s[next] == ' ' || s[next] == '\t') {
-		next++
-	}
-	return next > end && next < len(s) && s[next] != '=' && (isTokenChar(s[next]) || s[next] == '/')
-}
-
-// paymentChallengeStart returns the index in header just past the first
-// "Payment" auth-scheme token and the whitespace after it, or -1. As in mppx,
-// the scheme starts the value or follows a comma outside quoted strings, so a
-// Payment challenge may follow other challenges in the same value.
-func paymentChallengeStart(header string) int {
-	inQuote := false
-	escaped := false
-	for i := 0; i < len(header); i++ {
-		ch := header[i]
-		if inQuote {
-			switch {
-			case escaped:
-				escaped = false
-			case ch == '\\':
-				escaped = true
-			case ch == '"':
-				inQuote = false
-			}
-			continue
-		}
-		if ch == '"' {
-			inQuote = true
-			continue
-		}
-		end := i + len(SchemePayment)
-		if end >= len(header) || !strings.EqualFold(header[i:end], SchemePayment) || (header[end] != ' ' && header[end] != '\t') {
-			continue
-		}
-		boundary := i - 1
-		for boundary >= 0 && (header[boundary] == ' ' || header[boundary] == '\t') {
-			boundary--
-		}
-		if boundary >= 0 && header[boundary] != ',' {
-			continue
-		}
-		for end < len(header) && (header[end] == ' ' || header[end] == '\t') {
-			end++
-		}
-		return end
-	}
-	return -1
-}
-
-func isTokenChar(ch byte) bool {
-	switch {
-	case ch >= 'a' && ch <= 'z':
-		return true
-	case ch >= 'A' && ch <= 'Z':
-		return true
-	case ch >= '0' && ch <= '9':
-		return true
-	}
-	switch ch {
-	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		return true
-	default:
-		return false
-	}
-}
-
-// readAuthParamValue reads a token or quoted-string auth-param value starting
-// at start. escaped reports whether a quoted value held a legacy \uXXXX
-// escape.
-func readAuthParamValue(input string, start int) (value string, next int, escaped bool, err error) {
-	if start < len(input) && input[start] == '"' {
-		return readQuotedAuthParamValue(input, start+1)
-	}
-	// An unquoted value is a token (1*tchar, RFC 9110 §5.6.2); the caller
-	// then requires OWS and a comma or the end of the list.
-	end := start
-	for end < len(input) && isTokenChar(input[end]) {
-		end++
-	}
-	if end == start {
-		return "", 0, false, fmt.Errorf("mpp: malformed auth-param")
-	}
-	return input[start:end], end, false, nil
-}
-
-func readQuotedAuthParamValue(input string, start int) (value string, next int, escaped bool, err error) {
-	var builder strings.Builder
-	for i := start; i < len(input); {
-		switch ch := input[i]; ch {
-		case '\\':
-			i++
-			if i >= len(input) {
-				return "", 0, false, fmt.Errorf("mpp: unterminated quoted auth-param")
-			}
-			// Servers on older SDK releases wrote characters above U+00FF
-			// as \uXXXX. Record it so clients refuse to pay the challenge.
-			if isLegacyUnicodeEscape(input[i:]) {
-				escaped = true
-			}
-			// A quoted-pair quotes HTAB, SP or a visible octet only, so an
-			// escaped control character is refused as well (RFC 9110 §5.6.4).
-			if isQuotedControl(rune(input[i])) {
-				return "", 0, false, fmt.Errorf("mpp: invalid quoted-string value: control character")
-			}
-			// RFC 9110 quoted-pair: drop the backslash and keep the next
-			// octet as is. \uXXXX is not an escape, so "\u2014" reads "u2014".
-			builder.WriteByte(input[i])
-			i++
-		case '"':
-			return builder.String(), i + 1, escaped, nil
-		default:
-			if isQuotedControl(rune(ch)) {
-				return "", 0, false, fmt.Errorf("mpp: invalid quoted-string value: control character")
-			}
-			builder.WriteByte(ch)
-			i++
-		}
-	}
-	return "", 0, false, fmt.Errorf("mpp: unterminated quoted auth-param")
-}
-
-// isLegacyUnicodeEscape reports whether s, the text after a backslash in a
-// quoted-string, starts with "u" and four hex digits, the \uXXXX escape that
-// older servers wrote.
-func isLegacyUnicodeEscape(s string) bool {
-	if len(s) < 5 || s[0] != 'u' {
-		return false
-	}
-	for _, ch := range []byte(s[1:5]) {
-		if !isHexDigit(ch) {
-			return false
-		}
-	}
-	return true
-}
-
-// isQuotedControl reports whether r is a control character a quoted-string
-// cannot hold: every one but HTAB (RFC 9110 §5.6.4).
-func isQuotedControl(r rune) bool {
-	return (r < 0x20 && r != '\t') || r == 0x7f
-}
-
-// hasQuotedControl reports whether value holds a character isQuotedControl
-// refuses.
-func hasQuotedControl(value string) bool {
-	for i := 0; i < len(value); i++ {
-		if isQuotedControl(rune(value[i])) {
-			return true
-		}
-	}
-	return false
-}
-
-// checkSchemeSeparator checks the whitespace between the Payment scheme and
-// its auth-params, as mppx does. start is the index paymentChallengeStart
-// returned, just past that whitespace. challenge = auth-scheme
-// [ 1*SP ( token68 / #auth-param ) ] (RFC 9110 §11.3), so a tab may not
-// separate them; a tab after the spaces is OWS only before the comma of an
-// empty list element.
-func checkSchemeSeparator(header string, start int) error {
-	end := start
-	for end > 0 && (header[end-1] == ' ' || header[end-1] == '\t') {
-		end--
-	}
-	rest := header[end:]
-	afterSpaces := strings.TrimLeft(rest, " ")
-	if rest[0] != ' ' || (strings.HasPrefix(afterSpaces, "\t") && !strings.HasPrefix(strings.TrimLeft(afterSpaces, " \t"), ",")) {
-		return fmt.Errorf("mpp: invalid Payment scheme separator")
-	}
-	return nil
-}
-
-func isHexDigit(ch byte) bool {
-	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+	return authparam.SplitChallenges(header)
 }
 
 // ParseChallenge parses a Payment challenge from a WWW-Authenticate header
@@ -382,14 +86,14 @@ func ParseChallenge(header string) (*Challenge, error) {
 		return nil, fmt.Errorf("mpp: WWW-Authenticate header exceeds maximum size")
 	}
 
-	start := paymentChallengeStart(header)
+	start := authparam.FindScheme(header, SchemePayment)
 	if start < 0 {
 		scheme, _, _ := strings.Cut(header, " ")
 		return nil, fmt.Errorf("mpp: expected Payment scheme, got %q", scheme)
 	}
 
-	if err := checkSchemeSeparator(header, start); err != nil {
-		return nil, err
+	if !authparam.SchemeSeparatorOK(header, start) {
+		return nil, fmt.Errorf("mpp: invalid Payment scheme separator")
 	}
 
 	params, legacy, err := parseAuthParams(header[start:])
@@ -521,7 +225,7 @@ func formatAuthenticate(c *Challenge, realm string, strict bool) (string, error)
 		}
 		// Parsers refuse a quoted value with any other control character
 		// but HTAB, as mppx does, so never format one.
-		if strict && hasQuotedControl(v) {
+		if strict && authparam.HasQuotedControl(v) {
 			return fmt.Errorf("mpp: invalid %s auth-param: contains control characters", k)
 		}
 		if strict && k != "description" && hasRuneAboveLatin1(v) {
@@ -636,7 +340,7 @@ func escapeQuoted(value string) string {
 			continue
 		}
 		value = value[size:]
-		if isQuotedControl(r) {
+		if authparam.IsQuotedControl(r) {
 			continue
 		}
 		switch r {

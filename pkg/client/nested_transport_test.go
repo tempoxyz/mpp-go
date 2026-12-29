@@ -443,3 +443,132 @@ func TestTransport_OtherMethodFromForwardedContextIsPaid(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Positive(t, otherMethod.calls.Load(), "the separate request was not paid")
 }
+
+// unwrapRoundTripper is a RoundTripper wrapper that exposes what it wraps.
+type unwrapRoundTripper struct{ next http.RoundTripper }
+
+func (u unwrapRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return u.next.RoundTrip(req)
+}
+func (u unwrapRoundTripper) Unwrap() http.RoundTripper { return u.next }
+
+// A payment Transport behind RoundTrippers that implement Unwrap is refused
+// when the outer one is built, by every constructor, before anything is sent.
+func TestNewRefusesNestedPaymentTransportAtConstruction(t *testing.T) {
+	var served atomic.Int32
+	server := paidChallengeServer(spendingChallenge(t))
+	counted := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		served.Add(1)
+		return server(req)
+	})
+	innerMethod := &countingMethod{}
+	inner, err := NewHTTPTransport([]Method{innerMethod}, counted)
+	require.NoError(t, err)
+	innerClient, err := NewHTTPClient([]Method{innerMethod}, WithHTTPClient(&http.Client{Transport: counted}))
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name  string
+		inner http.RoundTripper
+	}{
+		{"direct", inner},
+		{"one wrapper", unwrapRoundTripper{inner}},
+		{"two wrappers", unwrapRoundTripper{unwrapRoundTripper{inner}}},
+		{"payment http.Client transport", innerClient.Transport},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			outer := &countingMethod{}
+			transport, err := NewHTTPTransport([]Method{outer}, test.inner)
+			require.ErrorIs(t, err, errNestedTransport)
+			assert.Nil(t, transport)
+
+			hc, err := NewHTTPClient([]Method{outer}, WithHTTPClient(&http.Client{Transport: test.inner}))
+			require.ErrorIs(t, err, errNestedTransport)
+			assert.Nil(t, hc)
+
+			c := New([]Method{outer}, WithHTTPClient(&http.Client{Transport: test.inner}))
+			require.ErrorIs(t, c.Err(), errNestedTransport)
+			req, err := http.NewRequest(http.MethodPost, "https://example.test/paid", strings.NewReader("body"))
+			require.NoError(t, err)
+			resp, err := c.Do(req)
+			assert.Nil(t, resp)
+			require.ErrorIs(t, err, errNestedTransport)
+			_, err = c.Get(context.Background(), "https://example.test/paid")
+			require.ErrorIs(t, err, errNestedTransport)
+
+			assert.Zero(t, outer.calls.Load())
+			assert.Zero(t, served.Load(), "a request was sent")
+		})
+	}
+}
+
+// A payment Transport wrapped by a RoundTripper that does not implement
+// Unwrap cannot be found when the outer one is built; it is refused when a
+// request reaches it.
+func TestNewAcceptsOpaqueWrapperAndRefusesAtRequest(t *testing.T) {
+	inner, err := NewHTTPTransport([]Method{&countingMethod{}}, paidChallengeServer(spendingChallenge(t)))
+	require.NoError(t, err)
+	opaque := roundTripFunc(func(req *http.Request) (*http.Response, error) { return inner.RoundTrip(req) })
+	c := New([]Method{&countingMethod{}}, WithHTTPClient(&http.Client{Transport: opaque}))
+	require.NoError(t, c.Err())
+	resp, err := c.Get(context.Background(), "https://example.test/paid")
+	assert.Nil(t, resp)
+	require.ErrorIs(t, err, errNestedTransport)
+}
+
+// A payment-free chain of unwrapping RoundTrippers is accepted, and one that
+// unwraps to itself does not hang construction.
+func TestNewWalksUnwrapChainsSafely(t *testing.T) {
+	server := paidChallengeServer(spendingChallenge(t))
+	_, err := NewHTTPTransport([]Method{&countingMethod{}}, unwrapRoundTripper{unwrapRoundTripper{server}})
+	require.NoError(t, err)
+
+	loop := &selfUnwrapper{}
+	_, err = NewHTTPTransport([]Method{&countingMethod{}}, loop)
+	require.NoError(t, err)
+
+	var nilWrapped unwrapRoundTripper
+	_, err = NewHTTPTransport([]Method{&countingMethod{}}, nilWrapped)
+	require.NoError(t, err)
+}
+
+type selfUnwrapper struct{}
+
+func (s *selfUnwrapper) RoundTrip(*http.Request) (*http.Response, error) { return nil, nil }
+func (s *selfUnwrapper) Unwrap() http.RoundTripper                       { return s }
+
+// Client, NewHTTPClient and NewHTTPTransport share one engine: the same
+// methods and options pay the same 402 once, whichever entry point sends it.
+func TestEntryPointsPayOnceThroughOneTransport(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		send func(t *testing.T, method Method, server http.RoundTripper) (*http.Response, error)
+	}{
+		{"Client.Get", func(t *testing.T, method Method, server http.RoundTripper) (*http.Response, error) {
+			c := New([]Method{method}, WithHTTPClient(&http.Client{Transport: server}))
+			require.NoError(t, c.Err())
+			return c.Get(context.Background(), "https://example.test/paid")
+		}},
+		{"NewHTTPClient", func(t *testing.T, method Method, server http.RoundTripper) (*http.Response, error) {
+			hc, err := NewHTTPClient([]Method{method}, WithHTTPClient(&http.Client{Transport: server}))
+			require.NoError(t, err)
+			return hc.Get("https://example.test/paid")
+		}},
+		{"NewHTTPTransport", func(t *testing.T, method Method, server http.RoundTripper) (*http.Response, error) {
+			transport, err := NewHTTPTransport([]Method{method}, server)
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+			require.NoError(t, err)
+			return transport.RoundTrip(req)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			method := &countingMethod{}
+			resp, err := test.send(t, method, paidChallengeServer(spendingChallenge(t)))
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, int32(1), method.calls.Load())
+		})
+	}
+}

@@ -44,45 +44,31 @@ func broadcastCredential(
 	return intent.Verify(ctx, credential, request)
 }
 
-// prepareCredential authenticates the echoed stateless challenge, enforces its
-// server bindings and expiry, and resolves the intent request for dispatch.
+// prepareCredential binds an issued Credential to this handler (bindCredential),
+// checks its expiry and resolves the intent for dispatch. Without a route there
+// is no request to compare, so the HMAC-authenticated echoed request is the one
+// the intent receives; every Credential that arrives with a route goes through
+// VerifyOrChallenge, whose intent receives the route's own request.
 func (m *Mpp) prepareCredential(credential *mpp.Credential) (Intent, map[string]any, error) {
-	if credential == nil {
-		return nil, nil, mpp.ErrMalformedCredential("credential is required")
-	}
-	echoedRequest, err := echoedRequestMap(credential)
+	bound, err := bindCredential(credential, routeTerms{
+		SecretKey:          m.secretKey,
+		PreviousSecretKeys: m.previousSecretKeys,
+		Realm:              m.realm,
+		Method:             m.method.Name(),
+		AcceptsIntent: func(name string) bool {
+			intent, ok := m.method.Intents()[name]
+			return ok && intent.Name() == name
+		},
+	})
 	if err != nil {
-		return nil, nil, mpp.ErrMalformedCredential(fmt.Sprintf("invalid echoed request: %v", err))
+		return nil, nil, err
 	}
 	echoed := &credential.Challenge
-	bound, err := boundChallenge(credential, echoedRequest, m.secretKey, m.previousSecretKeys)
-	if err != nil {
-		return nil, nil, mpp.ErrMalformedCredential(fmt.Sprintf("invalid echoed request: %v", err))
-	}
-	if bound == nil {
-		return nil, nil, mpp.ErrInvalidChallenge(echoed.ID, "challenge was not issued by this server")
-	}
-	if echoed.Realm != m.realm {
-		return nil, nil, mpp.ErrInvalidChallenge(echoed.ID, "realm mismatch")
-	}
-	if echoed.Method != m.method.Name() {
-		return nil, nil, mpp.ErrInvalidChallenge(echoed.ID, "method mismatch")
-	}
-	intent, ok := m.method.Intents()[echoed.Intent]
-	if !ok || intent.Name() != echoed.Intent {
-		return nil, nil, mpp.ErrInvalidChallenge(echoed.ID, "intent mismatch")
-	}
-	if echoed.Expires == "" {
-		return nil, nil, mpp.ErrInvalidChallenge(echoed.ID, "missing required expires")
-	}
-	expires, err := mpp.ParseExpires(echoed.Expires)
-	if err != nil {
-		return nil, nil, mpp.ErrInvalidChallenge(echoed.ID, "invalid expires format")
-	}
-	if credentialExpired(intent, credential, expires, time.Now()) {
+	intent := m.method.Intents()[echoed.Intent]
+	if credentialExpired(intent, credential, bound.Expires, time.Now()) {
 		return nil, nil, mpp.ErrPaymentExpired(echoed.Expires)
 	}
-	return intent, echoedRequest, nil
+	return intent, bound.Request, nil
 }
 
 // challengeExpired reports whether a challenge has expired at now. A challenge

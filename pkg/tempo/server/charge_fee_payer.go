@@ -98,10 +98,10 @@ type FeePayerPolicy struct {
 
 // resolveFeePayerPolicies returns the per-token sponsorship policies and the
 // ordered fee tokens a local fee payer may pay gas in (nil for the per-chain
-// defaults) from AllowedFeeTokens and FeePayerPolicy.
-func resolveFeePayerPolicies(config IntentConfig) (map[string]FeePayerPolicy, []common.Address, error) {
-	policy := resolveSponsorPolicy(config)
-	if config.AllowedFeeTokens == nil {
+// defaults) from the allowed fee tokens and the sponsorship policy.
+func resolveFeePayerPolicies(allowedFeeTokens []string, sponsorPolicy *FeePayerPolicy) (map[string]FeePayerPolicy, []common.Address, error) {
+	policy := resolveSponsorPolicy(sponsorPolicy)
+	if allowedFeeTokens == nil {
 		configured := defaultFeePayerPolicies()
 		for token := range configured {
 			configured[token] = policy
@@ -109,9 +109,9 @@ func resolveFeePayerPolicies(config IntentConfig) (map[string]FeePayerPolicy, []
 		policies, err := normalizeFeePayerPolicies(configured)
 		return policies, nil, err
 	}
-	configured := make(map[string]FeePayerPolicy, len(config.AllowedFeeTokens))
-	feeTokens := make([]common.Address, 0, len(config.AllowedFeeTokens))
-	for _, token := range config.AllowedFeeTokens {
+	configured := make(map[string]FeePayerPolicy, len(allowedFeeTokens))
+	feeTokens := make([]common.Address, 0, len(allowedFeeTokens))
+	for _, token := range allowedFeeTokens {
 		if !common.IsHexAddress(token) {
 			return nil, nil, fmt.Errorf("tempo server: invalid allowed fee token %q", token)
 		}
@@ -134,24 +134,24 @@ func resolveFeePayerPolicies(config IntentConfig) (map[string]FeePayerPolicy, []
 
 // resolveSponsorPolicy returns the sponsorship policy FeePayerPolicy sets
 // over the defaults; every fee token shares it.
-func resolveSponsorPolicy(config IntentConfig) FeePayerPolicy {
+func resolveSponsorPolicy(configured *FeePayerPolicy) FeePayerPolicy {
 	policy := defaultFeePayerPolicy()
-	if config.FeePayerPolicy != nil {
-		if config.FeePayerPolicy.MaxFeePerGas != nil {
-			policy.MaxFeePerGas = new(big.Int).Set(config.FeePayerPolicy.MaxFeePerGas)
+	if configured != nil {
+		if configured.MaxFeePerGas != nil {
+			policy.MaxFeePerGas = new(big.Int).Set(configured.MaxFeePerGas)
 		}
-		if config.FeePayerPolicy.MaxPriorityFeePerGas != nil {
-			policy.MaxPriorityFeePerGas = new(big.Int).Set(config.FeePayerPolicy.MaxPriorityFeePerGas)
-		} else if config.FeePayerPolicy.MaxFeePerGas != nil && policy.MaxPriorityFeePerGas.Cmp(config.FeePayerPolicy.MaxFeePerGas) > 0 {
+		if configured.MaxPriorityFeePerGas != nil {
+			policy.MaxPriorityFeePerGas = new(big.Int).Set(configured.MaxPriorityFeePerGas)
+		} else if configured.MaxFeePerGas != nil && policy.MaxPriorityFeePerGas.Cmp(configured.MaxFeePerGas) > 0 {
 			// A priority fee can never exceed the max fee, so lower the
 			// default to a MaxFeePerGas set below it.
-			policy.MaxPriorityFeePerGas = new(big.Int).Set(config.FeePayerPolicy.MaxFeePerGas)
+			policy.MaxPriorityFeePerGas = new(big.Int).Set(configured.MaxFeePerGas)
 		}
-		if config.FeePayerPolicy.MaxTotalFee != nil {
-			policy.MaxTotalFee = new(big.Int).Set(config.FeePayerPolicy.MaxTotalFee)
+		if configured.MaxTotalFee != nil {
+			policy.MaxTotalFee = new(big.Int).Set(configured.MaxTotalFee)
 			policy.defaultMaxTotalFee = false
 		}
-		policy.RejectKeyAuthorization = config.FeePayerPolicy.RejectKeyAuthorization
+		policy.RejectKeyAuthorization = configured.RejectKeyAuthorization
 	}
 	return policy
 }

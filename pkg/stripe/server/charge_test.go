@@ -825,3 +825,55 @@ func TestTransportDoesNotPayAgainAfterReplayedHeadRetry(t *testing.T) {
 	}
 	assert.Len(t, keys, 1, "Stripe idempotency keys: no second PaymentIntent")
 }
+
+// A Credential issued for one Stripe route is rejected, before Stripe sees a
+// charge, on a route whose terms differ.
+func TestChargeRejectsCredentialFromRouteWithOtherTerms(t *testing.T) {
+	t.Parallel()
+	fake := newFakeStripe(t, "succeeded")
+	payments := newServer(t, newMethod(t, fake, nil), realm, hmacSecret)
+	otherRealm := newServer(t, newMethod(t, fake, nil), "other.example.com", hmacSecret)
+	ctx := context.Background()
+
+	issuedParams := server.ChargeParams{Amount: "25.00", ExternalID: "order_1", Body: []byte(`{"q":1}`)}
+	issued, err := payments.Charge(ctx, issuedParams)
+	require.NoError(t, err)
+	payer, err := stripeclient.New(stripeclient.Config{SPT: "spt_123"})
+	require.NoError(t, err)
+	credential, err := payer.CreateCredential(ctx, issued.Challenge)
+	require.NoError(t, err)
+	authorization, err := mpp.FormatCredential(credential)
+	require.NoError(t, err)
+
+	for name, route := range map[string]struct {
+		payments *server.Mpp
+		mutate   func(*server.ChargeParams)
+	}{
+		"amount":             {payments, func(p *server.ChargeParams) { p.Amount = "26.00" }},
+		"externalId":         {payments, func(p *server.ChargeParams) { p.ExternalID = "order_2" }},
+		"missing externalId": {payments, func(p *server.ChargeParams) { p.ExternalID = "" }},
+		"body":               {payments, func(p *server.ChargeParams) { p.Body = []byte(`{"q":2}`) }},
+		"no body":            {payments, func(p *server.ChargeParams) { p.Body = nil }},
+		"metadata":           {payments, func(p *server.ChargeParams) { p.Meta = map[string]string{"plan": "pro"} }},
+		"realm":              {otherRealm, func(*server.ChargeParams) {}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			params := issuedParams
+			params.Authorization = authorization
+			route.mutate(&params)
+			result, err := route.payments.Charge(ctx, params)
+			require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+			require.NotNil(t, result)
+			assert.NotNil(t, result.Challenge, "a rejected Credential gets a fresh Challenge")
+			assert.Nil(t, result.Receipt)
+			assert.Empty(t, fake.recorded(), "Stripe is not called for a Credential from another route")
+		})
+	}
+
+	params := issuedParams
+	params.Authorization = authorization
+	result, err := payments.Charge(ctx, params)
+	require.NoError(t, err)
+	require.NotNil(t, result.Receipt)
+	assert.Len(t, fake.recorded(), 1)
+}

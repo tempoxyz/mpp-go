@@ -91,15 +91,16 @@ func (r *VerifyResult) IsChallenge() bool {
 //  1. If no authorization header, create new challenge
 //  2. Extract "Payment" scheme from Authorization header
 //  3. Parse credential (malformed-credential)
-//  4. Recompute expected challenge ID from echoed parameters via HMAC
-//  5. Constant-time compare IDs
-//  6. Verify echoed fields match (realm, method, intent name, request,
-//     opaque metadata, body digest): invalid-challenge
-//  7. Check expiry (payment-expired)
-//  8. Validate then broadcast split intents, or call legacy intent.Verify;
+//  4. Bind the echoed Challenge to this route (bindCredential): recompute
+//     the Challenge ID from the echoed parameters via HMAC and compare it in
+//     constant time, then verify the echoed fields match the route's own
+//     (realm, method, intent name, request, opaque metadata, body digest):
+//     invalid-challenge
+//  5. Check expiry (payment-expired)
+//  6. Validate then broadcast split intents, or call legacy intent.Verify;
 //     the method reports replays (invalid-challenge) before verifying the
 //     payment (verification-failed or invalid-payload)
-//  9. Return result
+//  7. Return result
 //
 // This is the check order the core specification sets. Every rejected
 // credential gets a fresh Challenge, except a method's verification-failed
@@ -198,73 +199,24 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 		return challengeResultError(challenge, mpp.ErrMalformedCredential(err.Error()))
 	}
 
-	// 4-5. Recompute expected challenge ID and constant-time compare.
-	// Reconstruct the echoed challenge request from base64.
-	echoedRequest, err := echoedRequestMap(credential)
+	// 4-6. Bind the echoed Challenge to this route: authenticate its ID, then
+	// compare realm, method, intent, request, expiry, opaque metadata and body
+	// digest with the server's own settings. The method below is handed the
+	// route's request (bound.Request), never the echo.
+	bound, err := bindCredential(credential, routeTerms{
+		SecretKey:          params.SecretKey,
+		PreviousSecretKeys: params.PreviousSecretKeys,
+		Realm:              params.Realm,
+		Method:             params.Method,
+		AcceptsIntent:      func(name string) bool { return name == params.Intent.Name() },
+		Route:              &routeRequest{Request: params.Request, Meta: params.Meta, Body: params.Body},
+	})
 	if err != nil {
-		return challengeResultError(
-			challenge,
-			mpp.ErrMalformedCredential(fmt.Sprintf("invalid echoed request: %v", err)),
-		)
-	}
-
-	echoedChallenge, err := boundChallenge(credential, echoedRequest, params.SecretKey, params.PreviousSecretKeys)
-	if err != nil {
-		return challengeResultError(
-			challenge,
-			mpp.ErrMalformedCredential(fmt.Sprintf("invalid echoed request: %v", err)),
-		)
-	}
-
-	if echoedChallenge == nil {
-		return challengeResultError(challenge, mpp.ErrInvalidChallenge(
-			credential.Challenge.ID,
-			"challenge was not issued by this server",
-		))
-	}
-
-	// 6. Verify echoed fields match.
-	echoed := &credential.Challenge
-	if echoed.Realm != params.Realm {
-		return challengeResultError(challenge, mpp.ErrInvalidChallenge(echoed.ID, "realm mismatch"))
-	}
-	if echoed.Method != params.Method {
-		return challengeResultError(challenge, mpp.ErrInvalidChallenge(echoed.ID, "method mismatch"))
-	}
-	if echoed.Intent != params.Intent.Name() {
-		return challengeResultError(challenge, mpp.ErrInvalidChallenge(echoed.ID, "intent mismatch"))
-	}
-
-	if !requestBindingEqual(echoedRequest, params.Request) {
-		return challengeResultError(challenge, mpp.ErrInvalidChallenge(
-			echoed.ID,
-			"credential request does not match this route's requirements",
-		))
-	}
-	if echoed.Expires == "" {
-		return challengeResultError(
-			challenge,
-			mpp.ErrInvalidChallenge(echoed.ID, "missing required expires"),
-		)
-	}
-	expiresTime, err := mpp.ParseExpires(echoed.Expires)
-	if err != nil {
-		return challengeResultError(
-			challenge,
-			mpp.ErrInvalidChallenge(echoed.ID, "invalid expires format"),
-		)
-	}
-	// The nonce is authenticated by the echoed HMAC, not compared with the
-	// fresh challenge. Application metadata must still match exactly.
-	if !maps.Equal(applicationMeta(echoed.Opaque), params.Meta) {
-		return challengeResultError(challenge, mpp.ErrInvalidChallenge(
-			echoed.ID,
-			"credential opaque metadata does not match this route's requirements",
-		))
-	}
-	if err := verifyBodyDigest(echoed.ID, echoed.Digest, params.Body); err != nil {
 		return challengeResultError(challenge, err)
 	}
+	echoed := &credential.Challenge
+	echoedChallenge := bound.Challenge
+	expiresTime := bound.Expires
 	// A Credential sent again after its payment settled for this same
 	// request, such as when its response was lost, gets the original
 	// Receipt once instead of settling again (see paymentreplay.Applies).
@@ -297,7 +249,7 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 	if recoverable {
 		broadcastCtx = paymentreplay.WithRecoverable(ctx, replayRequest)
 	}
-	receipt, err := broadcastCredential(broadcastCtx, params.Intent, credential, params.Request)
+	receipt, err := broadcastCredential(broadcastCtx, params.Intent, credential, bound.Request)
 	if err != nil {
 		// A duplicate of a Credential whose payment already settled for this
 		// request gets that payment's Receipt once instead of the replay
