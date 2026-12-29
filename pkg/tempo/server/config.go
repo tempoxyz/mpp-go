@@ -34,18 +34,28 @@ type Config struct {
 	// as tempo.ChainIDMainnet or tempo.ChainIDModerato.
 	ChainID int64
 	// FeePayer requests sponsorship on every route. A method with a fee payer
-	// (FeePayerSigner, FeePayerPrivateKey, FeePayerURL or HostedFeePayer)
-	// sponsors every route anyway, unless a route sets
+	// (Sponsorship.Payer, or the deprecated FeePayerSigner, FeePayerPrivateKey,
+	// FeePayerURL or HostedFeePayer) sponsors every route anyway, unless a route sets
 	// ChargeParams.DisableFeePayer, as in mppx; New rejects FeePayer without
 	// a fee payer, except with a Relay, which sponsors charges itself.
 	FeePayer bool
+	// Sponsorship configures the fee payer, allowed fee tokens and sponsorship
+	// limits as one typed value; see Sponsorship. It replaces FeePayerSigner,
+	// FeePayerPrivateKey, FeePayerURL, HostedFeePayer, AllowedFeeTokens,
+	// FeePayerPolicy and FeeToken; setting any of those with it is an error.
+	// With Intent, configure Sponsorship on its IntentConfig instead.
+	Sponsorship *Sponsorship
 	// FeePayerURL sponsors charges through a hosted fee-payer service at this
 	// JSON-RPC URL (shorthand for HostedFeePayer{URL: FeePayerURL}). The
 	// server asks it to co-sign with eth_fillTransaction, then simulates and
 	// broadcasts the transaction itself; challenges no longer carry it.
+	//
+	// Deprecated: use Sponsorship with a URLFeePayer.
 	FeePayerURL string
 	// HostedFeePayer sponsors charges through a hosted fee-payer service with
 	// request headers; see HostedFeePayer.
+	//
+	// Deprecated: use Sponsorship with a *HostedFeePayer as its Payer.
 	HostedFeePayer *HostedFeePayer
 	// SupportedModes limits the credential submission modes advertised to clients.
 	SupportedModes []tempo.ChargeMode
@@ -61,16 +71,26 @@ type Config struct {
 	// RPCURL is used to build an RPC client when RPC is nil.
 	RPCURL string
 	// FeePayerSigner co-signs sponsored transactions locally when provided.
+	//
+	// Deprecated: use Sponsorship with a SignerFeePayer.
 	FeePayerSigner *temposigner.Signer
 	// FeePayerPrivateKey constructs FeePayerSigner when FeePayerSigner is nil.
+	//
+	// Deprecated: use Sponsorship with a LocalKeyFeePayer.
 	FeePayerPrivateKey string
 	// AllowedFeeTokens lists the fee tokens this verifier will sponsor; see
 	// IntentConfig.AllowedFeeTokens.
+	//
+	// Deprecated: use Sponsorship.AllowedFeeTokens.
 	AllowedFeeTokens []string
 	// FeePayerPolicy sets the sponsorship limits for every allowed fee token;
 	// see IntentConfig.FeePayerPolicy.
+	//
+	// Deprecated: use Sponsorship.Policy.
 	FeePayerPolicy *FeePayerPolicy
 	// FeeToken fixes the fee token a local fee payer pays gas in; see IntentConfig.FeeToken.
+	//
+	// Deprecated: use the FeeToken of a LocalKeyFeePayer or SignerFeePayer.
 	FeeToken string
 	// Store is required to verify payments. Use a persistent store shared by all
 	// replicas, implementing tempo.AtomicStore, with no eviction of replay
@@ -97,10 +117,77 @@ type Config struct {
 	Relay *RelayConfig
 }
 
+// legacySponsorship returns the deprecated flat fee-payer fields.
+func (c Config) legacySponsorship() legacySponsorship {
+	return legacySponsorship{
+		signer:           c.FeePayerSigner,
+		privateKey:       c.FeePayerPrivateKey,
+		url:              c.FeePayerURL,
+		hosted:           c.HostedFeePayer,
+		allowedFeeTokens: c.AllowedFeeTokens,
+		policy:           c.FeePayerPolicy,
+		feeToken:         c.FeeToken,
+	}
+}
+
+// Validate checks the whole configuration without building anything: the
+// combinations of Intent, Relay and the broadcast options, Currencies, the
+// replay Store, and the fee sponsorship (Sponsorship, or the deprecated flat
+// fields mapped onto one, never both). New runs it first and returns its
+// error, so call it only to check a configuration early. It reports the first
+// problem it finds.
+func (c Config) Validate() error {
+	if c.Intent != nil && c.Relay != nil {
+		return fmt.Errorf("tempo server: Config.Intent cannot be combined with Relay; the relay verifies credentials")
+	}
+	// A relay verifies credentials itself, without the check that a late
+	// hash or zone credential settled before its challenge expired.
+	if c.Relay != nil && c.CredentialGrace != 0 {
+		return fmt.Errorf("tempo server: CredentialGrace is not supported with Relay")
+	}
+	// A relay broadcasts credentials itself, so the local broadcast that
+	// runs these never does.
+	if c.Relay != nil && (c.PrepareBroadcast != nil || (c.SimulateBeforeBroadcast != nil && !*c.SimulateBeforeBroadcast)) {
+		return fmt.Errorf("tempo server: PrepareBroadcast and SimulateBeforeBroadcast false are not supported with Relay")
+	}
+	if _, err := resolveCurrencies(c.Currencies, c.ChainID); err != nil {
+		return err
+	}
+	if c.Intent != nil {
+		if c.Sponsorship != nil || c.FeePayerURL != "" || c.HostedFeePayer != nil {
+			return fmt.Errorf("tempo server: configure Sponsorship, FeePayerURL or HostedFeePayer on the IntentConfig of Config.Intent")
+		}
+		if c.PrepareBroadcast != nil || c.SimulateBeforeBroadcast != nil {
+			return fmt.Errorf("tempo server: configure PrepareBroadcast and SimulateBeforeBroadcast on the IntentConfig of Config.Intent")
+		}
+		return nil
+	}
+	if c.Relay == nil && !hasReplayStore(c.Store) {
+		return fmt.Errorf("tempo server: a shared persistent replay Store is required; use MemoryStore only for single-process development")
+	}
+	if _, err := resolveSponsorship(c.legacySponsorship(), c.Sponsorship); err != nil {
+		return err
+	}
+	// A relay sponsors charges itself, so FeePayer alone requests it there.
+	if c.FeePayer && c.Relay == nil && !c.sponsorshipHasPayer() {
+		return fmt.Errorf("tempo server: FeePayer requires a fee payer; configure Sponsorship.Payer, FeePayerSigner, FeePayerPrivateKey, FeePayerURL or HostedFeePayer")
+	}
+	return nil
+}
+
+// sponsorshipHasPayer reports whether Config names a fee payer, typed or
+// through the deprecated fields. It assumes the sponsorship is valid.
+func (c Config) sponsorshipHasPayer() bool {
+	if c.Sponsorship != nil {
+		return c.Sponsorship.Payer != nil
+	}
+	return c.FeePayerSigner != nil || c.FeePayerPrivateKey != "" || c.FeePayerURL != "" || c.HostedFeePayer != nil
+}
+
 // New constructs a Tempo charge method from one config struct. It returns an
-// error when the configuration is invalid: a missing replay Store (without
-// Relay), an invalid currency or fee-payer configuration, Intent combined
-// with Relay, or local broadcast options (PrepareBroadcast,
+// error when Validate rejects the configuration: a missing replay Store
+// (without Relay), an invalid currency or fee-payer configuration, Intent
+// combined with Relay, or local broadcast options (PrepareBroadcast,
 // SimulateBeforeBroadcast) combined with Relay or Intent. Without Recipient
 // it logs a warning, since only routes that set ChargeParams.Recipient can
 // then be paid.
@@ -110,20 +197,7 @@ type Config struct {
 // inferred from RPCURL when ChainID is zero. With no custom RPC, it defaults
 // to mainnet.
 func New(config Config) (*Method, error) {
-	if config.Intent != nil && config.Relay != nil {
-		return nil, fmt.Errorf("tempo server: Config.Intent cannot be combined with Relay; the relay verifies credentials")
-	}
-	// A relay verifies credentials itself, without the check that a late
-	// hash or zone credential settled before its challenge expired.
-	if config.Relay != nil && config.CredentialGrace != 0 {
-		return nil, fmt.Errorf("tempo server: CredentialGrace is not supported with Relay")
-	}
-	// A relay broadcasts credentials itself, so the local broadcast that
-	// runs these never does.
-	if config.Relay != nil && (config.PrepareBroadcast != nil || (config.SimulateBeforeBroadcast != nil && !*config.SimulateBeforeBroadcast)) {
-		return nil, fmt.Errorf("tempo server: PrepareBroadcast and SimulateBeforeBroadcast false are not supported with Relay")
-	}
-	if _, err := resolveCurrencies(config.Currencies, config.ChainID); err != nil {
+	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 	methodConfig := methodConfig{
@@ -136,12 +210,6 @@ func New(config Config) (*Method, error) {
 		SupportedModes: append([]tempo.ChargeMode(nil), config.SupportedModes...),
 		Zones:          config.Zones,
 	}
-	if config.Intent != nil && (config.FeePayerURL != "" || config.HostedFeePayer != nil) {
-		return nil, fmt.Errorf("tempo server: configure FeePayerURL or HostedFeePayer on the IntentConfig of Config.Intent")
-	}
-	if config.Intent != nil && (config.PrepareBroadcast != nil || config.SimulateBeforeBroadcast != nil) {
-		return nil, fmt.Errorf("tempo server: configure PrepareBroadcast and SimulateBeforeBroadcast on the IntentConfig of Config.Intent")
-	}
 	if methodConfig.Intent == nil {
 		buildIntent := NewIntent
 		if config.Relay != nil {
@@ -150,6 +218,7 @@ func New(config Config) (*Method, error) {
 		intent, err := buildIntent(IntentConfig{
 			RPC:                config.RPC,
 			RPCURL:             config.RPCURL,
+			Sponsorship:        config.Sponsorship,
 			FeePayerSigner:     config.FeePayerSigner,
 			FeePayerPrivateKey: config.FeePayerPrivateKey,
 			AllowedFeeTokens:   config.AllowedFeeTokens,
@@ -186,7 +255,7 @@ func New(config Config) (*Method, error) {
 		return method, nil
 	}
 	if config.FeePayer && !methodConfig.Intent.sponsors() {
-		return nil, fmt.Errorf("tempo server: FeePayer requires a fee payer; configure FeePayerSigner, FeePayerPrivateKey, FeePayerURL or HostedFeePayer")
+		return nil, fmt.Errorf("tempo server: FeePayer requires a fee payer; configure Sponsorship.Payer, FeePayerSigner, FeePayerPrivateKey, FeePayerURL or HostedFeePayer")
 	}
 	if !hasReplayStore(methodConfig.Intent.store) {
 		return nil, fmt.Errorf("tempo server: a replay Store is required")
