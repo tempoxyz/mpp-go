@@ -1,0 +1,202 @@
+name: Daily conformance
+
+# Runs the cross-SDK conformance suite (tempoxyz/mpp-tools) once a day against
+# the source of this repository's main branch: the suite's Go adapter is built
+# with a replace directive on this checkout instead of the pinned release. A
+# failing run opens one issue (or comments on the open one); a passing run
+# comments on and closes it.
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  ISSUE_TITLE: Daily conformance check failing on main
+  ISSUE_LABEL: conformance
+
+jobs:
+  conformance:
+    name: Go adapter conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # Secure runner
+      issues: write # open, comment on and close the tracking issue
+    env:
+      SDK_PATH: ${{ github.workspace }}/sdk
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - name: Set report directory
+        run: echo "REPORT_DIR=$RUNNER_TEMP/conformance" >> "$GITHUB_ENV"
+      - name: Checkout SDK
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: sdk
+          persist-credentials: false
+      - name: Checkout conformance suite
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tempoxyz/mpp-tools
+          path: mpp-tools
+          persist-credentials: false
+      # Python, uv, Node.js and Go, as the suite's own jobs set them up.
+      - name: Setup conformance adapter
+        uses: ./mpp-tools/.github/actions/setup-conformance # zizmor: ignore[self-repository] This action runs from the conformance suite checkout.
+        with:
+          adapter: go
+          conformance-directory: mpp-tools/conformance
+          setup-node: "true"
+      - name: Install conformance runner dependencies
+        working-directory: mpp-tools/conformance
+        run: make install-runner
+      # The suite's script runs go mod edit -replace
+      # github.com/tempoxyz/mpp-go=$SDK_PATH (with the matching -require) and
+      # go mod tidy in the adapter.
+      - name: Point the Go adapter at the SDK checkout
+        working-directory: mpp-tools/conformance
+        run: |
+          uv run --locked python scripts/use_local_sdk.py --adapter go --sdk-path "$SDK_PATH"
+          cd adapters/go
+          replaced=$(go list -m -f '{{if .Replace}}{{.Replace.Dir}}{{end}}' github.com/tempoxyz/mpp-go)
+          if [ "$replaced" != "$SDK_PATH" ]; then
+            echo "Go adapter resolves mpp-go from '${replaced:-the module cache}', expected $SDK_PATH" >&2
+            exit 1
+          fi
+          echo "Go adapter builds mpp-go from $replaced"
+          go mod download
+          go build -o adapter .
+      # Every target runs even when an earlier one fails, so one report lists
+      # all failures. Only the targets one adapter can run are listed: vectors
+      # (with the Tempo node vectors), flows, server verification and pairs.
+      - name: Run conformance
+        working-directory: mpp-tools/conformance
+        env:
+          CONFORMANCE_PREBUILT: go
+          MPP_COVERAGE: "1"
+        run: |
+          mkdir -p "$REPORT_DIR"
+          failed=0
+          run_target() {
+            local name=$1
+            shift
+            echo "::group::$name"
+            set +e
+            uv run --locked python "$@" 2>&1 | tee "$REPORT_DIR/$name.log"
+            local status=${PIPESTATUS[0]}
+            set -e
+            echo "::endgroup::"
+            echo "$status" > "$REPORT_DIR/$name.status"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::$name conformance failed (exit $status)"
+              failed=1
+            fi
+          }
+          run_target vectors scripts/vector_runner.py --adapter go --tempo-node
+          run_target flows scripts/flow_runner.py --adapter go
+          run_target server-verify scripts/server_verify_runner.py --adapter go
+          # An SDK change that fixes a recorded expected failure is reported by
+          # the suite, not failed, until mpp-tools drops the entry.
+          run_target pair scripts/pair_runner.py --adapter go --allow-xpass
+          exit "$failed"
+      - name: Summarize results
+        if: ${{ !cancelled() }}
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p "$REPORT_DIR"
+          sdk_sha=$(git -C "$SDK_PATH" rev-parse HEAD 2>/dev/null || echo unknown)
+          tools_sha=$(git -C "$GITHUB_WORKSPACE/mpp-tools" rev-parse HEAD 2>/dev/null || echo unknown)
+          {
+            echo "**mpp-go:** \`$sdk_sha\` (main)"
+            echo "**mpp-tools:** \`$tools_sha\`"
+            echo "**Run:** $RUN_URL"
+            echo
+            echo "| Target | Result | Details |"
+            echo "| --- | --- | --- |"
+          } > "$REPORT_DIR/summary.md"
+          ran=0
+          for name in vectors flows server-verify pair; do
+            detail=
+            if [ -f "$REPORT_DIR/$name.status" ]; then
+              ran=1
+              status=$(cat "$REPORT_DIR/$name.status")
+              detail=$(sed 's/\x1b\[[0-9;]*m//g' "$REPORT_DIR/$name.log" | grep -E '^(PASSED|FAILED|Pair scenarios)' | tail -n 1 || true)
+              if [ "$status" -eq 0 ]; then result=pass; else result="fail (exit $status)"; fi
+            else
+              result="not run"
+            fi
+            echo "| $name | $result | ${detail:-n/a} |" >> "$REPORT_DIR/summary.md"
+          done
+          if [ "$ran" -eq 0 ]; then
+            {
+              echo
+              echo "The job failed before any conformance target ran (checkout, setup or adapter build). See the run log."
+            } >> "$REPORT_DIR/summary.md"
+          fi
+          for name in vectors flows server-verify pair; do
+            if [ -f "$REPORT_DIR/$name.status" ] && [ "$(cat "$REPORT_DIR/$name.status")" -ne 0 ]; then
+              sed 's/\x1b\[[0-9;]*m//g' "$REPORT_DIR/$name.log" > "$REPORT_DIR/$name.plain"
+              {
+                echo
+                echo "### $name failures"
+                echo
+                echo '```'
+                if grep -qE 'FAIL|\[fail\]|^ +[0-9]+\) ' "$REPORT_DIR/$name.plain"; then
+                  grep -E 'FAIL|\[fail\]|^ +[0-9]+\) |^ +(step |actual|expected|URLError)' "$REPORT_DIR/$name.plain" | head -n 60 || true
+                else
+                  tail -n 40 "$REPORT_DIR/$name.plain"
+                fi
+                echo '```'
+              } >> "$REPORT_DIR/summary.md"
+            fi
+          done
+          # Issue and comment bodies are limited to 65536 characters.
+          if [ "$(wc -c < "$REPORT_DIR/summary.md")" -gt 50000 ]; then
+            head -c 50000 "$REPORT_DIR/summary.md" > "$REPORT_DIR/summary.trimmed"
+            printf '\n\n(truncated; see the run log)\n' >> "$REPORT_DIR/summary.trimmed"
+            mv "$REPORT_DIR/summary.trimmed" "$REPORT_DIR/summary.md"
+          fi
+          cat "$REPORT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Open, update or close the tracking issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issues=$(gh issue list --state open --label "$ISSUE_LABEL" --limit 100 --json number,title)
+          open_issues=$(jq -r --arg title "$ISSUE_TITLE" '[.[] | select(.title == $title)] | sort_by(.number) | .[].number' <<< "$issues")
+          first=$(head -n 1 <<< "$open_issues")
+
+          if [ "$JOB_STATUS" != success ]; then
+            summary="$REPORT_DIR/summary.md"
+            if [ ! -f "$summary" ]; then
+              printf 'The conformance job failed.\n\n**Run:** %s\n' "$RUN_URL" > "$summary"
+            fi
+            if [ -n "$first" ]; then
+              gh issue comment "$first" --body-file "$summary"
+              echo "Commented on #$first"
+            else
+              labels=$(gh label list --limit 200 --json name --jq '.[].name')
+              if ! grep -qx "$ISSUE_LABEL" <<< "$labels"; then
+                gh label create "$ISSUE_LABEL" --color B60205 --description "Daily conformance check failing"
+              fi
+              gh issue create --title "$ISSUE_TITLE" --label "$ISSUE_LABEL" --body-file "$summary"
+            fi
+          else
+            for number in $open_issues; do
+              gh issue close "$number" --comment "Conformance passing again on main. Run: $RUN_URL"
+              echo "Closed #$number"
+            done
+          fi
