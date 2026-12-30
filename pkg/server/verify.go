@@ -132,11 +132,11 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 		}
 	}
 	meta := maps.Clone(params.Meta)
-	if issuer, ok := params.Intent.(ExpiryGraceIssuer); ok && issuer.IssuesExpiryGrace() {
+	if marker := issuedExpiryGrace(params.Intent); marker != "" {
 		if meta == nil {
 			meta = make(map[string]string)
 		}
-		meta[expiryGraceKey] = expiryGraceValue
+		meta[expiryGraceKey] = marker
 	}
 	if !params.DisableChallengeNonce {
 		if meta == nil {
@@ -453,7 +453,9 @@ const maxCredentialBytes = 64 * 1024
 // Challenge issued without it never gets that grace.
 const expiryGraceKey = challengemeta.ExpiryGraceKey
 
-// expiryGraceValue is the value of expiryGraceKey on a marked Challenge.
+// expiryGraceValue is the value of expiryGraceKey on a Challenge for an
+// ExpiryGraceIssuer. One for an intent with IntentHooks.CredentialGrace binds
+// the length of the grace instead (challengemeta.ExpiryGraceLengthValue).
 const expiryGraceValue = challengemeta.ExpiryGraceValue
 
 // hasExpiryGrace reports whether opaque carries the expiry grace marker, from
