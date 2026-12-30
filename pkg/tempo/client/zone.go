@@ -171,6 +171,11 @@ func (e *ZoneWithdrawalUnknownError) Error() string {
 	return message
 }
 
+// Is makes the error match the sentinel for funds that may have moved.
+func (e *ZoneWithdrawalUnknownError) Is(target error) bool {
+	return target == paymentctx.ErrFundsMoved
+}
+
 // Unwrap returns the send error.
 func (e *ZoneWithdrawalUnknownError) Unwrap() error {
 	return e.Err
@@ -757,7 +762,7 @@ func (m *Method) blockedZoneWithdrawalError(withdrawal *zoneWithdrawal) error {
 // after its challenge, expiring at expires, could no longer be redeemed. It
 // stays retained: paying its terms again would pay twice.
 func zoneSettledExpiredError(senderTag common.Hash, expires string) error {
-	return fmt.Errorf("tempo client: Zone withdrawal %s settled, but its credential can no longer be redeemed; reconcile it before resetting it with ResetZoneWithdrawal: %w", senderTag.Hex(), mpp.ErrPaymentExpired(expires))
+	return paymentctx.FundsMoved(fmt.Errorf("tempo client: Zone withdrawal %s settled, but its credential can no longer be redeemed; reconcile it before resetting it with ResetZoneWithdrawal: %w", senderTag.Hex(), mpp.ErrPaymentExpired(expires)))
 }
 
 // redeemable reports whether a credential for a challenge expiring at expires

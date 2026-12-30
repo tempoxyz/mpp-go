@@ -18,6 +18,15 @@ func TestOrigin(t *testing.T) {
 	assert.Equal(t, "https://api.example.com", Origin(WithOrigin(ctx, "https://api.example.com")))
 }
 
+func TestFundsMoved(t *testing.T) {
+	cause := errors.New("expired")
+	err := FundsMoved(cause)
+	assert.EqualError(t, err, "expired")
+	require.ErrorIs(t, err, ErrFundsMoved)
+	require.ErrorIs(t, err, cause)
+	assert.NotErrorIs(t, cause, ErrFundsMoved)
+}
+
 func TestRetryPendingRetriesUpToTheLimit(t *testing.T) {
 	calls := 0
 	_, err := RetryPending(context.Background(), 3, func() (int, error) {
