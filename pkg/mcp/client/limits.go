@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	mppclient "github.com/tempoxyz/mpp-go/pkg/client"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
@@ -38,20 +41,31 @@ func WithMaxResends(ctx context.Context, n int) context.Context {
 	return context.WithValue(ctx, maxResendsKey{}, n)
 }
 
-// callLimits counts the new and resent Credentials of one tool call against
-// its limits, as mppx's McpClient. createCredential changes it only while it
-// holds its lock.
-type callLimits struct {
-	maxPayments, maxResends *int
+// callCounts is what one tool call paid and sent. Payment layers stacked on
+// one client share it, through the context of the call each hands the next, so
+// the limits bound the call rather than each layer: the tightest one holds.
+type callCounts struct {
+	session *mcp.ClientSession
 
+	mu                      sync.Mutex
+	maxPayments, maxResends *int
 	// payments counts the Credentials created in the call, or that failed to
 	// be created after funds may have moved, and those a hook returned.
 	payments int
 	// resends counts the Credentials sent again in the call.
 	resends int
 	// sent holds the Credentials sent in the call and not refused, by the key
-	// of the Challenge each pays. It is only filled when a limit is set.
+	// of the Challenge each pays.
 	sent map[string]*mpp.Credential
+}
+
+type callCountsKey struct{}
+
+// callLimits checks one payment layer's part of a tool call against the
+// call's limits, as mppx's McpClient. createCredential changes it only while
+// it holds its lock.
+type callLimits struct {
+	counts *callCounts
 	// own and ownErr are what the method created for the Challenge being
 	// paid: own is a copy, since a hook may change the one it gets.
 	own    *mpp.Credential
@@ -64,57 +78,94 @@ type callLimits struct {
 }
 
 // callLimits returns the limits of a tool call made with ctx: its innermost
-// WithMaxPayments and WithMaxResends, else the configured ones.
-func (config *Config) callLimits(ctx context.Context) (*callLimits, error) {
-	limits := &callLimits{maxPayments: config.MaxPayments, maxResends: config.MaxResends}
-	if err := limits.check(); err != nil {
-		return nil, err
+// WithMaxPayments and WithMaxResends, else the configured ones. It joins the
+// counts of the payment layer that handed the call to this one, if any. own is
+// ctx for this layer's hooks and methods, whose tool calls count afresh, and
+// next is ctx for the rest of this call.
+func (config *Config) callLimits(ctx context.Context, session *mcp.ClientSession) (limits *callLimits, own, next context.Context, err error) {
+	maxPayments, maxResends := config.MaxPayments, config.MaxResends
+	if err := checkLimits(maxPayments, maxResends); err != nil {
+		return nil, nil, nil, err
 	}
 	if n, ok := ctx.Value(maxPaymentsKey{}).(int); ok {
-		limits.maxPayments = &n
+		maxPayments = &n
 	}
 	if n, ok := ctx.Value(maxResendsKey{}).(int); ok {
-		limits.maxResends = &n
+		maxResends = &n
 	}
-	if err := limits.check(); err != nil {
-		return nil, err
+	if err := checkLimits(maxPayments, maxResends); err != nil {
+		return nil, nil, nil, err
 	}
-	if limits.limited() {
-		limits.sent = map[string]*mpp.Credential{}
+	own = ctx
+	counts, _ := ctx.Value(callCountsKey{}).(*callCounts)
+	if counts != nil {
+		own = context.WithValue(ctx, callCountsKey{}, (*callCounts)(nil))
 	}
-	return limits, nil
+	if counts == nil || counts.session != session {
+		counts = &callCounts{session: session, sent: map[string]*mpp.Credential{}}
+	}
+	counts.mu.Lock()
+	defer counts.mu.Unlock()
+	counts.maxPayments = tightest(counts.maxPayments, maxPayments)
+	counts.maxResends = tightest(counts.maxResends, maxResends)
+	return &callLimits{counts: counts}, own, context.WithValue(own, callCountsKey{}, counts), nil
 }
 
-func (l *callLimits) check() error {
-	if l.maxPayments != nil && *l.maxPayments < 0 {
-		return fmt.Errorf("mpp: MaxPayments must be a non-negative integer, got %d", *l.maxPayments)
+func checkLimits(maxPayments, maxResends *int) error {
+	if maxPayments != nil && *maxPayments < 0 {
+		return fmt.Errorf("mpp: MaxPayments must be a non-negative integer, got %d", *maxPayments)
 	}
-	if l.maxResends != nil && *l.maxResends < 0 {
-		return fmt.Errorf("mpp: MaxResends must be a non-negative integer, got %d", *l.maxResends)
+	if maxResends != nil && *maxResends < 0 {
+		return fmt.Errorf("mpp: MaxResends must be a non-negative integer, got %d", *maxResends)
 	}
 	return nil
 }
 
-func (l *callLimits) limited() bool { return l.maxPayments != nil || l.maxResends != nil }
+// tightest returns the lower of two limits, nil meaning none.
+func tightest(a, b *int) *int {
+	if a == nil || (b != nil && *b < *a) {
+		return b
+	}
+	return a
+}
 
 // mayPay reports whether the call may make another payment, and otherwise
 // records that maxPayments stopped it.
 func (l *callLimits) mayPay() bool {
-	if l.maxPayments != nil && l.payments >= *l.maxPayments {
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	return l.mayPayLocked()
+}
+
+func (l *callLimits) mayPayLocked() bool {
+	if l.counts.maxPayments != nil && l.counts.payments >= *l.counts.maxPayments {
 		l.exceeded = limitMaxPayments
 		return false
 	}
 	return true
 }
 
+// pay counts a payment, unless mayPay reports false.
+func (l *callLimits) pay() bool {
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	if !l.mayPayLocked() {
+		return false
+	}
+	l.counts.payments++
+	return true
+}
+
 // resend counts a Credential about to be sent again. It reports false, and
 // records that maxResends stopped the call, when the call may send none.
 func (l *callLimits) resend() bool {
-	if l.maxResends != nil && l.resends >= *l.maxResends {
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	if l.counts.maxResends != nil && l.counts.resends >= *l.counts.maxResends {
 		l.exceeded = limitMaxResends
 		return false
 	}
-	l.resends++
+	l.counts.resends++
 	return true
 }
 
@@ -122,17 +173,21 @@ func (l *callLimits) resend() bool {
 // payment from the moment it starts. One that failed is not counted, unless
 // funds may have moved, so an OnChallenge hook may replace it.
 func (l *callLimits) create(create func(failed func(error)) (*mpp.Credential, error)) (*mpp.Credential, error) {
-	l.payments++
+	if !l.pay() {
+		return nil, errors.New("mpp: tool call reached maxPayments")
+	}
 	moved := false
 	credential, err := create(func(err error) { moved = moved || mayHaveMovedFunds(err) })
 	if err != nil {
 		if !moved {
-			l.payments--
+			l.counts.mu.Lock()
+			l.counts.payments--
+			l.counts.mu.Unlock()
 		}
 		l.ownErr = err
 		return credential, err
 	}
-	if l.limited() && credential != nil {
+	if credential != nil {
 		// An error here is reported when the Credential is sent.
 		l.own, _ = canonicalCredential(credential)
 	}
@@ -152,24 +207,34 @@ func mayHaveMovedFunds(err error) bool {
 // It reports false when that payment is over maxPayments: the method's
 // Credential, or the error creating it, is then the one to reconcile.
 func (l *callLimits) send(key string, credential *mpp.Credential) bool {
-	if !l.limited() {
-		return true
+	if (l.own == nil || !samePayment(l.own, credential)) && !l.pay() {
+		l.unsent = l.own
+		return false
 	}
-	if l.own == nil || !samePayment(l.own, credential) {
-		if !l.mayPay() {
-			l.unsent = l.own
-			return false
-		}
-		l.payments++
-	}
-	l.sent[key] = credential
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	l.counts.sent[key] = credential
 	return true
+}
+
+// sentFor returns the Credential to send again for the Challenge key names:
+// with a limit set, the one the call sent for it and the server did not
+// refuse, else nil.
+func (l *callLimits) sentFor(key string) *mpp.Credential {
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	if l.counts.maxPayments == nil && l.counts.maxResends == nil {
+		return nil
+	}
+	return l.counts.sent[key]
 }
 
 // refuse forgets credential, which the server refused, so it is not sent
 // again for its Challenge.
 func (l *callLimits) refuse(credential *mpp.Credential) {
-	maps.DeleteFunc(l.sent, func(_ string, sent *mpp.Credential) bool { return sent == credential })
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	maps.DeleteFunc(l.counts.sent, func(_ string, sent *mpp.Credential) bool { return samePayment(sent, credential) })
 }
 
 // end returns the error a call ends with: err, or, when a limit stopped the

@@ -1042,9 +1042,11 @@ func (m *Method) createZoneCredential(ctx context.Context, rpc tempo.RPCClient, 
 	if pending.err != nil {
 		return nil, pending.err
 	}
+	// The withdrawal was sent and did not revert: a failure from here on moved
+	// funds, unless the payout bounced.
 	senderTags, err := m.zoneSenderTags(ctx, paid, expected, pending)
 	if err != nil {
-		return nil, err
+		return nil, paymentctx.FundsMoved(err)
 	}
 
 	recipient := expected.to
@@ -1080,7 +1082,7 @@ func (m *Method) createZoneCredential(ctx context.Context, rpc tempo.RPCClient, 
 			}
 			credential := zoneCredential(paid, common.HexToHash(settlement.Hash).Hex(), settlement.SenderTag.Hex(), m.zone.id)
 			if _, err := mpp.FormatCredential(credential); err != nil {
-				return nil, err
+				return nil, paymentctx.FundsMoved(err)
 			}
 			// The credential pays once: a later challenge with the same
 			// terms is a new payment. One made after its challenge expired

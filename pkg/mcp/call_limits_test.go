@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tempoxyz/mpp-go/pkg/client"
+	"github.com/tempoxyz/mpp-go/pkg/internal/mpptest"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentctx"
 	mcpclient "github.com/tempoxyz/mpp-go/pkg/mcp/client"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
@@ -355,6 +356,114 @@ func TestMCPCallLimitsCountPushResends(t *testing.T) {
 	requireLimit(t, err, "maxResends")
 	require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
 	assert.Len(t, server.received(), 2)
+}
+
+// Payment layers stacked on one client share a tool call's counts, whichever
+// layer sets the limit.
+func TestStackedMiddleware_LayersShareCallLimits(t *testing.T) {
+	a := roundChallenge(realm, "10000", "a")
+	// Only the outer layer can pay b.
+	b := mpptest.NewChallenge(secretKey, realm, "test", "charge", map[string]any{"amount": "1"})
+	for name, tt := range map[string]struct {
+		inner, outer *int
+		ctx          func(context.Context) context.Context
+		paid         int
+	}{
+		"no limit":    {paid: 2},
+		"per call":    {ctx: func(ctx context.Context) context.Context { return mcpclient.WithMaxPayments(ctx, 1) }, paid: 1},
+		"inner limit": {inner: new(1), paid: 1},
+		"outer limit": {outer: new(1), paid: 1},
+		"tightest":    {inner: new(5), outer: new(1), paid: 1},
+		"both allow":  {inner: new(2), outer: new(2), paid: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &roundServer{}
+			inner, outer := &roundPayer{}, &trackingMethod{token: "outer"}
+			innerConfig, outerConfig := roundConfig(inner), roundConfig(outer)
+			innerConfig.MaxPayments, outerConfig.MaxPayments = tt.inner, tt.outer
+			c := newClient()
+			c.AddSendingMiddleware(mcpclient.Middleware(innerConfig))
+			c.AddSendingMiddleware(mcpclient.Middleware(outerConfig))
+			session := connect(t, server.serve(func(_ int, id string) error {
+				switch id {
+				case "":
+					return paymentRequiredError(t, "", a)
+				case a.ID:
+					return paymentRequiredError(t, "", b)
+				}
+				return nil
+			}), c)
+			ctx := t.Context()
+			if tt.ctx != nil {
+				ctx = tt.ctx(ctx)
+			}
+			_, err := callPremium(ctx, session, nil)
+			if tt.paid == 1 {
+				requireLimit(t, err, "maxPayments")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.paid, len(inner.paidIDs())+int(outer.calls.Load()))
+			assert.Len(t, server.received(), 1+tt.paid)
+		})
+	}
+}
+
+// A Credential the server refused in one layer is not sent again by another.
+func TestStackedMiddleware_RefusedCredentialStaysRefused(t *testing.T) {
+	a := roundChallenge(realm, "10000", "a")
+	refused := paymentRequiredError(t, string(mpp.ErrorTypeVerificationFailed), a)
+	inner, outer := &numberedPayer{}, &numberedPayer{created: 10}
+	var sent []string
+	srv := newServer(func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if credential, ok := req.Params.Meta[mpp.MCPCredentialMetaKey].(map[string]any); ok {
+			sent = append(sent, fmt.Sprint(credential["payload"].(map[string]any)["signature"]))
+		}
+		if len(sent) == 5 {
+			return &mcp.CallToolResult{}, nil
+		}
+		return nil, refused
+	})
+	c := newClient()
+	c.AddSendingMiddleware(mcpclient.Middleware(mcpclient.Config{Methods: []client.Method{inner}}))
+	c.AddSendingMiddleware(mcpclient.Middleware(mcpclient.Config{Methods: []client.Method{outer}}))
+	session := connect(t, srv, c)
+	_, err := callPremium(mcpclient.WithMaxPayments(t.Context(), 9), session, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"1", "2", "3", "11", "4"}, sent, "each refused Credential is replaced")
+}
+
+// Tool calls a hook makes with the context it gets count afresh, in every
+// payment layer.
+func TestStackedMiddleware_HookToolCallsCountAfresh(t *testing.T) {
+	a, b := roundChallenge(realm, "10000", "a"), roundChallenge(realm, "10000", "b")
+	srv := newServer(func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		challenge := a
+		if req.Params.Meta["nested"] != nil {
+			challenge = b
+		}
+		if req.Params.Meta[mpp.MCPCredentialMetaKey] == nil {
+			return nil, paymentRequiredError(t, "", challenge)
+		}
+		return &mcp.CallToolResult{}, nil
+	})
+	inner := &roundPayer{}
+	config := roundConfig(inner)
+	var session *mcp.ClientSession
+	config.OnChallenge = func(ctx context.Context, challenge *mpp.Challenge, _ func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+		if challenge.ID == a.ID {
+			_, err := callPremium(ctx, session, mcp.Meta{"nested": true})
+			return nil, err
+		}
+		return nil, nil
+	}
+	c := newClient()
+	c.AddSendingMiddleware(mcpclient.Middleware(config))
+	c.AddSendingMiddleware(mcpclient.Middleware(roundConfig(&roundPayer{})))
+	session = connect(t, srv, c)
+	_, err := callPremium(mcpclient.WithMaxPayments(t.Context(), 1), session, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{b.ID, a.ID}, inner.paidIDs())
 }
 
 // The answer a limit error carries starts no payment in an outer layer.

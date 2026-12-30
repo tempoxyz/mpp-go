@@ -141,7 +141,8 @@ type Config struct {
 	// same Credential again instead of a new one, unless it says that the
 	// Credential failed (such as verification-failed). A call sends at most
 	// three Credentials in all, besides one the caller attaches to it, whatever
-	// the limits.
+	// the limits. Payment layers stacked on one client count a call together,
+	// and its tightest limit holds.
 	MaxPayments *int
 	// MaxResends, when set, is the most times one tool call may send again a
 	// Credential it already sent, for the same Challenge. 0 sends each
@@ -232,7 +233,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			return next(ctx, method, req)
 		}
 		config := w.config.Load()
-		limits, limitsErr := config.callLimits(ctx)
+		limits, ctx, nextCtx, limitsErr := config.callLimits(ctx, session)
 		if limitsErr != nil {
 			return nil, limitsErr
 		}
@@ -304,10 +305,10 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if _, derr := lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventSend, Resent: true}); derr != nil {
 				return false, nil, nil
 			}
-			result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: withCredential(params, last)})
+			result, err = next(nextCtx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: withCredential(params, last)})
 			return true, result, err
 		}
-		result, err := next(ctx, method, req)
+		result, err := next(nextCtx, method, req)
 		for {
 			state := lifecycle.State()
 			// A ReconciliationError from a payment layer nearer the
@@ -372,6 +373,9 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 					return result, &ReconciliationError{Credential: sentPush, Cause: err}
 				}
 				return result, err
+			}
+			if state.Sent != nil && refusesCredential(data, err) {
+				limits.refuse(last)
 			}
 			problemType = ""
 			if typ, isString := data.Problem["type"].(string); isString {
@@ -457,9 +461,6 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if decided.ResendOnly && !invalidPayload {
 				resending = last
 			}
-			if refusesCredential(data, err) {
-				limits.refuse(last)
-			}
 			paid, key, credential, unpayable, payErr := config.pay(ctx, session, lifecycle, limits, decided, params, data, resending, &lastMethod, cause)
 			if payErr != nil && sentPush != nil {
 				return result, limits.end(&ReconciliationError{Credential: sentPush, Cause: errors.Join(err, payErr)}, sentPush)
@@ -490,7 +491,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if isPushCredential(credential) {
 				sentPush = credential
 			}
-			result, err = next(ctx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: paid})
+			result, err = next(nextCtx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: paid})
 		}
 	}
 }
@@ -731,7 +732,7 @@ func (config *Config) pay(
 		return nil, "", nil, false, ErrPaymentReconciliationRequired
 	}
 
-	if sent, ok := limits.sent[selectKey]; ok {
+	if sent := limits.sentFor(selectKey); sent != nil {
 		if !limits.resend() {
 			return nil, "", nil, false, cause
 		}
