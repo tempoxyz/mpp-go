@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -185,17 +186,38 @@ func (l *callLimits) resend() bool {
 // create runs create, which creates the method's Credential, counting the
 // payment from the moment it starts. One that failed is not counted, unless
 // funds may have moved, so an OnChallenge hook may replace it.
-func (l *callLimits) create(create func(failed func(error)) (*mpp.Credential, error)) (*mpp.Credential, error) {
+func (l *callLimits) create(ctx context.Context, create func(ctx context.Context, failed func(error)) (*mpp.Credential, error)) (*mpp.Credential, error) {
+	errReached := errors.New("mpp: tool call reached maxPayments")
 	if !l.pay() {
-		return nil, errors.New("mpp: tool call reached maxPayments")
+		return nil, errReached
 	}
-	moved := false
-	credential, err := create(func(err error) { moved = moved || mayHaveMovedFunds(err) })
+	// A method asked again while its payment settles resumes that payment,
+	// but makes another when it can't, such as when another call used it. It
+	// asks for approval before each new payment: every one after the first
+	// counts too.
+	paying := false
+	ctx = paymentctx.WithAuthorize(ctx, func(context.Context, *big.Int) error {
+		if paying && !l.pay() {
+			return errReached
+		}
+		paying = true
+		return nil
+	})
+	var moved error
+	credential, err := create(ctx, func(err error) {
+		if mayHaveMovedFunds(err) {
+			moved = err
+		}
+	})
 	if err != nil {
-		if !moved {
+		switch {
+		case moved == nil:
 			l.counts.mu.Lock()
 			l.counts.payments--
 			l.counts.mu.Unlock()
+		case l.exceeded != "":
+			// Keep the payment left settling, which is the one to reconcile.
+			err = errors.Join(err, moved)
 		}
 		l.ownErr = err
 		return credential, err

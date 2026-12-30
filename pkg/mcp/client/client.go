@@ -816,7 +816,7 @@ func createCredential(ctx context.Context, lifecycle *paymentlifecycle.Lifecycle
 		}
 		created = true
 		createdVal, createdErr = lifecycle.CreateCredential(selection, func(create paymentlifecycle.Create) (*mpp.Credential, error) {
-			return limits.create(func(failed func(error)) (*mpp.Credential, error) {
+			return limits.create(ctx, func(ctx context.Context, failed func(error)) (*mpp.Credential, error) {
 				return paymentctx.RetryPending(ctx, maxPaymentAttempts, func() (*mpp.Credential, error) {
 					credential, err := create(ctx, selected.Method, selected.Challenge)
 					failed(err)

@@ -323,6 +323,55 @@ func TestMCPCallLimitsCountHookCredentials(t *testing.T) {
 	}
 }
 
+// repayingPayer pays anew, asking for approval as the Tempo client does, on
+// each of its first two attempts, and leaves the first payment settling.
+type repayingPayer struct{ numberedPayer }
+
+func (p *repayingPayer) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	if err := paymentctx.Authorize(ctx, nil); err != nil {
+		return nil, err
+	}
+	credential, err := p.numberedPayer.CreateCredential(ctx, challenge)
+	if p.created == 1 {
+		return nil, fmt.Errorf("first payment: %w", paymentctx.ErrSettlementPending)
+	}
+	return credential, err
+}
+
+// A method asked again while its payment settles that pays anew, rather than
+// resuming that payment, makes another payment.
+func TestMCPCallLimitsCountRepeatedPayments(t *testing.T) {
+	ask := paymentRequiredError(t, "", roundChallenge(realm, "10000", "a"))
+	for name, tt := range map[string]struct {
+		limit *int
+		paid  int
+	}{
+		"no limit": {paid: 2},
+		"allowed":  {limit: new(2), paid: 2},
+		"refused":  {limit: new(1), paid: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			payer := &repayingPayer{}
+			server := &roundServer{}
+			session := connect(t, server.serve(func(_ int, id string) error {
+				if id == "" {
+					return ask
+				}
+				return nil
+			}), mcpclient.Wrap(newClient(), mcpclient.Config{Methods: []client.Method{payer}, MaxPayments: tt.limit}))
+			_, err := callPremium(t.Context(), session, nil)
+			assert.Equal(t, tt.paid, payer.created)
+			if tt.paid == 2 {
+				require.NoError(t, err)
+				return
+			}
+			exceeded := requireLimit(t, err, "maxPayments")
+			require.ErrorContains(t, exceeded.Cause, "first payment", "the payment left settling is kept")
+			assert.Len(t, server.received(), 1)
+		})
+	}
+}
+
 // A Credential the caller attached is no new payment, and goes again for its
 // Challenge as one the client sent does.
 func TestMCPCallLimitsCallerCredential(t *testing.T) {
