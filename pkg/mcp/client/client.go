@@ -485,7 +485,12 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if payErr != nil {
 				return nil, payErr
 			}
-			send := paymentlifecycle.Event{Type: paymentlifecycle.EventSend, Key: key, Resent: resending != nil && credential == resending}
+			send := paymentlifecycle.Event{
+				Type:     paymentlifecycle.EventSend,
+				Key:      key,
+				Resent:   resending != nil && credential == resending,
+				Attached: limits.fromCaller(credential),
+			}
 			if _, derr := lifecycle.Dispatch(send); derr != nil {
 				return nil, derr
 			}

@@ -357,6 +357,37 @@ func TestMCPCallLimitsCallerCredential(t *testing.T) {
 	}
 }
 
+// The caller's Credential stays the caller's when the client sends it again:
+// an unknown outcome ends the call instead of sending it once more.
+func TestMCPCallLimitsCallerCredentialOutcomeUnknown(t *testing.T) {
+	a, b := roundChallenge(realm, "10000", "a"), roundChallenge(realm, "10000", "b")
+	askA, askB := paymentRequiredError(t, "", a), paymentRequiredError(t, "", b)
+	unknown := paymentRequiredError(t, string(mpp.ErrorTypePaymentOutcomeUnknown))
+	for name, tt := range map[string]struct {
+		answers  []error
+		wantSent []string
+	}{
+		"sent last":              {answers: []error{askA, unknown}, wantSent: []string{"caller", "caller"}},
+		"after another payment":  {answers: []error{askB, askA, unknown}, wantSent: []string{"caller", "1", "caller"}},
+		"not the caller's again": {answers: []error{askB, unknown}, wantSent: []string{"caller", "1", "1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session, _, sent := limitSession(t, mcpclient.Config{MaxPayments: new(1)}, tt.answers...)
+			credential := a.NewCredential(map[string]any{"type": "transaction", "signature": "caller"})
+			_, err := callPremium(t.Context(), session, mcp.Meta{mpp.MCPCredentialMetaKey: credential})
+			if name == "not the caller's again" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+				var reconciliation *mcpclient.ReconciliationError
+				require.ErrorAs(t, err, &reconciliation)
+				assert.Equal(t, "caller", reconciliation.Credential.Payload["signature"])
+			}
+			assert.Equal(t, tt.wantSent, sent())
+		})
+	}
+}
+
 // A zero-amount proof counts as a payment.
 func TestMCPCallLimitsCountProofs(t *testing.T) {
 	proof, charge := roundChallenge(realm, "0", "1"), roundChallenge(realm, "10000", "2")

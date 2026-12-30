@@ -210,6 +210,19 @@ var byStatus = map[Status]State{
 	StatusDone:       states["done"],
 }
 
+// The caller's Credential, sent by the client, stays the caller's, so its
+// unknown outcome is final.
+func TestSendKeepsTheCallersCredentialAttached(t *testing.T) {
+	sent, err := Transition(states["selected"], Event{Type: EventSend, Key: "a", Attached: true})
+	require.NoError(t, err)
+	assert.Equal(t, &Sent{Attached: true, Key: "a"}, sent.Sent)
+	assert.Equal(t, 1, sent.Rounds)
+	done, err := Transition(sent, Event{Type: EventChallenge, Problem: outcomeUnknown})
+	require.NoError(t, err)
+	assert.Equal(t, ReasonOutcomeUnknown, done.Reason)
+	assert.True(t, done.Unknown)
+}
+
 func TestRulesCoverEveryAllowedPair(t *testing.T) {
 	for status, types := range allows {
 		for _, eventType := range types {
