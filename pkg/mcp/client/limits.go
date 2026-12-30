@@ -54,8 +54,8 @@ type callCounts struct {
 	payments int
 	// resends counts the Credentials sent again in the call.
 	resends int
-	// sent holds the Credentials sent in the call and not refused, by the key
-	// of the Challenge each pays.
+	// sent holds the Credentials sent in the call, the caller's included, and
+	// not refused, by the key of the Challenge each pays.
 	sent map[string]*mpp.Credential
 	// last is the Credential the call sent last, the caller's included, which
 	// the server's answer is about whichever layer sent it.
@@ -236,6 +236,15 @@ func (l *callLimits) sentFor(key string) *mpp.Credential {
 func (l *callLimits) sending(credential *mpp.Credential) {
 	l.counts.mu.Lock()
 	defer l.counts.mu.Unlock()
+	l.counts.last = credential
+}
+
+// attached records credential, which the caller set on the call, as sent for
+// the Challenge key names. It is no new payment.
+func (l *callLimits) attached(key string, credential *mpp.Credential) {
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	l.counts.sent[key] = credential
 	l.counts.last = credential
 }
 

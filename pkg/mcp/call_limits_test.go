@@ -323,6 +323,40 @@ func TestMCPCallLimitsCountHookCredentials(t *testing.T) {
 	}
 }
 
+// A Credential the caller attached is no new payment, and goes again for its
+// Challenge as one the client sent does.
+func TestMCPCallLimitsCallerCredential(t *testing.T) {
+	a := roundChallenge(realm, "10000", "a")
+	ask := paymentRequiredError(t, "", a)
+	refusal := paymentRequiredError(t, string(mpp.ErrorTypeVerificationFailed), a)
+	for name, tt := range map[string]struct {
+		config    mcpclient.Config
+		answer    error
+		wantSent  []string
+		wantLimit string
+	}{
+		"no limits pay anew":           {answer: ask, wantSent: []string{"caller", "1"}},
+		"sent again under maxPayments": {config: mcpclient.Config{MaxPayments: new(0)}, answer: ask, wantSent: []string{"caller", "caller"}},
+		"maxResends stops it":          {config: mcpclient.Config{MaxResends: new(0)}, answer: ask, wantSent: []string{"caller"}, wantLimit: "maxResends"},
+		"replaced once refused":        {config: mcpclient.Config{MaxPayments: new(1), MaxResends: new(0)}, answer: refusal, wantSent: []string{"caller", "1"}},
+		"replacing it is a payment":    {config: mcpclient.Config{MaxPayments: new(0)}, answer: refusal, wantSent: []string{"caller"}, wantLimit: "maxPayments"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session, _, sent := limitSession(t, tt.config, tt.answer)
+			credential := a.NewCredential(map[string]any{"type": "transaction", "signature": "caller"})
+			_, err := callPremium(t.Context(), session, mcp.Meta{mpp.MCPCredentialMetaKey: credential})
+			if tt.wantLimit == "" {
+				require.NoError(t, err)
+			} else {
+				exceeded := requireLimit(t, err, tt.wantLimit)
+				require.NotNil(t, exceeded.Credential)
+				assert.Equal(t, "caller", exceeded.Credential.Payload["signature"])
+			}
+			assert.Equal(t, tt.wantSent, sent())
+		})
+	}
+}
+
 // A zero-amount proof counts as a payment.
 func TestMCPCallLimitsCountProofs(t *testing.T) {
 	proof, charge := roundChallenge(realm, "0", "1"), roundChallenge(realm, "10000", "2")

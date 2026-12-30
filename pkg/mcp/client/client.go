@@ -138,8 +138,8 @@ type Config struct {
 	// "maxResends") and Reason is "count", before a hook runs or a Credential is
 	// created or sent. With either set, a server that asks again for a
 	// Challenge already paid in the call, with the same ID and terms, gets the
-	// same Credential again instead of a new one, unless it says that the
-	// Credential failed (such as verification-failed). A call sends at most
+	// same Credential again, the caller's own included, instead of a new one,
+	// unless it says that the Credential failed (such as verification-failed). A call sends at most
 	// three Credentials in all, besides one the caller attaches to it, whatever
 	// the limits. Payment layers stacked on one client count a call together,
 	// and its tightest limit holds.
@@ -273,8 +273,8 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return nil, keyErr
 			}
 			last = credential
-			limits.sending(last)
 			options.Attached, options.AttachedKey = true, key.String()
+			limits.attached(options.AttachedKey, last)
 			if isPushCredential(credential) {
 				sentPush = credential
 				// As in HTTP, allow an exact resend through a single
