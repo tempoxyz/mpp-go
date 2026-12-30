@@ -51,6 +51,9 @@ type BroadcastingIntent interface {
 // after the expiry it still accepts credential; zero or less gives none. A
 // well-formed expires is still required.
 //
+// An intent built with NewIntent sets IntentHooks.CredentialGrace instead,
+// whose length each Challenge binds.
+//
 // The grace applies only to a Challenge that carries the expiry grace marker
 // (_mppx_expiry_grace) in its HMAC-bound opaque metadata, as in mppx. Server
 // issuance sets it when the intent is an ExpiryGraceIssuer that reports
@@ -113,14 +116,36 @@ type IntentHooks struct {
 	// Broadcast completes the payment and returns its Receipt. It is
 	// required. Without Validate, it must perform every check itself.
 	Broadcast BroadcastFunc
+	// CredentialGrace is how long after its Challenge expires the intent
+	// still accepts a Credential, as mppx's credentialGraceMs: for a payment
+	// made in time whose Credential arrives late, such as a transaction the
+	// payer sent itself that was slow to confirm. It is a whole number of
+	// milliseconds. Zero, the default, rejects a Credential once its Challenge
+	// expires.
+	//
+	// The server doesn't check the payment. Validate or Broadcast must prove
+	// that it completed before the Challenge's Expires, and must refuse one
+	// already used. Keep the record of a used payment for as long as any
+	// Challenge could accept it, not only the one it was used with: for good,
+	// unless each payment is tied to a single Challenge. Share it between every
+	// server and composed offer that accepts the same payment. They can also
+	// refuse a Credential before the grace ends, with mpp.ErrPaymentExpired.
+	//
+	// Only a Challenge issued with CredentialGrace set gets a grace, and never
+	// a longer one than it was issued with: the length is bound in its
+	// HMAC-bound opaque metadata (_mppx_expiry_grace). Lowering it also shortens
+	// the grace of Challenges already issued.
+	CredentialGrace time.Duration
 }
 
 type broadcastHookIntent struct {
+	credentialGrace
 	name      string
 	broadcast BroadcastFunc
 }
 
 type splitHookIntent struct {
+	credentialGrace
 	name      string
 	validate  ValidateFunc
 	broadcast BroadcastFunc
@@ -129,7 +154,8 @@ type splitHookIntent struct {
 var _ BroadcastingIntent = (*splitHookIntent)(nil)
 
 // NewIntent builds an Intent from a Broadcast hook and an optional Validate
-// hook. It returns an error when Broadcast is nil.
+// hook. It returns an error when Broadcast is nil or CredentialGrace is not a
+// non-negative whole number of milliseconds.
 func NewIntent(name string, hooks IntentHooks) (Intent, error) {
 	if name == "" {
 		return nil, fmt.Errorf("server: intent name is required")
@@ -137,10 +163,14 @@ func NewIntent(name string, hooks IntentHooks) (Intent, error) {
 	if hooks.Broadcast == nil {
 		return nil, fmt.Errorf("server: intent %q has no Broadcast hook", name)
 	}
-	if hooks.Validate == nil {
-		return &broadcastHookIntent{name: name, broadcast: hooks.Broadcast}, nil
+	if hooks.CredentialGrace < 0 || hooks.CredentialGrace%time.Millisecond != 0 {
+		return nil, fmt.Errorf("server: intent %q: CredentialGrace must be a non-negative whole number of milliseconds, got %s", name, hooks.CredentialGrace)
 	}
-	return &splitHookIntent{name: name, validate: hooks.Validate, broadcast: hooks.Broadcast}, nil
+	grace := credentialGrace(hooks.CredentialGrace)
+	if hooks.Validate == nil {
+		return &broadcastHookIntent{credentialGrace: grace, name: name, broadcast: hooks.Broadcast}, nil
+	}
+	return &splitHookIntent{credentialGrace: grace, name: name, validate: hooks.Validate, broadcast: hooks.Broadcast}, nil
 }
 
 func (i *broadcastHookIntent) Name() string { return i.name }

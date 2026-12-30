@@ -3,6 +3,13 @@
 // them and the clients that compare Challenges strip the same keys.
 package challengemeta
 
+import (
+	"math"
+	"strconv"
+	"strings"
+	"time"
+)
+
 // NonceKey is the key of the random issuance nonce, the key every MPP SDK
 // uses.
 const NonceKey = "_mpp_nonce"
@@ -38,6 +45,34 @@ func HasExpiryGrace(opaque map[string]string) bool {
 // Challenge's transaction hash claims last through the grace.
 func HasHashExpiryGrace(opaque map[string]string) bool {
 	return opaque[ExpiryGraceKey] == ExpiryGraceValue
+}
+
+// expiryGraceLengthPrefix starts the value of ExpiryGraceKey on a Challenge
+// that binds the length of its grace, in milliseconds.
+const expiryGraceLengthPrefix = "ms="
+
+// ExpiryGraceLengthValue returns the value of ExpiryGraceKey for a Challenge
+// issued with a grace of the given length, such as ms=60000, as mppx.
+// Releases before it, and intents whose grace is ExpiryGraceValue's, give such
+// a Challenge none.
+func ExpiryGraceLengthValue(grace time.Duration) string {
+	return expiryGraceLengthPrefix + strconv.FormatInt(grace.Milliseconds(), 10)
+}
+
+// ExpiryGraceLength returns the length of the grace opaque's expiry grace
+// marker binds, and zero when it binds none. One too long for a Duration is
+// the longest one.
+func ExpiryGraceLength(opaque map[string]string) time.Duration {
+	digits, ok := strings.CutPrefix(opaque[ExpiryGraceKey], expiryGraceLengthPrefix)
+	if !ok || digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return 0
+	}
+	const longest = math.MaxInt64 / int64(time.Millisecond)
+	ms, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || ms > longest {
+		ms = longest // Only digits, so err is out of range.
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // LegacyIdentityKey is the issuance-only identity nonce of earlier mppx
