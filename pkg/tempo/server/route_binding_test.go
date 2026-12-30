@@ -20,16 +20,19 @@ const otherTestCurrency = "0x20c0000000000000000000000000000000000002"
 func TestChargeRejectsCredentialFromRouteWithOtherTerms(t *testing.T) {
 	t.Parallel()
 	const secret = "test-secret-key-minimum-32-byte-secret"
-	relayCalls := make(chan string, 8)
-	relayServer, _ := relayTestServer(t, func(path string) any {
-		relayCalls <- path
-		return map[string]any{"success": true}
-	})
 	for name, config := range map[string]Config{
 		"charge": {},
-		"relay":  {Relay: &RelayConfig{APIKey: relayTestAPIKey, APIBaseURL: relayServer.URL}},
+		"relay":  {Relay: &RelayConfig{APIKey: relayTestAPIKey}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			relayCalls := make(chan string, 8)
+			relayServer, _ := relayTestServer(t, func(path string) any {
+				relayCalls <- path
+				return map[string]any{"success": true}
+			})
+			if config.Relay != nil {
+				config.Relay.APIBaseURL = relayServer.URL
+			}
 			config.Store = tempo.NewMemoryStore()
 			config.ChainID = 42431
 			config.Currencies = []string{testCurrency, otherTestCurrency}

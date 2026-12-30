@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
@@ -321,10 +323,16 @@ func findEntriesByMethodIntent(entries []composedEntry, cred *mpp.Credential) []
 // past the header size limit. Only entries that read their credential from
 // source are considered. Offers are built from the same request-bound params
 // (scope and body) the flow issues Challenges from, so a builder that reads
-// them offers the same requests it issued. Without an exact match it falls
-// back to an entry for the credential's method and intent, then for its
-// method alone, whose Charge then rejects the credential with retry
-// Challenges.
+// them offers the same requests it issued. Of several exact matches, it
+// considers those the credential is bound to (bindCredential, as their Charge
+// checks: secret key, body digest and the rest), and selects the one that
+// marks its Challenges with the same grace for expired Credentials, else the
+// one that gives the credential the longest, as mppx: the time plays no part,
+// so a Credential always reaches the same offer and its records of used
+// payments. An exact match that refuses the credential is selected only when
+// no other accepts it. Without an exact match it falls back to an entry for
+// the credential's method and intent, then for its method alone, whose Charge
+// then rejects the credential with retry Challenges.
 func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorization string, source credentialSource, scope string, body []byte) (composedEntry, bool, error) {
 	echoedRequest, err := echoedRequestMap(cred)
 	if err != nil {
@@ -332,7 +340,14 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 	}
 
 	// Prefer an exact match on method + intent + request.
-	for _, entry := range entries {
+	var (
+		best      *composedEntry
+		bestGrace time.Duration
+		// refusing is the first exact match the Credential is not bound to,
+		// such as one with another secret key.
+		refusing *composedEntry
+	)
+	for i, entry := range entries {
 		if !source.accepts(entry.mpp) || !entry.offersMethodIntent(cred) {
 			continue
 		}
@@ -341,21 +356,59 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 		if errors.Is(err, ErrOfferUnavailable) {
 			continue
 		}
-		if err != nil {
-			return composedEntry{}, false, err
+		var meta map[string]string
+		if err == nil {
+			meta, err = params.challengeMeta()
 		}
-		meta, err := params.challengeMeta()
 		if err != nil {
+			if best != nil || refusing != nil {
+				// An offer has the Credential's terms: one after it that can't
+				// be built doesn't reject it.
+				continue
+			}
 			return composedEntry{}, false, err
 		}
 		if !maps.Equal(applicationMeta(cred.Challenge.Opaque), meta) {
 			continue
 		}
-		for _, request := range requests {
-			if requestBindingEqual(echoedRequest, request) {
-				return entry, true, nil
-			}
+		offered := slices.IndexFunc(requests, func(request map[string]any) bool {
+			return requestBindingEqual(echoedRequest, request)
+		})
+		if offered < 0 {
+			continue
 		}
+		intent, err := methodIntent(entry.mpp.method, entry.params.intentName())
+		if err != nil {
+			continue // offersMethodIntent resolved it.
+		}
+		terms := VerifyParams{
+			SecretKey:          entry.mpp.secretKey,
+			PreviousSecretKeys: entry.mpp.previousSecretKeys,
+			Realm:              entry.mpp.realm,
+			Method:             entry.mpp.method.Name(),
+			Intent:             intent,
+			Request:            requests[offered],
+			Meta:               meta,
+			Body:               params.Body,
+		}.routeTerms()
+		if _, err := bindCredential(cred, terms); err != nil {
+			if refusing == nil {
+				refusing = &entries[i]
+			}
+			continue
+		}
+		if issuedExpiryGrace(intent) == cred.Challenge.Opaque[expiryGraceKey] {
+			return entry, true, nil
+		}
+		if grace := expiryGrace(intent, cred); best == nil || grace > bestGrace {
+			best, bestGrace = &entries[i], grace
+		}
+	}
+	if best == nil {
+		best = refusing
+	}
+	if best != nil {
+		return *best, true, nil
 	}
 
 	// Fall back to method + intent, then to method only (let Charge return

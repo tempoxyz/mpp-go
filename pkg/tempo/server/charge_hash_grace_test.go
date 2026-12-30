@@ -183,6 +183,8 @@ func TestCredentialGraceCredentialTypes(t *testing.T) {
 		challengemeta.ExpiryGraceValue:       {"hash": time.Minute, "zone": time.Minute, "transaction": 0, "proof": 0},
 		challengemeta.LegacyExpiryGraceValue: {"hash": 0, "zone": time.Minute, "transaction": 0, "proof": 0},
 		"":                                   {"hash": 0, "zone": 0, "transaction": 0, "proof": 0},
+		// The marker of server.IntentHooks.CredentialGrace is not Tempo's.
+		"ms=60000": {"hash": 0, "zone": 0, "transaction": 0, "proof": 0},
 	} {
 		for kind, grace := range want {
 			credential := &mpp.Credential{
