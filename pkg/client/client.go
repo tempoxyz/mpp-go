@@ -384,6 +384,13 @@ func (c *Client) payingHTTPClient(transport *Transport) *http.Client {
 // each request before it is sent. Either way the inner Transport would pay a
 // 402 with its own methods, spending options and hooks before this one could
 // apply its own.
+//
+// The same holds for any request sent below inner with the context of the
+// request this Transport handed it: a payment Transport refuses it, whatever
+// its target or headers. Code there that pays a separate request, such as a
+// handler called in process that pays an upstream API, must send it with a
+// context that is not derived from the forwarded one. Hooks and methods are
+// not affected: the contexts they receive are their own.
 func NewHTTPTransport(methods []Method, inner http.RoundTripper, opts ...Option) (*Transport, error) {
 	return New(methods, opts...).newHTTPTransport(inner)
 }

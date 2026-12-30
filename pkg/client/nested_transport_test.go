@@ -2,8 +2,6 @@ package client
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"math/big"
 	"net/http"
 	"strings"
@@ -173,17 +171,82 @@ func TestTransport_NestedRefusalOfCallerCredentialKeepsReconciliation(t *testing
 	assert.Equal(t, "0x01", unknown.TransactionHash)
 }
 
-// Code below the inner RoundTripper that builds a request for another target
-// from the forwarded request's context, such as a handler called in process
-// that pays an upstream API, sends a separate request: its payment Transport
-// pays it.
-func TestTransport_SeparateRequestFromForwardedContextIsPaid(t *testing.T) {
+// Every payment Transport below another one's inner RoundTripper is refused
+// before anything is sent or paid, whatever the request it is given: a
+// forwarded copy with its method, origin, path or headers rewritten, or a new
+// request built from the forwarded context.
+func TestTransport_RefusesPaymentBelowInnerRoundTripper(t *testing.T) {
+	cases := map[string]func(*http.Request) (*http.Request, error){
+		"rewritten path": func(req *http.Request) (*http.Request, error) {
+			sub := req.Clone(req.Context())
+			sub.URL.Path = "/v1" + sub.URL.Path
+			return sub, nil
+		},
+		"rewritten origin": func(req *http.Request) (*http.Request, error) {
+			sub := req.Clone(req.Context())
+			sub.URL.Host = "upstream.test"
+			sub.Host = ""
+			return sub, nil
+		},
+		"rewritten method without Accept-Payment": func(req *http.Request) (*http.Request, error) {
+			sub := req.Clone(req.Context())
+			sub.Method = http.MethodPost
+			sub.Header.Del(mpp.HeaderAcceptPayment)
+			return sub, nil
+		},
+		"new request to another target": func(req *http.Request) (*http.Request, error) {
+			return http.NewRequestWithContext(req.Context(), http.MethodGet, "https://upstream.test/data", nil)
+		},
+		"new request with its own Accept-Payment": func(req *http.Request) (*http.Request, error) {
+			sub, err := http.NewRequestWithContext(req.Context(), http.MethodPost, req.URL.String(), strings.NewReader("{}"))
+			if err == nil {
+				sub.Header.Set(mpp.HeaderAcceptPayment, "tempo/*;q=0.9")
+			}
+			return sub, err
+		},
+	}
+	for name, forward := range cases {
+		t.Run(name, func(t *testing.T) {
+			var served atomic.Int32
+			server := paidChallengeServer(spendingChallenge(t))
+			counted := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				served.Add(1)
+				return server(req)
+			})
+			innerMethod := &countingMethod{}
+			inner, err := NewHTTPTransport([]Method{innerMethod}, counted)
+			require.NoError(t, err)
+			outerMethod := &countingMethod{}
+			outer, err := NewHTTPTransport([]Method{outerMethod}, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				sub, err := forward(req)
+				if err != nil {
+					return nil, err
+				}
+				return inner.RoundTrip(sub)
+			}))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+			require.NoError(t, err)
+			resp, err := outer.RoundTrip(req)
+			require.ErrorIs(t, err, errNestedTransport)
+			assert.Nil(t, resp)
+			assert.Zero(t, innerMethod.calls.Load())
+			assert.Zero(t, outerMethod.calls.Load())
+			assert.Zero(t, served.Load(), "the server was called")
+		})
+	}
+}
+
+// Code below the inner RoundTripper that pays a separate request, such as a
+// handler called in process that pays an upstream API, sends it with a
+// context that is not derived from the forwarded one.
+func TestTransport_SeparateRequestWithOwnContextIsPaid(t *testing.T) {
 	server := paidChallengeServer(spendingChallenge(t))
 	upstreamMethod := &countingMethod{}
 	upstream, err := NewHTTPClient([]Method{upstreamMethod}, WithHTTPClient(&http.Client{Transport: server}))
 	require.NoError(t, err)
 	wrapper := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		sub, err := http.NewRequestWithContext(req.Context(), http.MethodGet, "https://upstream.test/data", nil)
+		sub, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://upstream.test/data", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -220,97 +283,6 @@ func TestSelectChallengeCandidatesWithPaymentDefaultTransport(t *testing.T) {
 	assert.Len(t, candidates, 1)
 }
 
-// rewritePath forwards each request to inner with its path under /v1, a
-// wrapper whose requests enclosedBy does not recognize as nested.
-func rewritePath(inner http.RoundTripper) roundTripFunc {
-	return func(req *http.Request) (*http.Response, error) {
-		req = req.Clone(req.Context())
-		req.URL.Path = "/v1" + req.URL.Path
-		return inner.RoundTrip(req)
-	}
-}
-
-// A Transport nested through a wrapper that rewrites the path sends its
-// Credential, and the server answers payment-expired with a fresh Challenge:
-// the outer Transport never saw that Credential, and does not pay the fresh
-// Challenge either.
-func TestTransport_RewrittenNestedExpiredCredentialDoesNotAuthorizeReplacement(t *testing.T) {
-	original := challengeForURL(t, "http://api.example.com", "tempo", nil)
-	fresh := challengeForURL(t, "http://api.example.com", "tempo", nil)
-	fresh.ID = "fresh"
-	rounds := 0
-	server := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		rounds++
-		h := http.Header{}
-		switch rounds {
-		case 1:
-			h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(original))
-			return &http.Response{StatusCode: http.StatusPaymentRequired, Header: h, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
-		case 2:
-			assert.NotEmpty(t, req.Header.Get(mpp.HeaderAuthorization))
-			h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(fresh))
-			h.Set("Content-Type", "application/problem+json")
-			return &http.Response{StatusCode: http.StatusPaymentRequired, Header: h, Body: io.NopCloser(strings.NewReader(`{"type":"https://paymentauth.org/problems/payment-expired","status":402}`)), Request: req}, nil
-		default:
-			t.Error("paid a new Challenge after payment-expired answered a sent Credential")
-			return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader("ok")), Request: req}, nil
-		}
-	})
-	innerMethod := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
-	outerMethod := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
-	outer := newTestTransport([]Method{outerMethod}, rewritePath(newTestTransport([]Method{innerMethod}, server)))
-	req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
-	require.NoError(t, err)
-	resp, err := outer.RoundTrip(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	assert.Equal(t, http.StatusPaymentRequired, resp.StatusCode)
-	assert.Equal(t, 1, innerMethod.calls)
-	assert.Zero(t, outerMethod.calls)
-	assert.Equal(t, 2, rounds)
-}
-
-// An inner Transport, nested through a wrapper that rewrites the path, that
-// declines to pay leaves the payment to the outer one. When the outer
-// Transport's push Credential is answered with a new Challenge, the outer
-// Transport still reports the broadcast payment to reconcile: the inner
-// Transport does not mark a 402 that answers a Credential it did not create.
-func TestTransport_RewrittenNestedOuterPushCredentialKeepsReconciliation(t *testing.T) {
-	first := challengeForURL(t, "http://api.example.com", "tempo", nil)
-	second := challengeForURL(t, "http://api.example.com", "tempo", nil)
-	second.ID = "second"
-	rounds := 0
-	server := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		rounds++
-		h := http.Header{}
-		if rounds == 1 {
-			h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(first))
-		} else {
-			h.Set(mpp.HeaderWWWAuthenticate, mpptest.FormatChallenge(second))
-		}
-		return &http.Response{StatusCode: http.StatusPaymentRequired, Header: h, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
-	})
-	decline := func(context.Context, *mpp.Challenge, func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
-		return nil, fmt.Errorf("left to the outer Transport: %w", ErrPaymentDeclined)
-	}
-	innerMethod := &mockMethod{name: "tempo", cred: newTestCredential("tempo")}
-	pushed := newTestCredential("tempo")
-	pushed.Payload = map[string]any{"type": "hash", "hash": "0x01"}
-	outerMethod := &mockMethod{name: "tempo", cred: pushed}
-	inner := newTestTransport([]Method{innerMethod}, server, WithOnChallenge(decline))
-	outer := newTestTransport([]Method{outerMethod}, rewritePath(inner))
-	req, err := http.NewRequest(http.MethodGet, "http://api.example.com/paid", nil)
-	require.NoError(t, err)
-	resp, err := outer.RoundTrip(req)
-	assert.Nil(t, resp)
-	var unknown *PaymentOutcomeUnknownError
-	require.ErrorAs(t, err, &unknown)
-	assert.Equal(t, "0x01", unknown.TransactionHash)
-	assert.Zero(t, innerMethod.calls)
-	assert.Equal(t, 1, outerMethod.calls)
-	assert.Equal(t, 2, rounds)
-}
-
 // A Response.Request the inner RoundTripper sets to a request other than the
 // one the Transport handed it, such as the last request of redirects it
 // followed, is kept.
@@ -328,55 +300,6 @@ func TestTransport_InnerResponseRequestIsKept(t *testing.T) {
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	assert.Same(t, final, resp.Request)
-}
-
-// A Transport below another Transport's inner RoundTripper, for another
-// target, gives its hooks a context without the enclosing Transport's mark:
-// a request a hook sends to the enclosing Transport's target is its own
-// request, and is paid.
-func TestTransport_HookBelowEnclosingTransportIsNotNested(t *testing.T) {
-	server := paidChallengeServer(spendingChallenge(t))
-	hookMethod := &countingMethod{}
-	hookClient, err := NewHTTPClient([]Method{hookMethod}, WithHTTPClient(&http.Client{Transport: server}))
-	require.NoError(t, err)
-	var hookErr error
-	upstream, err := NewHTTPTransport([]Method{&countingMethod{}}, server,
-		WithOnChallenge(func(ctx context.Context, _ *mpp.Challenge, pay func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test/paid", nil)
-			if err != nil {
-				return nil, err
-			}
-			resp, err := hookClient.Do(req)
-			if err != nil {
-				hookErr = err
-				return nil, err
-			}
-			_ = resp.Body.Close()
-			return pay(ctx)
-		}))
-	require.NoError(t, err)
-	wrapper := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		sub, err := http.NewRequestWithContext(req.Context(), http.MethodGet, "https://example.test/upstream", nil)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := upstream.RoundTrip(sub)
-		if err != nil {
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		return server(req)
-	})
-	outer, err := NewHTTPTransport([]Method{&countingMethod{}}, wrapper)
-	require.NoError(t, err)
-	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
-	require.NoError(t, err)
-	resp, err := outer.RoundTrip(req)
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	require.NoError(t, hookErr)
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Positive(t, hookMethod.calls.Load(), "the hook's request was not paid")
 }
 
 // A Response.Request the inner RoundTripper set to a copy of the request it
@@ -411,37 +334,6 @@ func TestTransport_CopiedResponseRequestIsNotMarked(t *testing.T) {
 	require.NoError(t, err)
 	_ = next.Body.Close()
 	assert.Equal(t, http.StatusOK, next.StatusCode)
-}
-
-// A request with another method to the same URL, built from the forwarded
-// request's context below the inner RoundTripper, is a separate request: its
-// payment Transport pays it.
-func TestTransport_OtherMethodFromForwardedContextIsPaid(t *testing.T) {
-	server := paidChallengeServer(spendingChallenge(t))
-	otherMethod := &countingMethod{}
-	other, err := NewHTTPClient([]Method{otherMethod}, WithHTTPClient(&http.Client{Transport: server}))
-	require.NoError(t, err)
-	wrapper := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		sub, err := http.NewRequestWithContext(req.Context(), http.MethodPost, req.URL.String(), strings.NewReader("{}"))
-		if err != nil {
-			return nil, err
-		}
-		resp, err := other.Do(sub)
-		if err != nil {
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		return server(req)
-	})
-	outer, err := NewHTTPTransport([]Method{&countingMethod{}}, wrapper)
-	require.NoError(t, err)
-	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
-	require.NoError(t, err)
-	resp, err := outer.RoundTrip(req)
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Positive(t, otherMethod.calls.Load(), "the separate request was not paid")
 }
 
 // unwrapRoundTripper is a RoundTripper wrapper that exposes what it wraps.
