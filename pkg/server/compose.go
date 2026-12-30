@@ -323,10 +323,10 @@ func findEntriesByMethodIntent(entries []composedEntry, cred *mpp.Credential) []
 // past the header size limit. Only entries that read their credential from
 // source are considered. Offers are built from the same request-bound params
 // (scope and body) the flow issues Challenges from, so a builder that reads
-// them offers the same requests it issued. Of several exact matches, which
-// differ only in the grace they give expired Credentials, it selects the one
-// that marks its Challenges as the credential's is marked, else the one that
-// gives the credential the longest grace, as mppx: the time plays no part, so
+// them offers the same requests it issued. Of several exact matches, it
+// considers those whose secret key issued the credential's Challenge, and
+// selects the one that marks its Challenges with the same grace for expired
+// Credentials, else the one that gives the credential the longest, as mppx: the time plays no part, so
 // a Credential always reaches the same offer and its records of used payments.
 // Without an exact match it falls back to an entry for the credential's method and intent, then for its
 // method alone, whose Charge then rejects the credential with retry
@@ -341,6 +341,9 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 	var (
 		best      *composedEntry
 		bestGrace time.Duration
+		// otherKey is the first exact match whose key did not issue the
+		// Challenge, which rejects the Credential when no other matches.
+		otherKey *composedEntry
 	)
 	for i, entry := range entries {
 		if !source.accepts(entry.mpp) || !entry.offersMethodIntent(cred) {
@@ -356,9 +359,9 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 			meta, err = params.challengeMeta()
 		}
 		if err != nil {
-			if best != nil {
-				// An offer accepts the Credential: one after it that can't be
-				// built doesn't reject it.
+			if best != nil || otherKey != nil {
+				// An offer has the Credential's terms: one after it that can't
+				// be built doesn't reject it.
 				continue
 			}
 			return composedEntry{}, false, err
@@ -371,6 +374,12 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 		}) {
 			continue
 		}
+		if bound, err := boundChallenge(cred, echoedRequest, entry.mpp.secretKey, entry.mpp.previousSecretKeys); err != nil || bound == nil {
+			if otherKey == nil {
+				otherKey = &entries[i]
+			}
+			continue
+		}
 		intent, err := methodIntent(entry.mpp.method, entry.params.intentName())
 		if err != nil {
 			continue // offersMethodIntent resolved it.
@@ -381,6 +390,9 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 		if grace := expiryGrace(intent, cred); best == nil || grace > bestGrace {
 			best, bestGrace = &entries[i], grace
 		}
+	}
+	if best == nil {
+		best = otherKey
 	}
 	if best != nil {
 		return *best, true, nil

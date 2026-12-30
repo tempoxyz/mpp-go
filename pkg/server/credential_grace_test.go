@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -257,6 +258,56 @@ func TestComposeCredentialGrace(t *testing.T) {
 					for i, method := range methods {
 						assert.Equal(t, map[bool]int{true: 1}[i == tt.want], method.broadcasts, "offer %d", i)
 					}
+				})
+			})
+		}
+	}
+}
+
+// Offers with the same terms and different secret keys: only the one that
+// issued the Challenge can accept its Credential, whatever their graces.
+func TestComposeCredentialGraceOtherKey(t *testing.T) {
+	t.Parallel()
+	const otherSecret = "another-secret-key-minimum-32-bytes!"
+	for name, tt := range map[string]struct {
+		// graces are those of an offer that issued the Challenge, before its
+		// grace changed, and of one with another key.
+		issuer, other time.Duration
+		// rotated gives the issuer a new key and the old one as previous.
+		rotated bool
+	}{
+		"grace enabled since":   {issuer: 30 * time.Second},
+		"longer grace on other": {issuer: 0, other: 30 * time.Second},
+		"after a key rotation":  {issuer: 30 * time.Second, rotated: true},
+	} {
+		for _, issuerFirst := range []bool{true, false} {
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					plain, _ := newDeposit(t, 0, false)
+					challenge := issueDeposit(t, plain)
+					issuer, issuerMethod := newDeposit(t, tt.issuer, false)
+					if tt.rotated {
+						var err error
+						issuer, err = New(issuerMethod, composeRealm, otherSecret+"-new", WithPreviousSecretKeys(composeSecret))
+						require.NoError(t, err)
+					}
+					_, otherMethod := newDeposit(t, tt.other, false)
+					other, err := New(otherMethod, composeRealm, otherSecret)
+					require.NoError(t, err)
+					offers := []Offer{{Mpp: issuer, Params: depositParams()}, {Mpp: other, Params: depositParams()}}
+					if !issuerFirst {
+						slices.Reverse(offers)
+					}
+
+					result, err := ComposeRequest(depositRequest(challenge, depositHash), offers...)
+					require.NoError(t, err)
+					assert.Equal(t, "tx-1", result.Receipt.Reference)
+					assert.Equal(t, 1, issuerMethod.broadcasts)
+					assert.Zero(t, otherMethod.broadcasts)
+
+					// With no offer that issued it, the Credential is refused.
+					_, err = ComposeRequest(depositRequest(challenge, depositHash), Offer{Mpp: other, Params: depositParams()})
+					require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
 				})
 			})
 		}
