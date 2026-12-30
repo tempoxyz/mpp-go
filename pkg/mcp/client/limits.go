@@ -56,10 +56,17 @@ type callCounts struct {
 	resends int
 	// sent holds the Credentials sent in the call, the caller's included, and
 	// not refused, by the key of the Challenge each pays.
-	sent map[string]*mpp.Credential
+	sent map[string]sentCredential
 	// last is the Credential the call sent last, the caller's included, which
 	// the server's answer is about whichever layer sent it.
 	last *mpp.Credential
+}
+
+// sentCredential is a Credential a tool call sent. attached reports that the
+// caller set it on the call, rather than a payment layer creating it.
+type sentCredential struct {
+	*mpp.Credential
+	attached bool
 }
 
 type callCountsKey struct{}
@@ -69,8 +76,9 @@ type callCountsKey struct{}
 // it holds its lock.
 type callLimits struct {
 	counts *callCounts
-	// caller is the Credential set on the call this layer got.
-	caller *mpp.Credential
+	// given is the Credential on the call this layer got, from the caller or
+	// an outer layer, as counts.sent holds it.
+	given *mpp.Credential
 	// own and ownErr are what the method created for the Challenge being
 	// paid: own is a copy, since a hook may change the one it gets.
 	own    *mpp.Credential
@@ -107,7 +115,7 @@ func (config *Config) callLimits(ctx context.Context, session *mcp.ClientSession
 		own = context.WithValue(ctx, callCountsKey{}, (*callCounts)(nil))
 	}
 	if counts == nil || counts.session != session {
-		counts = &callCounts{session: session, sent: map[string]*mpp.Credential{}}
+		counts = &callCounts{session: session, sent: map[string]sentCredential{}}
 	}
 	counts.mu.Lock()
 	defer counts.mu.Unlock()
@@ -218,7 +226,7 @@ func (l *callLimits) send(key string, credential *mpp.Credential) bool {
 	}
 	l.counts.mu.Lock()
 	defer l.counts.mu.Unlock()
-	l.counts.sent[key] = credential
+	l.counts.sent[key] = sentCredential{Credential: credential}
 	return true
 }
 
@@ -228,22 +236,20 @@ func (l *callLimits) send(key string, credential *mpp.Credential) bool {
 func (l *callLimits) sentFor(key string) *mpp.Credential {
 	l.counts.mu.Lock()
 	defer l.counts.mu.Unlock()
-	if !l.limitedLocked() {
+	if l.counts.maxPayments == nil && l.counts.maxResends == nil {
 		return nil
 	}
-	return l.counts.sent[key]
+	return l.counts.sent[key].Credential
 }
 
-func (l *callLimits) limitedLocked() bool {
-	return l.counts.maxPayments != nil || l.counts.maxResends != nil
-}
-
-// fromCaller reports whether credential, sent under a limit, is the caller's,
-// whose unknown outcome stays the caller's to reconcile.
-func (l *callLimits) fromCaller(credential *mpp.Credential) bool {
+// attachedFor reports whether credential, about to be sent for the Challenge
+// key names, is one this layer did not create but got on its call, or the
+// caller's: its unknown outcome is not this layer's to resend.
+func (l *callLimits) attachedFor(key string, credential *mpp.Credential) bool {
 	l.counts.mu.Lock()
 	defer l.counts.mu.Unlock()
-	return l.limitedLocked() && l.caller != nil && samePayment(l.caller, credential)
+	sent := l.counts.sent[key]
+	return sent.Credential == credential && (sent.attached || credential == l.given)
 }
 
 // sending records credential as the one the call sent last.
@@ -253,14 +259,19 @@ func (l *callLimits) sending(credential *mpp.Credential) {
 	l.counts.last = credential
 }
 
-// attached records credential, which the caller set on the call, as sent for
-// the Challenge key names. It is no new payment.
+// attached records credential, set on the call this layer got, as sent for the
+// Challenge key names. It is no new payment. One no outer layer sent is the
+// caller's.
 func (l *callLimits) attached(key string, credential *mpp.Credential) {
-	l.caller = credential
 	l.counts.mu.Lock()
 	defer l.counts.mu.Unlock()
-	l.counts.sent[key] = credential
-	l.counts.last = credential
+	if sent, ok := l.counts.sent[key]; ok && samePayment(sent.Credential, credential) {
+		l.given = sent.Credential
+	} else {
+		l.given = credential
+		l.counts.sent[key] = sentCredential{Credential: credential, attached: true}
+	}
+	l.counts.last = l.given
 }
 
 // refuse forgets the Credential the call sent last, which the server refused,
@@ -271,7 +282,7 @@ func (l *callLimits) refuse() {
 	if l.counts.last == nil {
 		return
 	}
-	maps.DeleteFunc(l.counts.sent, func(_ string, sent *mpp.Credential) bool { return samePayment(sent, l.counts.last) })
+	maps.DeleteFunc(l.counts.sent, func(_ string, sent sentCredential) bool { return samePayment(sent.Credential, l.counts.last) })
 }
 
 // end returns the error a call ends with: err, or, when a limit stopped the

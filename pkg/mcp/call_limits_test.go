@@ -528,6 +528,43 @@ func TestStackedMiddleware_RefusalKeepsEarlierCredential(t *testing.T) {
 	assert.Equal(t, b.ID, calls[4].challengeID)
 }
 
+// The caller's Credential stays the caller's in every payment layer: sent
+// again after another layer paid, its unknown outcome ends the call.
+func TestStackedMiddleware_CallerCredentialStaysTheCallers(t *testing.T) {
+	a := roundChallenge(realm, "10000", "a")
+	// Only the outer layer can pay b.
+	b := mpptest.NewChallenge(secretKey, realm, "test", "charge", map[string]any{"amount": "1"})
+	answers := []error{
+		paymentRequiredError(t, "", b),
+		paymentRequiredError(t, "", a),
+		paymentRequiredError(t, string(mpp.ErrorTypePaymentOutcomeUnknown)),
+	}
+	server := &roundServer{}
+	inner, outer := &roundPayer{}, &trackingMethod{token: "outer"}
+	c := newClient()
+	c.AddSendingMiddleware(mcpclient.Middleware(roundConfig(inner)))
+	c.AddSendingMiddleware(mcpclient.Middleware(roundConfig(outer)))
+	session := connect(t, server.serve(func(n int, _ string) error {
+		if n < len(answers) {
+			return answers[n]
+		}
+		return nil
+	}), c)
+	credential := a.NewCredential(map[string]any{"type": "transaction", "signature": "caller"})
+	_, err := callPremium(mcpclient.WithMaxPayments(t.Context(), 1), session, mcp.Meta{mpp.MCPCredentialMetaKey: credential})
+	require.ErrorIs(t, err, mcpclient.ErrPaymentReconciliationRequired)
+	var reconciliation *mcpclient.ReconciliationError
+	require.ErrorAs(t, err, &reconciliation)
+	assert.Equal(t, "caller", reconciliation.Credential.Payload["signature"])
+	assert.Empty(t, inner.paidIDs())
+	assert.EqualValues(t, 1, outer.calls.Load())
+	var ids []string
+	for _, call := range server.received() {
+		ids = append(ids, call.challengeID)
+	}
+	assert.Equal(t, []string{a.ID, b.ID, a.ID}, ids, "not sent again after the unknown outcome")
+}
+
 // Tool calls a hook makes with the context it gets count afresh, in every
 // payment layer.
 func TestStackedMiddleware_HookToolCallsCountAfresh(t *testing.T) {
