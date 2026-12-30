@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/tempoxyz/mpp-go/pkg/internal/acceptpayment"
 	"github.com/tempoxyz/mpp-go/pkg/internal/paymentreplay"
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
@@ -23,9 +22,9 @@ type paymentFlow struct {
 	entries []composedEntry
 	// err is a configuration error every request reports.
 	err error
-	// acceptPayment is the request's parsed Accept-Payment header, nil when
-	// absent or malformed.
-	acceptPayment []acceptpayment.Entry
+	// acceptPayment is the request's Accept-Payment field values, nil when
+	// absent.
+	acceptPayment []string
 }
 
 // errNoChargeResult reports a nil *ChargeResult written as a response.
@@ -106,13 +105,7 @@ func (f paymentFlow) serveIdentified(r *http.Request, body []byte, identity iden
 	// application Authorization value on a WithRequiresAuth route, while
 	// source still decides which offers accept the credential.
 	f.entries = withRequestHeaders(f.entries, r.Header, credential, source)
-	if values := r.Header.Values(mpp.HeaderAcceptPayment); acceptPaymentSize(values) <= acceptpayment.MaxServerHeaderBytes {
-		// A malformed or oversized header is ignored: every offer is
-		// returned in server order (core specification, Accept-Payment).
-		if header := strings.Join(values, ", "); header != "" {
-			f.acceptPayment, _ = acceptpayment.Parse(header)
-		}
-	}
+	f.acceptPayment = r.Header.Values(mpp.HeaderAcceptPayment)
 	// The request a payment pays for, so that the same Credential sent
 	// again for it can recover the payment (see paymentreplay.Applies).
 	// A request with a verified identity is never recoverable: neither the
@@ -329,22 +322,14 @@ func (f paymentFlow) charge(ctx context.Context, credential string, source crede
 }
 
 // negotiate orders the Challenges result offers by the request's
-// Accept-Payment q-values and drops those it gives q=0 or does not match,
-// as the core specification's Accept-Payment section says servers SHOULD and
-// mppx does. When no offer is acceptable, or the request sent no valid
-// header, every offer stays in server order. It returns issuers in the same
-// order as the kept Challenges.
+// Accept-Payment header, by the rules of NegotiateAcceptPayment. It returns
+// issuers in the same order as the kept Challenges.
 func (f paymentFlow) negotiate(result *ChargeResult, issuers []*Mpp) []*Mpp {
 	if len(f.acceptPayment) == 0 || result == nil || len(result.Challenges) == 0 {
 		return issuers
 	}
 	challenges := result.Challenges
-	order := acceptpayment.Rank(len(challenges), func(i int) (string, string) {
-		return challenges[i].Method, challenges[i].Intent
-	}, f.acceptPayment)
-	if len(order) == 0 {
-		return issuers
-	}
+	order := negotiateOrder(challenges, f.acceptPayment)
 	ranked := make([]*mpp.Challenge, len(order))
 	var rankedIssuers []*Mpp
 	if len(issuers) == len(challenges) {
@@ -440,16 +425,4 @@ func (m *Mpp) flow(params ChargeParams) paymentFlow {
 		return paymentFlow{err: errors.New("server: Mpp is nil")}
 	}
 	return paymentFlow{entries: []composedEntry{{mpp: m, params: params}}}
-}
-
-// acceptPaymentSize returns the length of values joined with ", ".
-func acceptPaymentSize(values []string) int {
-	size := 0
-	for i, value := range values {
-		if i > 0 {
-			size += len(", ")
-		}
-		size += len(value)
-	}
-	return size
 }
