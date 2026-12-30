@@ -205,6 +205,35 @@ func TestTransport_SeparateRequestFromForwardedContextIsPaid(t *testing.T) {
 	assert.Positive(t, upstreamMethod.calls.Load(), "the separate request was not paid")
 }
 
+// A separate request may rank payment methods with its own Accept-Payment: only
+// the value the enclosing Transport sent identifies a forwarded copy.
+func TestTransport_SeparateRequestWithOwnAcceptPaymentIsPaid(t *testing.T) {
+	server := paidChallengeServer(spendingChallenge(t))
+	upstreamMethod := &countingMethod{}
+	upstream, err := NewHTTPTransport([]Method{upstreamMethod}, server)
+	require.NoError(t, err)
+	const preference = "tempo/*;q=0.9"
+	outer, err := NewHTTPTransport([]Method{&countingMethod{}}, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		sent := req.Header.Get(mpp.HeaderAcceptPayment)
+		assert.NotEmpty(t, sent)
+		assert.NotEqual(t, preference, sent)
+		sub, err := http.NewRequestWithContext(req.Context(), http.MethodGet, "https://upstream.test/data", nil)
+		if err != nil {
+			return nil, err
+		}
+		sub.Header.Set(mpp.HeaderAcceptPayment, preference)
+		return upstream.RoundTrip(sub)
+	}))
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+	require.NoError(t, err)
+	resp, err := outer.RoundTrip(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.EqualValues(t, 1, upstreamMethod.calls.Load(), "the separate request was not paid")
+}
+
 // SelectChallengeCandidates sends nothing, so an http.DefaultTransport that
 // is itself a payment Transport does not make it fail.
 func TestSelectChallengeCandidatesWithPaymentDefaultTransport(t *testing.T) {

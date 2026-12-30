@@ -274,7 +274,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	}()
 
 	for {
-		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, enclosingTarget(request)))
+		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, newEnclosingMark(request)))
 		resp, err = t.inner.RoundTrip(marked)
 		if resp != nil && resp.Request != nil {
 			// Hand callers the request without the mark, so one they send
@@ -1517,10 +1517,23 @@ func (t *Transport) parseChallenges(header http.Header) ([]mpp.Challenge, []erro
 }
 
 // enclosingTransportContextKey marks the context of a request a Transport
-// sends through its inner RoundTripper with that request's target
-// (enclosingTarget). The contexts hooks and methods receive do not carry it,
+// sends through its inner RoundTripper with what identifies that request
+// (enclosingMark). The contexts hooks and methods receive do not carry it,
 // so a request they send is not nested.
 type enclosingTransportContextKey struct{}
+
+// enclosingMark identifies the request a Transport sent through its inner
+// RoundTripper: its target, and the Accept-Payment value it carried, if any.
+type enclosingMark struct {
+	target           string
+	acceptPayment    string
+	hasAcceptPayment bool
+}
+
+func newEnclosingMark(req *http.Request) enclosingMark {
+	value, ok := headerValue(req.Header, mpp.HeaderAcceptPayment)
+	return enclosingMark{target: enclosingTarget(req), acceptPayment: value, hasAcceptPayment: ok}
+}
 
 // enclosingTarget is the method, origin and path of a request a Transport
 // sent through its inner RoundTripper. A wrapper may add a query or headers
@@ -1538,19 +1551,22 @@ func enclosingTarget(req *http.Request) string {
 
 // enclosedBy reports whether req is a request an enclosing Transport sent,
 // possibly rewritten on its way down: its context carries the mark of an
-// enclosing Transport, and it either is for the marked target or has an
-// Accept-Payment header, which an enclosing Transport with payment methods
-// sends on every request and a copy of that request keeps. A request for
-// another target without that header, which code below that Transport builds
-// from the same context, such as a handler called in process that pays an
-// upstream API, is a separate request and is not refused.
+// enclosing Transport, and it either is for the marked target or has the
+// Accept-Payment value that Transport sent, which a copy of its request keeps.
+// A request for another target without that value, which code below that
+// Transport builds from the same context, such as a handler called in process
+// that pays an upstream API, is a separate request and is not refused, even
+// with an Accept-Payment preference of its own.
 func enclosedBy(req *http.Request) bool {
-	target, ok := req.Context().Value(enclosingTransportContextKey{}).(string)
+	mark, ok := req.Context().Value(enclosingTransportContextKey{}).(enclosingMark)
 	if !ok {
 		return false
 	}
-	_, forwarded := headerValue(req.Header, mpp.HeaderAcceptPayment)
-	return forwarded || target == enclosingTarget(req)
+	if mark.target == enclosingTarget(req) {
+		return true
+	}
+	value, ok := headerValue(req.Header, mpp.HeaderAcceptPayment)
+	return ok && mark.hasAcceptPayment && value == mark.acceptPayment
 }
 
 // withoutEnclosingMark returns req without the mark of an enclosing
