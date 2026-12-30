@@ -330,9 +330,10 @@ func findEntriesByMethodIntent(entries []composedEntry, cred *mpp.Credential) []
 // one that gives the credential the longest, as mppx: the time plays no part,
 // so a Credential always reaches the same offer and its records of used
 // payments. An exact match that refuses the credential is selected only when
-// no other accepts it. Without an exact match it falls back to an entry for
-// the credential's method and intent, then for its method alone, whose Charge
-// then rejects the credential with retry Challenges.
+// no other accepts it. Without an exact match, such as for a credential scoped
+// to another route, it falls back to an entry with the credential's request,
+// then for its method and intent, then for its method alone, whose Charge then
+// rejects the credential with retry Challenges.
 func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorization string, source credentialSource, scope string, body []byte) (composedEntry, bool, error) {
 	echoedRequest, err := echoedRequestMap(cred)
 	if err != nil {
@@ -417,6 +418,20 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 	available := func(entry composedEntry) bool {
 		_, err := entry.mpp.buildChargeRequests(entry.requestParams(authorization, source, scope, body))
 		return !errors.Is(err, ErrOfferUnavailable)
+	}
+	hasTerms := func(entry composedEntry) bool {
+		requests, err := entry.mpp.buildChargeRequests(entry.requestParams(authorization, source, scope, body))
+		return err == nil && slices.ContainsFunc(requests, func(request map[string]any) bool {
+			return requestBindingEqual(echoedRequest, request)
+		})
+	}
+	// The offer with the Credential's terms rejects it first, as in mppx, so its
+	// retry Challenge is for the offer the client is paying, such as one in the
+	// currency of its session channel.
+	for _, entry := range entries {
+		if source.accepts(entry.mpp) && entry.offersMethodIntent(cred) && hasTerms(entry) {
+			return entry, true, nil
+		}
 	}
 	for _, entry := range entries {
 		if source.accepts(entry.mpp) && entry.offersMethodIntent(cred) && available(entry) {
