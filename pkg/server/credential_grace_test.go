@@ -314,6 +314,42 @@ func TestComposeCredentialGraceOtherKey(t *testing.T) {
 	}
 }
 
+// Offers with the same terms, of which one binds a body: a Credential goes to
+// the one whose body digest it carries, or doesn't, whatever their graces.
+func TestComposeCredentialGraceBodyDigest(t *testing.T) {
+	t.Parallel()
+	for name, withBody := range map[string]bool{"issued with a digest": true, "issued without one": false} {
+		for _, issuerFirst := range []bool{true, false} {
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					plain, bound := depositParams(), depositParams()
+					bound.Body = []byte("order")
+					issuerParams, otherParams := plain, bound
+					if withBody {
+						issuerParams, otherParams = bound, plain
+					}
+					before, _ := newDeposit(t, 0, false)
+					issued, err := before.Charge(t.Context(), issuerParams)
+					require.NoError(t, err)
+					// The issuer enabled a grace since, so the other offer's
+					// marker is the Challenge's.
+					issuer, issuerMethod := newDeposit(t, 30*time.Second, false)
+					other, otherMethod := newDeposit(t, 0, false)
+					offers := []Offer{{Mpp: issuer, Params: issuerParams}, {Mpp: other, Params: otherParams}}
+					if !issuerFirst {
+						slices.Reverse(offers)
+					}
+					result, err := Compose(t.Context(), mpptest.FormatCredential(issued.Challenge.NewCredential(depositHash)), offers...)
+					require.NoError(t, err)
+					assert.Equal(t, "tx-1", result.Receipt.Reference)
+					assert.Equal(t, 1, issuerMethod.broadcasts)
+					assert.Zero(t, otherMethod.broadcasts)
+				})
+			})
+		}
+	}
+}
+
 // graceUnavailableMethod can't build its offers.
 type graceUnavailableMethod struct {
 	depositMethod

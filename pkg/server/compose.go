@@ -324,13 +324,15 @@ func findEntriesByMethodIntent(entries []composedEntry, cred *mpp.Credential) []
 // source are considered. Offers are built from the same request-bound params
 // (scope and body) the flow issues Challenges from, so a builder that reads
 // them offers the same requests it issued. Of several exact matches, it
-// considers those whose secret key issued the credential's Challenge, and
-// selects the one that marks its Challenges with the same grace for expired
-// Credentials, else the one that gives the credential the longest, as mppx: the time plays no part, so
-// a Credential always reaches the same offer and its records of used payments.
-// Without an exact match it falls back to an entry for the credential's method and intent, then for its
-// method alone, whose Charge then rejects the credential with retry
-// Challenges.
+// considers those the credential is bound to (bindCredential, as their Charge
+// checks: secret key, body digest and the rest), and selects the one that
+// marks its Challenges with the same grace for expired Credentials, else the
+// one that gives the credential the longest, as mppx: the time plays no part,
+// so a Credential always reaches the same offer and its records of used
+// payments. An exact match that refuses the credential is selected only when
+// no other accepts it. Without an exact match it falls back to an entry for
+// the credential's method and intent, then for its method alone, whose Charge
+// then rejects the credential with retry Challenges.
 func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorization string, source credentialSource, scope string, body []byte) (composedEntry, bool, error) {
 	echoedRequest, err := echoedRequestMap(cred)
 	if err != nil {
@@ -341,9 +343,9 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 	var (
 		best      *composedEntry
 		bestGrace time.Duration
-		// otherKey is the first exact match whose key did not issue the
-		// Challenge, which rejects the Credential when no other matches.
-		otherKey *composedEntry
+		// refusing is the first exact match the Credential is not bound to,
+		// such as one with another secret key.
+		refusing *composedEntry
 	)
 	for i, entry := range entries {
 		if !source.accepts(entry.mpp) || !entry.offersMethodIntent(cred) {
@@ -359,7 +361,7 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 			meta, err = params.challengeMeta()
 		}
 		if err != nil {
-			if best != nil || otherKey != nil {
+			if best != nil || refusing != nil {
 				// An offer has the Credential's terms: one after it that can't
 				// be built doesn't reject it.
 				continue
@@ -369,20 +371,31 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 		if !maps.Equal(applicationMeta(cred.Challenge.Opaque), meta) {
 			continue
 		}
-		if !slices.ContainsFunc(requests, func(request map[string]any) bool {
+		offered := slices.IndexFunc(requests, func(request map[string]any) bool {
 			return requestBindingEqual(echoedRequest, request)
-		}) {
-			continue
-		}
-		if bound, err := boundChallenge(cred, echoedRequest, entry.mpp.secretKey, entry.mpp.previousSecretKeys); err != nil || bound == nil {
-			if otherKey == nil {
-				otherKey = &entries[i]
-			}
+		})
+		if offered < 0 {
 			continue
 		}
 		intent, err := methodIntent(entry.mpp.method, entry.params.intentName())
 		if err != nil {
 			continue // offersMethodIntent resolved it.
+		}
+		terms := VerifyParams{
+			SecretKey:          entry.mpp.secretKey,
+			PreviousSecretKeys: entry.mpp.previousSecretKeys,
+			Realm:              entry.mpp.realm,
+			Method:             entry.mpp.method.Name(),
+			Intent:             intent,
+			Request:            requests[offered],
+			Meta:               meta,
+			Body:               params.Body,
+		}.routeTerms()
+		if _, err := bindCredential(cred, terms); err != nil {
+			if refusing == nil {
+				refusing = &entries[i]
+			}
+			continue
 		}
 		if issuedExpiryGrace(intent) == cred.Challenge.Opaque[expiryGraceKey] {
 			return entry, true, nil
@@ -392,7 +405,7 @@ func findMatchingEntry(entries []composedEntry, cred *mpp.Credential, authorizat
 		}
 	}
 	if best == nil {
-		best = otherKey
+		best = refusing
 	}
 	if best != nil {
 		return *best, true, nil

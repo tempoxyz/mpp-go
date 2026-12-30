@@ -64,6 +64,18 @@ type VerifyParams struct {
 	Header string
 }
 
+// routeTerms returns what a Credential presented with params must be bound to.
+func (params VerifyParams) routeTerms() routeTerms {
+	return routeTerms{
+		SecretKey:          params.SecretKey,
+		PreviousSecretKeys: params.PreviousSecretKeys,
+		Realm:              params.Realm,
+		Method:             params.Method,
+		AcceptsIntent:      func(name string) bool { return name == params.Intent.Name() },
+		Route:              &routeRequest{Request: params.Request, Meta: params.Meta, Body: params.Body},
+	}
+}
+
 // VerifyResult is either a Challenge or a verified (Credential, Receipt) pair.
 type VerifyResult struct {
 	// Challenge is returned when the server needs the client to pay first.
@@ -203,14 +215,7 @@ func VerifyOrChallenge(ctx context.Context, params VerifyParams) (*VerifyResult,
 	// compare realm, method, intent, request, expiry, opaque metadata and body
 	// digest with the server's own settings. The method below is handed the
 	// route's request (bound.Request), never the echo.
-	bound, err := bindCredential(credential, routeTerms{
-		SecretKey:          params.SecretKey,
-		PreviousSecretKeys: params.PreviousSecretKeys,
-		Realm:              params.Realm,
-		Method:             params.Method,
-		AcceptsIntent:      func(name string) bool { return name == params.Intent.Name() },
-		Route:              &routeRequest{Request: params.Request, Meta: params.Meta, Body: params.Body},
-	})
+	bound, err := bindCredential(credential, params.routeTerms())
 	if err != nil {
 		return challengeResultError(challenge, err)
 	}
