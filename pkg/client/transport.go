@@ -262,8 +262,8 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	lifecycle := paymentlifecycle.New(options)
 	// A 402 returned after this Transport sent its own Credential is the
 	// answer to that Credential. A Transport this one is nested in (through
-	// a wrapper that changes the request's target, which enclosedBy does not
-	// refuse) never saw it, so the 402 is marked for it not to pay a new
+	// a wrapper that sends a request enclosedBy does not recognize as the
+	// forwarded one) never saw it, so the 402 is marked for it not to pay a new
 	// Challenge. A Credential that came with the request belongs to the
 	// caller (or to an outer Transport), which handles its own answer, so its
 	// 402 is not marked.
@@ -1536,15 +1536,21 @@ func enclosingTarget(req *http.Request) string {
 	return method + " " + requestOrigin(req.URL) + req.URL.EscapedPath()
 }
 
-// enclosedBy reports whether req is a request an enclosing Transport sent:
-// its context carries the mark of an enclosing Transport for req's own
-// target. A request for another target (another method, origin or path)
-// that code below that Transport
-// builds from the same context, such as a handler called in process that
-// pays an upstream API, is a separate request and is not refused.
+// enclosedBy reports whether req is a request an enclosing Transport sent,
+// possibly rewritten on its way down: its context carries the mark of an
+// enclosing Transport, and it either is for the marked target or has an
+// Accept-Payment header, which an enclosing Transport with payment methods
+// sends on every request and a copy of that request keeps. A request for
+// another target without that header, which code below that Transport builds
+// from the same context, such as a handler called in process that pays an
+// upstream API, is a separate request and is not refused.
 func enclosedBy(req *http.Request) bool {
 	target, ok := req.Context().Value(enclosingTransportContextKey{}).(string)
-	return ok && target == enclosingTarget(req)
+	if !ok {
+		return false
+	}
+	_, forwarded := headerValue(req.Header, mpp.HeaderAcceptPayment)
+	return forwarded || target == enclosingTarget(req)
 }
 
 // withoutEnclosingMark returns req without the mark of an enclosing

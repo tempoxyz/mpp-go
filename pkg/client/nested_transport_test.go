@@ -220,12 +220,14 @@ func TestSelectChallengeCandidatesWithPaymentDefaultTransport(t *testing.T) {
 	assert.Len(t, candidates, 1)
 }
 
-// rewritePath forwards each request to inner with its path under /v1, a
-// wrapper whose requests enclosedBy does not recognize as nested.
+// rewritePath forwards each request to inner with its path under /v1 and
+// without its Accept-Payment header, a wrapper whose requests enclosedBy does
+// not recognize as nested.
 func rewritePath(inner http.RoundTripper) roundTripFunc {
 	return func(req *http.Request) (*http.Response, error) {
 		req = req.Clone(req.Context())
 		req.URL.Path = "/v1" + req.URL.Path
+		req.Header.Del(mpp.HeaderAcceptPayment)
 		return inner.RoundTrip(req)
 	}
 }
@@ -569,6 +571,74 @@ func TestEntryPointsPayOnceThroughOneTransport(t *testing.T) {
 			_ = resp.Body.Close()
 			assert.Equal(t, http.StatusOK, resp.StatusCode)
 			assert.Equal(t, int32(1), method.calls.Load())
+		})
+	}
+}
+
+// Every wrapper that forwards the outer Transport's request, whatever part of
+// its target it changes, is refused before anything is sent or paid.
+func TestTransport_RefusesNestedThroughRewritingWrapper(t *testing.T) {
+	limit := WithMaxPayment(AssetLimit{Network: "tempo", Asset: "USD", Amount: big.NewInt(1)})
+	clone := func(change func(*http.Request)) func(*http.Request) (*http.Request, error) {
+		return func(req *http.Request) (*http.Request, error) {
+			req = req.Clone(req.Context())
+			change(req)
+			return req, nil
+		}
+	}
+	for _, test := range []struct {
+		name    string
+		forward func(*http.Request) (*http.Request, error)
+	}{
+		{"path", clone(func(req *http.Request) { req.URL.Path = "/v1" + req.URL.Path })},
+		{"origin", clone(func(req *http.Request) { req.URL.Host, req.Host = "gateway.test", "gateway.test" })},
+		{"method", clone(func(req *http.Request) { req.Method = http.MethodPost })},
+		{"new request with copied headers", func(req *http.Request) (*http.Request, error) {
+			next, err := http.NewRequestWithContext(req.Context(), req.Method, "https://gateway.test/v1/paid", nil)
+			if err != nil {
+				return nil, err
+			}
+			for name, values := range req.Header {
+				for _, value := range values {
+					next.Header.Add(name, value)
+				}
+			}
+			return next, nil
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var served atomic.Int32
+			server := paidChallengeServer(spendingChallenge(t))
+			innerMethod, outerMethod := &countingMethod{}, &countingMethod{}
+			inner, err := NewHTTPTransport([]Method{innerMethod}, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				served.Add(1)
+				return server(req)
+			}))
+			require.NoError(t, err)
+			authorized := 0
+			outer, err := NewHTTPTransport([]Method{outerMethod}, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				next, err := test.forward(req)
+				if err != nil {
+					return nil, err
+				}
+				return inner.RoundTrip(next)
+			}), limit, WithAuthorize(func(context.Context, Requirement, *mpp.Challenge) error {
+				authorized++
+				return nil
+			}))
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "https://example.test/paid", nil)
+			require.NoError(t, err)
+			resp, err := outer.RoundTrip(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			assert.ErrorIs(t, err, errNestedTransport)
+			assert.Nil(t, resp)
+			assert.Zero(t, innerMethod.calls.Load(), "the inner Transport paid")
+			assert.Zero(t, outerMethod.calls.Load())
+			assert.Zero(t, authorized)
+			assert.Zero(t, served.Load(), "a request was sent")
 		})
 	}
 }
