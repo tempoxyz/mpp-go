@@ -15,6 +15,54 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/mpp"
 )
 
+func TestNegotiateAcceptPayment(t *testing.T) {
+	alpha := &mpp.Challenge{ID: "alpha-charge", Method: "alpha", Intent: mpp.IntentCharge}
+	beta := &mpp.Challenge{ID: "beta-charge", Method: "beta", Intent: mpp.IntentCharge}
+	session := &mpp.Challenge{ID: "beta-session", Method: "beta", Intent: mpp.IntentSession}
+	all := []*mpp.Challenge{alpha, beta, session}
+
+	tests := []struct {
+		name       string
+		challenges []*mpp.Challenge
+		headers    []string
+		want       []*mpp.Challenge
+	}{
+		{"ordered by q", all, []string{"beta/charge, alpha/charge;q=0.5"}, []*mpp.Challenge{beta, alpha}},
+		{"ties keep the given order", all, []string{"beta/session, beta/charge, alpha/charge"}, all},
+		{"wildcard ties keep the given order", []*mpp.Challenge{session, beta, alpha}, []string{"*/*"}, []*mpp.Challenge{session, beta, alpha}},
+		{"unmatched dropped", all, []string{"beta/*"}, []*mpp.Challenge{beta, session}},
+		{"q=0 dropped", all, []string{"*/*;q=0.5, beta/charge;q=0, beta/session"}, []*mpp.Challenge{session, alpha}},
+		{"repeated fields", all, []string{"alpha/charge;q=0.1", "beta/charge"}, []*mpp.Challenge{beta, alpha}},
+		{"absent", all, nil, all},
+		{"empty", all, []string{""}, all},
+		{"malformed", all, []string{"not a valid header"}, all},
+		{"partly malformed", all, []string{"beta/charge, alpha"}, all},
+		{"invalid q", all, []string{"beta/charge;q=2"}, all},
+		{"over size cap", all, []string{"beta/charge", strings.Repeat("a", acceptpayment.MaxServerHeaderBytes)}, all},
+		{"none acceptable", all, []string{"gamma/charge"}, all},
+		{"q=0 for every Challenge", all, []string{"*/*;q=0"}, all},
+		{"nil Challenge", []*mpp.Challenge{alpha, nil, beta}, []string{"beta/charge, alpha/charge;q=0.5"}, []*mpp.Challenge{beta, alpha}},
+		{"no Challenges", nil, []string{"beta/charge"}, []*mpp.Challenge{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			header := http.Header{}
+			for _, value := range tt.headers {
+				header.Add(mpp.HeaderAcceptPayment, value)
+			}
+			assert.Equal(t, tt.want, NegotiateAcceptPayment(tt.challenges, header))
+		})
+	}
+
+	t.Run("returns a new slice", func(t *testing.T) {
+		challenges := []*mpp.Challenge{alpha, beta}
+		negotiated := NegotiateAcceptPayment(challenges, nil)
+		require.Equal(t, challenges, negotiated)
+		negotiated[0] = session
+		assert.Same(t, alpha, challenges[0])
+	})
+}
+
 func TestComposeMiddlewareOrdersOffersByAcceptPayment(t *testing.T) {
 	var mu sync.Mutex
 	var created []string

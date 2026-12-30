@@ -74,6 +74,32 @@ func ExampleMpp_ChargeRequest() {
 	// receipt: 0xreceipt
 }
 
+func ExampleNegotiateAcceptPayment() {
+	newChallenge := func(method string) *mpp.Challenge {
+		challenge, err := mpp.NewChallengeWithError(exampleSecret, "api.example.com", method, mpp.IntentCharge, map[string]any{"amount": "1"})
+		if err != nil {
+			log.Fatal(err)
+		}
+		return challenge
+	}
+	challenges := []*mpp.Challenge{newChallenge("alpha"), newChallenge("beta")}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server.WritePaymentResponse(w, nil, server.NegotiateAcceptPayment(challenges, r.Header)...)
+	})
+
+	r := httptest.NewRequest(http.MethodGet, "/premium", nil)
+	r.Header.Set(mpp.HeaderAcceptPayment, "beta/charge, alpha/charge;q=0.5")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	for _, value := range w.Header().Values(mpp.HeaderWWWAuthenticate) {
+		challenge, _ := mpp.ParseChallenge(value)
+		fmt.Println(challenge.Method)
+	}
+	// Output:
+	// beta
+	// alpha
+}
+
 func ExampleCompose() {
 	tempo, _ := server.New(exampleMethod{name: "tempo"}, "api.example.com", exampleSecret)
 	stripe, _ := server.New(exampleMethod{name: "stripe"}, "api.example.com", exampleSecret)

@@ -29,7 +29,7 @@ type Entry struct {
 
 const maxEntries = 64
 
-// MaxServerHeaderBytes bounds the field value a server parses, so one long
+// MaxServerHeaderBytes bounds the field value Negotiate parses, so one long
 // entry cannot cost more than a short list does. Clients parse their own
 // header without it, so a long one still keeps its q=0 opt-outs.
 const MaxServerHeaderBytes = 8192
@@ -149,6 +149,39 @@ func Rank(n int, offer func(i int) (method, intent string), entries []Entry) []i
 		indexes[i] = k.index
 	}
 	return indexes
+}
+
+// Negotiate returns the indexes of the offers, each given by method and
+// intent, a server sends for a request with the Accept-Payment field values:
+// those Rank keeps, in its order, as the core specification's Accept-Payment
+// section says servers SHOULD and mppx's AcceptPayment.negotiate does. It
+// returns every index in offer order when values are absent, malformed,
+// longer than MaxServerHeaderBytes or accept no offer.
+func Negotiate(n int, offer func(i int) (method, intent string), values []string) []int {
+	if joinedSize(values) <= MaxServerHeaderBytes {
+		if entries, err := Parse(strings.Join(values, ", ")); err == nil {
+			if order := Rank(n, offer, entries); len(order) > 0 {
+				return order
+			}
+		}
+	}
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	return order
+}
+
+// joinedSize returns the length of values joined with ", ".
+func joinedSize(values []string) int {
+	size := 0
+	for i, value := range values {
+		if i > 0 {
+			size += len(", ")
+		}
+		size += len(value)
+	}
+	return size
 }
 
 // splitHeaderList splits the comma-separated field value while preserving
