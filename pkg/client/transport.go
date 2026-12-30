@@ -216,7 +216,6 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	}
 
 	req = withoutEnclosingMark(req)
-	req, final := withFinalPayments(req)
 	baseRequest, preferences := t.prepareRequest(req)
 	request := baseRequest
 	// sentCred is the Credential the last request carried, and sentChallenge
@@ -260,21 +259,8 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	// The lifecycle decides whether this request may create a new Credential,
 	// send the last one again, or stop.
 	lifecycle := paymentlifecycle.New(options)
-	// A 402 returned after this Transport sent its own Credential is the
-	// answer to that Credential. A Transport this one is nested in (through
-	// a wrapper that changes the request's target, which enclosedBy does not
-	// refuse) never saw it, so the 402 is marked for it not to pay a new
-	// Challenge. A Credential that came with the request belongs to the
-	// caller (or to an outer Transport), which handles its own answer, so its
-	// 402 is not marked.
-	defer func() {
-		if sent := lifecycle.State().Sent; err == nil && sent != nil && !sent.Attached && resp != nil && resp.StatusCode == http.StatusPaymentRequired {
-			final.mark(resp)
-		}
-	}()
-
 	for {
-		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, enclosingTarget(request)))
+		marked := request.WithContext(context.WithValue(request.Context(), enclosingTransportContextKey{}, true))
 		resp, err = t.inner.RoundTrip(marked)
 		if resp != nil && resp.Request != nil {
 			// Hand callers the request without the mark, so one they send
@@ -319,12 +305,6 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		answer := func() (*http.Response, error) {
 			_, _ = lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventAnswer})
 			return resp, nil
-		}
-		if final.marked(resp) {
-			// A Transport nested inside this one already sent a Credential
-			// for this request, and this 402 answers it: paying a new
-			// Challenge could pay twice.
-			return answer()
 		}
 
 		problem := responseProblem(resp)
@@ -1517,34 +1497,22 @@ func (t *Transport) parseChallenges(header http.Header) ([]mpp.Challenge, []erro
 }
 
 // enclosingTransportContextKey marks the context of a request a Transport
-// sends through its inner RoundTripper with that request's target
-// (enclosingTarget). The contexts hooks and methods receive do not carry it,
-// so a request they send is not nested.
+// sends through its inner RoundTripper. Everything that runs below that
+// RoundTripper with this context is part of the Transport's request, so no
+// payment Transport there may pay: its spending would bypass the enclosing
+// Transport's methods, limits and hooks. The contexts hooks and methods
+// receive do not carry the mark, so a request they send is their own.
 type enclosingTransportContextKey struct{}
 
-// enclosingTarget is the method, origin and path of a request a Transport
-// sent through its inner RoundTripper. A wrapper may add a query or headers
-// to that request on its way down, so only these are compared.
-func enclosingTarget(req *http.Request) string {
-	if req.URL == nil {
-		return ""
-	}
-	method := req.Method
-	if method == "" {
-		method = http.MethodGet
-	}
-	return method + " " + requestOrigin(req.URL) + req.URL.EscapedPath()
-}
-
-// enclosedBy reports whether req is a request an enclosing Transport sent:
-// its context carries the mark of an enclosing Transport for req's own
-// target. A request for another target (another method, origin or path)
-// that code below that Transport
-// builds from the same context, such as a handler called in process that
-// pays an upstream API, is a separate request and is not refused.
+// enclosedBy reports whether req was sent below another payment Transport's
+// inner RoundTripper: its context carries that Transport's mark. This holds
+// whatever the request's target or headers, so a wrapper that rewrites the
+// forwarded request is refused, and so is a new request built from its
+// context, such as one a handler called in process sends to an upstream API.
+// Such code pays with a context that is not derived from the forwarded one.
 func enclosedBy(req *http.Request) bool {
-	target, ok := req.Context().Value(enclosingTransportContextKey{}).(string)
-	return ok && target == enclosingTarget(req)
+	marked, _ := req.Context().Value(enclosingTransportContextKey{}).(bool)
+	return marked
 }
 
 // withoutEnclosingMark returns req without the mark of an enclosing
@@ -1587,43 +1555,6 @@ func reachesPaymentTransport(rt http.RoundTripper) bool {
 // with its own methods, spending options and hooks before the outer one saw
 // it, so neither pays.
 var errNestedTransport = errors.New("mpp: a payment Transport cannot send through another payment Transport")
-
-type finalPaymentsContextKey struct{}
-
-// finalPayments is shared, through the request context, by nested
-// Transports that enclosedBy does not refuse: it records the 402 responses
-// that answer a Credential an inner Transport sent, which an outer Transport
-// returns without paying.
-type finalPayments struct {
-	mu        sync.Mutex
-	responses map[*http.Response]struct{}
-}
-
-// withFinalPayments returns req with a finalPayments in its context, reusing
-// one an outer Transport already added.
-func withFinalPayments(req *http.Request) (*http.Request, *finalPayments) {
-	if final, ok := req.Context().Value(finalPaymentsContextKey{}).(*finalPayments); ok {
-		return req, final
-	}
-	final := &finalPayments{}
-	return req.WithContext(context.WithValue(req.Context(), finalPaymentsContextKey{}, final)), final
-}
-
-func (f *finalPayments) mark(resp *http.Response) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.responses == nil {
-		f.responses = make(map[*http.Response]struct{})
-	}
-	f.responses[resp] = struct{}{}
-}
-
-func (f *finalPayments) marked(resp *http.Response) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	_, ok := f.responses[resp]
-	return ok
-}
 
 func withPaymentOrigin(ctx context.Context, origin string) context.Context {
 	return withPaymentState(ctx, &paymentState{origin: origin})
