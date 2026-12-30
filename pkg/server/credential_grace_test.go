@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -167,11 +168,14 @@ func TestCredentialGraceMarkers(t *testing.T) {
 		payment, method := newDeposit(t, 30*time.Second, false)
 		plain, _ := newDeposit(t, 0, false)
 
+		// Only the marker differs from the Challenge issued.
 		forged := *issueDeposit(t, plain)
-		forged.Opaque = map[string]string{expiryGraceKey: "ms=30000"}
-		for key, value := range issueDeposit(t, plain).Opaque {
-			forged.Opaque[key] = value
-		}
+		forged.Opaque = maps.Clone(forged.Opaque)
+		forged.Opaque[expiryGraceKey] = "ms=30000"
+		lengthened := *issueDeposit(t, payment)
+		lengthened.Opaque = maps.Clone(lengthened.Opaque)
+		require.Equal(t, "ms=30000", lengthened.Opaque[expiryGraceKey])
+		lengthened.Opaque[expiryGraceKey] = "ms=90000"
 		request := issueDeposit(t, plain).Request
 		signed := func(marker string) *mpp.Challenge {
 			return mpptest.NewChallenge(composeSecret, composeRealm, "deposit", "charge", request,
@@ -185,8 +189,10 @@ func TestCredentialGraceMarkers(t *testing.T) {
 		accepted := map[string]*mpp.Challenge{"other SDK": signed("ms=30000"), "huge": signed("ms=99999999999999999999999")}
 		time.Sleep(61 * time.Second)
 
-		_, err := payment.ChargeRequest(depositRequest(&forged, depositHash), depositParams())
-		require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+		for _, challenge := range []*mpp.Challenge{&forged, &lengthened} {
+			_, err := payment.ChargeRequest(depositRequest(challenge, depositHash), depositParams())
+			require.ErrorIs(t, err, mpp.ErrorTypeInvalidChallenge)
+		}
 		for marker, challenge := range other {
 			_, err := payment.ChargeRequest(depositRequest(challenge, depositHash), depositParams())
 			assert.ErrorIs(t, err, mpp.ErrorTypePaymentExpired, "marker %q", marker)
