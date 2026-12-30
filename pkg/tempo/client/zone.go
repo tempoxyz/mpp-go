@@ -171,6 +171,11 @@ func (e *ZoneWithdrawalUnknownError) Error() string {
 	return message
 }
 
+// Is makes the error match the sentinel for funds that may have moved.
+func (e *ZoneWithdrawalUnknownError) Is(target error) bool {
+	return target == paymentctx.ErrFundsMoved
+}
+
 // Unwrap returns the send error.
 func (e *ZoneWithdrawalUnknownError) Unwrap() error {
 	return e.Err
@@ -757,7 +762,7 @@ func (m *Method) blockedZoneWithdrawalError(withdrawal *zoneWithdrawal) error {
 // after its challenge, expiring at expires, could no longer be redeemed. It
 // stays retained: paying its terms again would pay twice.
 func zoneSettledExpiredError(senderTag common.Hash, expires string) error {
-	return fmt.Errorf("tempo client: Zone withdrawal %s settled, but its credential can no longer be redeemed; reconcile it before resetting it with ResetZoneWithdrawal: %w", senderTag.Hex(), mpp.ErrPaymentExpired(expires))
+	return paymentctx.FundsMoved(fmt.Errorf("tempo client: Zone withdrawal %s settled, but its credential can no longer be redeemed; reconcile it before resetting it with ResetZoneWithdrawal: %w", senderTag.Hex(), mpp.ErrPaymentExpired(expires)))
 }
 
 // redeemable reports whether a credential for a challenge expiring at expires
@@ -1037,9 +1042,11 @@ func (m *Method) createZoneCredential(ctx context.Context, rpc tempo.RPCClient, 
 	if pending.err != nil {
 		return nil, pending.err
 	}
+	// The withdrawal was sent and did not revert: a failure from here on moved
+	// funds, unless the payout bounced.
 	senderTags, err := m.zoneSenderTags(ctx, paid, expected, pending)
 	if err != nil {
-		return nil, err
+		return nil, paymentctx.FundsMoved(err)
 	}
 
 	recipient := expected.to
@@ -1075,7 +1082,7 @@ func (m *Method) createZoneCredential(ctx context.Context, rpc tempo.RPCClient, 
 			}
 			credential := zoneCredential(paid, common.HexToHash(settlement.Hash).Hex(), settlement.SenderTag.Hex(), m.zone.id)
 			if _, err := mpp.FormatCredential(credential); err != nil {
-				return nil, err
+				return nil, paymentctx.FundsMoved(err)
 			}
 			// The credential pays once: a later challenge with the same
 			// terms is a new payment. One made after its challenge expired

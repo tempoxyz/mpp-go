@@ -28,6 +28,16 @@
 //	    return err
 //	}
 //
+// Config.MaxPayments and Config.MaxResends limit how many Credentials one tool
+// call may create and how often it may send one again; WithMaxPayments and
+// WithMaxResends override them for a call. A call over a limit ends with a
+// *client.PaymentLimitExceededError whose Reason is "count", which holds the
+// Credential sent last:
+//
+//	ctx = mcpclient.WithMaxPayments(ctx, 1)
+//	ctx = mcpclient.WithMaxResends(ctx, 1)
+//	result, err := session.CallTool(ctx, params)
+//
 // Middleware returns the same handling as sending middleware to install
 // yourself, without Wrap's per-client registry:
 //

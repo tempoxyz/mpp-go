@@ -2194,6 +2194,7 @@ func TestZoneReportsUnresolvableSenderTag(t *testing.T) {
 	for range 2 {
 		_, err := method.CreateCredential(context.Background(), challenge)
 		require.ErrorIs(t, err, zone.ErrSenderTagsUnresolved)
+		require.ErrorIs(t, err, paymentctx.ErrFundsMoved)
 		assert.ErrorContains(t, err, "the Zone outbox does not identify its sender tag")
 		assert.NotContains(t, err.Error(), "retry the challenge")
 		assert.NotErrorIs(t, err, paymentctx.ErrSettlementPending)

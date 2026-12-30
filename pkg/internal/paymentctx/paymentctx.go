@@ -19,6 +19,20 @@ import (
 // new Challenge, which would not settle it sooner.
 var ErrSettlementPending = errors.New("mpp: payment settlement pending")
 
+// ErrFundsMoved is matched, with errors.Is, by an error a method returns when
+// it created no Credential although funds may have moved, such as the Tempo
+// client's ZoneWithdrawalUnknownError. The MCP client then counts the payment
+// against its limits.
+var ErrFundsMoved = errors.New("mpp: funds may have moved")
+
+// FundsMoved returns err, with the same message, also matching ErrFundsMoved.
+func FundsMoved(err error) error { return fundsMovedError{err} }
+
+type fundsMovedError struct{ error }
+
+func (e fundsMovedError) Is(target error) bool { return target == ErrFundsMoved }
+func (e fundsMovedError) Unwrap() error        { return e.error }
+
 type originKey struct{}
 
 // WithOrigin returns ctx carrying origin, the lowercase scheme://host[:port]

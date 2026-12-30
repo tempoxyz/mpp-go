@@ -78,21 +78,36 @@ type AuthorizeFunc func(ctx context.Context, requirement Requirement, challenge 
 var ErrPaymentLimitExceeded = errors.New("mpp: payment limit exceeded")
 
 // PaymentLimitExceededError reports a payment the client's spending options
-// refused before any Credential was created, mppx's
-// PaymentLimitExceededError.
+// refused before any Credential was created, or an MCP tool call that reached
+// its MaxPayments or MaxResends, mppx's PaymentLimitExceededError.
 type PaymentLimitExceededError struct {
-	// Limit is "maxPayment" when WithMaxPayment is set, else "budget".
+	// Limit is "maxPayment" when WithMaxPayment is set, else "budget"; for an
+	// MCP tool call, "maxPayments" or "maxResends".
 	Limit string
 	// Reason is "amount" (over the limit), "asset" (no limit names the
-	// payment's network and asset) or "intent" (not a charge, which a limit
-	// cannot bound).
+	// payment's network and asset), "intent" (not a charge, which a limit
+	// cannot bound) or "count" (an MCP tool call reached Limit).
 	Reason string
+	// Credential is the Credential the tool call sent last, or created
+	// without sending, to reconcile its payment. It is set when Reason is
+	// "count" and the call has one.
+	Credential *mpp.Credential
+	// Cause is what the tool call ended with when Reason is "count": the
+	// server's answer, the MCP client's *ReconciliationError when the payment
+	// already sent may still settle, or the error that left a payment pending.
+	Cause error
 
 	// detail says which currency, network or amount was refused.
 	detail string
 }
 
 func (e *PaymentLimitExceededError) Error() string {
+	if e.Reason == "count" {
+		if e.Limit == "maxResends" {
+			return "mpp: tool call reached maxResends, so the credential was not sent again"
+		}
+		return "mpp: tool call reached maxPayments, so no new credential was sent"
+	}
 	message := fmt.Sprintf("mpp: payment refused by %s (%s)", e.Limit, e.Reason)
 	if e.detail != "" {
 		message += ": " + e.detail
@@ -102,6 +117,9 @@ func (e *PaymentLimitExceededError) Error() string {
 
 // Is reports whether target is ErrPaymentLimitExceeded.
 func (e *PaymentLimitExceededError) Is(target error) bool { return target == ErrPaymentLimitExceeded }
+
+// Unwrap returns Cause.
+func (e *PaymentLimitExceededError) Unwrap() error { return e.Cause }
 
 // WithMaxPayment caps each payment, mppx's maxPayment as a list of asset
 // limits: a payment in a network and asset no limit names is refused, and

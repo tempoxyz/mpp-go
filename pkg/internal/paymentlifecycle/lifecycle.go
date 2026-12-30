@@ -52,6 +52,10 @@
 //     so a resend-only request can send it again for the Challenge it pays: a
 //     Send with Resent needs the selected key to equal the key of the
 //     Credential sent last, whoever sent it.
+//   - Event.Attached lets the MCP client, under per-call limits, send the
+//     caller's Credential again for its Challenge without making it its own:
+//     Sent keeps Attached, so an unknown outcome is still the caller's to
+//     reconcile.
 //   - Flows skip an expired offer before they select (it is not a candidate,
 //     rather than failing the request), so they leave Event.Expires empty;
 //     Transition still enforces it for a flow that sets it.
@@ -196,6 +200,9 @@ type Event struct {
 
 	// Resent reports that the Credential sent last goes again (EventSend).
 	Resent bool
+	// Attached reports that the Credential sent is the caller's (EventSend
+	// without Resent, which keeps what Sent says).
+	Attached bool
 }
 
 // TransitionError is returned for an event the lifecycle doesn't define in
@@ -306,7 +313,7 @@ func Transition(state State, event Event) (State, error) {
 			}
 			return to(StatusWaiting, func(next *State) {
 				next.Rounds++
-				next.Sent = &Sent{Key: event.Key}
+				next.Sent = &Sent{Attached: event.Attached, Key: event.Key}
 			}), nil
 		}
 		// Only the Credential sent last goes again, as it is, and only for
