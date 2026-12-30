@@ -170,6 +170,13 @@ func (l *callLimits) pay() bool {
 	return true
 }
 
+// release uncounts n payments that moved no funds.
+func (l *callLimits) release(n int) {
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	l.counts.payments -= n
+}
+
 // resend counts a Credential about to be sent again. It reports false, and
 // records that maxResends stopped the call, when the call may send none.
 func (l *callLimits) resend() bool {
@@ -185,7 +192,8 @@ func (l *callLimits) resend() bool {
 
 // create runs create, which creates the method's Credential, counting the
 // payment from the moment it starts. One that failed is not counted, unless
-// funds may have moved, so an OnChallenge hook may replace it.
+// funds may have moved, so an OnChallenge hook may replace it. create calls
+// failed with the error of each attempt, or nil.
 func (l *callLimits) create(ctx context.Context, create func(ctx context.Context, failed func(error)) (*mpp.Credential, error)) (*mpp.Credential, error) {
 	errReached := errors.New("mpp: tool call reached maxPayments")
 	if !l.pay() {
@@ -194,28 +202,34 @@ func (l *callLimits) create(ctx context.Context, create func(ctx context.Context
 	// A method asked again while its payment settles resumes that payment,
 	// but makes another when it can't, such as when another call used it. It
 	// asks for approval before each new payment: every one after the first
-	// counts too.
-	paying := false
+	// counts too. counted is how many of them the current attempt holds.
+	counted, paying := 1, false
 	ctx = paymentctx.WithAuthorize(ctx, func(context.Context, *big.Int) error {
-		if paying && !l.pay() {
-			return errReached
+		if paying {
+			if !l.pay() {
+				return errReached
+			}
+			counted++
 		}
 		paying = true
 		return nil
 	})
 	var moved error
 	credential, err := create(ctx, func(err error) {
-		if mayHaveMovedFunds(err) {
+		switch {
+		case err == nil:
+			return
+		case mayHaveMovedFunds(err):
 			moved = err
+		default:
+			l.release(counted)
 		}
+		counted = 0
 	})
 	if err != nil {
-		switch {
-		case moved == nil:
-			l.counts.mu.Lock()
-			l.counts.payments--
-			l.counts.mu.Unlock()
-		case l.exceeded != "":
+		// Nothing is left counted here unless no attempt was made.
+		l.release(counted)
+		if l.exceeded != "" && moved != nil {
 			// Keep the payment left settling, which is the one to reconcile.
 			err = errors.Join(err, moved)
 		}

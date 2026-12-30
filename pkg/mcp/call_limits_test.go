@@ -372,6 +372,73 @@ func TestMCPCallLimitsCountRepeatedPayments(t *testing.T) {
 	}
 }
 
+// failingRetryPayer leaves its first payment settling, then is approved to pay
+// anew and fails before sending anything.
+type failingRetryPayer struct{ repayingPayer }
+
+func (p *failingRetryPayer) CreateCredential(ctx context.Context, challenge *mpp.Challenge) (*mpp.Credential, error) {
+	_, err := p.repayingPayer.CreateCredential(ctx, challenge)
+	if err == nil {
+		err = errors.New("insufficient balance")
+	}
+	return nil, err
+}
+
+// A later attempt that moved nothing gives back only its own count, so a
+// hook's replacement needs a slot besides the payment left settling.
+func TestMCPCallLimitsReleaseFailedRepeatedPayment(t *testing.T) {
+	ask := paymentRequiredError(t, "", roundChallenge(realm, "10000", "a"))
+	for limit, sends := range map[int]int{1: 0, 2: 1} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			payer := &failingRetryPayer{}
+			server := &roundServer{}
+			session := connect(t, server.serve(func(_ int, id string) error {
+				if id == "" {
+					return ask
+				}
+				return nil
+			}), mcpclient.Wrap(newClient(), mcpclient.Config{
+				Methods:     []client.Method{payer},
+				MaxPayments: &limit,
+				OnChallenge: func(ctx context.Context, challenge *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+					if _, err := create(ctx); err == nil {
+						return nil, errors.New("created")
+					}
+					return challenge.NewCredential(map[string]any{"type": "transaction", "signature": "hook"}), nil
+				},
+			}))
+			_, err := callPremium(t.Context(), session, nil)
+			assert.Len(t, server.received(), 1+sends)
+			if sends == 1 {
+				require.NoError(t, err)
+				return
+			}
+			exceeded := requireLimit(t, err, "maxPayments")
+			assert.ErrorContains(t, exceeded.Cause, "first payment", "the payment left settling is kept")
+		})
+	}
+}
+
+// A call canceled before the method is asked counts nothing.
+func TestMCPCallLimitsReleaseUnattemptedPayment(t *testing.T) {
+	ask := paymentRequiredError(t, "", roundChallenge(realm, "10000", "a"))
+	session, payer, sent := limitSession(t, mcpclient.Config{
+		MaxPayments: new(1),
+		OnChallenge: func(ctx context.Context, challenge *mpp.Challenge, create func(context.Context) (*mpp.Credential, error)) (*mpp.Credential, error) {
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, err := create(canceled); err == nil {
+				return nil, errors.New("created")
+			}
+			return challenge.NewCredential(map[string]any{"type": "transaction", "signature": "hook"}), nil
+		},
+	}, ask)
+	_, err := callPremium(t.Context(), session, nil)
+	require.NoError(t, err)
+	assert.Zero(t, payer.created)
+	assert.Equal(t, []string{"hook"}, sent())
+}
+
 // A Credential the caller attached is no new payment, and goes again for its
 // Challenge as one the client sent does.
 func TestMCPCallLimitsCallerCredential(t *testing.T) {
