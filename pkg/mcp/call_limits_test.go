@@ -399,7 +399,9 @@ func TestStackedMiddleware_LayersShareCallLimits(t *testing.T) {
 			}
 			_, err := callPremium(ctx, session, nil)
 			if tt.paid == 1 {
-				requireLimit(t, err, "maxPayments")
+				exceeded := requireLimit(t, err, "maxPayments")
+				require.NotNil(t, exceeded.Credential, "the inner layer's Credential is the one to reconcile")
+				assert.Equal(t, a.ID, exceeded.Credential.Challenge.ID)
 			} else {
 				require.NoError(t, err)
 			}
@@ -431,6 +433,34 @@ func TestStackedMiddleware_RefusedCredentialStaysRefused(t *testing.T) {
 	_, err := callPremium(mcpclient.WithMaxPayments(t.Context(), 9), session, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"1", "2", "3", "11", "4"}, sent, "each refused Credential is replaced")
+}
+
+// A refusal is about the Credential the call sent last, whichever layer sent
+// it: one an outer layer sent earlier, and the server did not refuse, goes
+// again for its Challenge.
+func TestStackedMiddleware_RefusalKeepsEarlierCredential(t *testing.T) {
+	first, second := roundChallenge(realm, "10000", "1"), roundChallenge(realm, "10000", "2")
+	b := mpptest.NewChallenge(secretKey, realm, "test", "charge", map[string]any{"amount": "1"})
+	ask := func(challenge *mpp.Challenge) error { return paymentRequiredError(t, "", challenge) }
+	refusal := func(challenge *mpp.Challenge) error {
+		return paymentRequiredError(t, string(mpp.ErrorTypeVerificationFailed), challenge)
+	}
+	// Only the outer layer can pay b. It does, then the inner one pays second,
+	// which the server refuses with an offer of b.
+	answers := []error{ask(first), ask(b), ask(second), refusal(b), nil}
+	server := &roundServer{}
+	inner, outer := &roundPayer{}, &trackingMethod{token: "outer"}
+	c := newClient()
+	c.AddSendingMiddleware(mcpclient.Middleware(roundConfig(inner)))
+	c.AddSendingMiddleware(mcpclient.Middleware(roundConfig(outer)))
+	session := connect(t, server.serve(func(n int, _ string) error { return answers[n] }), c)
+	_, err := callPremium(mcpclient.WithMaxPayments(t.Context(), 3), session, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{first.ID, second.ID}, inner.paidIDs())
+	assert.EqualValues(t, 1, outer.calls.Load(), "b's Credential is sent again")
+	calls := server.received()
+	require.Len(t, calls, 5)
+	assert.Equal(t, b.ID, calls[4].challengeID)
 }
 
 // Tool calls a hook makes with the context it gets count afresh, in every

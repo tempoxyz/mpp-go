@@ -57,6 +57,9 @@ type callCounts struct {
 	// sent holds the Credentials sent in the call and not refused, by the key
 	// of the Challenge each pays.
 	sent map[string]*mpp.Credential
+	// last is the Credential the call sent last, the caller's included, which
+	// the server's answer is about whichever layer sent it.
+	last *mpp.Credential
 }
 
 type callCountsKey struct{}
@@ -229,24 +232,36 @@ func (l *callLimits) sentFor(key string) *mpp.Credential {
 	return l.counts.sent[key]
 }
 
-// refuse forgets credential, which the server refused, so it is not sent
-// again for its Challenge.
-func (l *callLimits) refuse(credential *mpp.Credential) {
+// sending records credential as the one the call sent last.
+func (l *callLimits) sending(credential *mpp.Credential) {
 	l.counts.mu.Lock()
 	defer l.counts.mu.Unlock()
-	maps.DeleteFunc(l.counts.sent, func(_ string, sent *mpp.Credential) bool { return samePayment(sent, credential) })
+	l.counts.last = credential
+}
+
+// refuse forgets the Credential the call sent last, which the server refused,
+// so it is not sent again for its Challenge.
+func (l *callLimits) refuse() {
+	l.counts.mu.Lock()
+	defer l.counts.mu.Unlock()
+	if l.counts.last == nil {
+		return
+	}
+	maps.DeleteFunc(l.counts.sent, func(_ string, sent *mpp.Credential) bool { return samePayment(sent, l.counts.last) })
 }
 
 // end returns the error a call ends with: err, or, when a limit stopped the
-// call, a *client.PaymentLimitExceededError caused by err. last is the
-// Credential the call sent last.
-func (l *callLimits) end(err error, last *mpp.Credential) error {
+// call, a *client.PaymentLimitExceededError caused by err, holding the
+// Credential the call sent last, or the unsent one.
+func (l *callLimits) end(err error) error {
 	if l.exceeded == "" {
 		return err
 	}
-	credential := last
-	if l.unsent != nil {
-		credential = l.unsent
+	credential := l.unsent
+	if credential == nil {
+		l.counts.mu.Lock()
+		credential = l.counts.last
+		l.counts.mu.Unlock()
 	}
 	return &mppclient.PaymentLimitExceededError{Limit: l.exceeded, Reason: "count", Credential: credential, Cause: err}
 }

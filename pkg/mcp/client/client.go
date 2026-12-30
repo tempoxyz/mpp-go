@@ -273,6 +273,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return nil, keyErr
 			}
 			last = credential
+			limits.sending(last)
 			options.Attached, options.AttachedKey = true, key.String()
 			if isPushCredential(credential) {
 				sentPush = credential
@@ -305,6 +306,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if _, derr := lifecycle.Dispatch(paymentlifecycle.Event{Type: paymentlifecycle.EventSend, Resent: true}); derr != nil {
 				return false, nil, nil
 			}
+			limits.sending(last)
 			result, err = next(nextCtx, method, &mcp.ClientRequest[mcp.Params]{Session: session, Params: withCredential(params, last)})
 			return true, result, err
 		}
@@ -354,7 +356,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				if cause == nil {
 					cause = errors.New("mpp: tool result answered the sent credential with payment-outcome-unknown")
 				}
-				return result, limits.end(&ReconciliationError{Credential: last, Cause: cause}, last)
+				return result, limits.end(&ReconciliationError{Credential: last, Cause: cause})
 			}
 			data, invalidPayload, ok := paymentRequired(result, err)
 			if !ok {
@@ -374,8 +376,8 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 				return result, err
 			}
-			if state.Sent != nil && refusesCredential(data, err) {
-				limits.refuse(last)
+			if refusesCredential(data, err) {
+				limits.refuse()
 			}
 			problemType = ""
 			if typ, isString := data.Problem["type"].(string); isString {
@@ -433,7 +435,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				if cause == nil {
 					cause = errors.New("mpp: tool result requires payment after the sent credential was answered with payment-outcome-unknown")
 				}
-				return result, limits.end(&ReconciliationError{Credential: last, Cause: cause}, last)
+				return result, limits.end(&ReconciliationError{Credential: last, Cause: cause})
 			}
 			// A payment layer's own refusal is a final decision, even when
 			// it carries the server's payment-required answer: like the
@@ -463,16 +465,16 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 			paid, key, credential, unpayable, payErr := config.pay(ctx, session, lifecycle, limits, decided, params, data, resending, &lastMethod, cause)
 			if payErr != nil && sentPush != nil {
-				return result, limits.end(&ReconciliationError{Credential: sentPush, Cause: errors.Join(err, payErr)}, sentPush)
+				return result, limits.end(&ReconciliationError{Credential: sentPush, Cause: errors.Join(err, payErr)})
 			}
 			if expired && payErr != nil {
 				// Whatever stopped the resend (a fresh Challenge selected,
 				// none payable, every origin rejected), the sent Credential
 				// is kept for reconciliation.
-				return result, limits.end(&ReconciliationError{Credential: last, Cause: expiredCause(err, payErr)}, last)
+				return result, limits.end(&ReconciliationError{Credential: last, Cause: expiredCause(err, payErr)})
 			}
 			if limits.exceeded != "" {
-				return result, limits.end(payErr, last)
+				return result, limits.end(payErr)
 			}
 			if unpayable && state.Sent != nil {
 				// A payment-required answer to a Credential without a
@@ -488,6 +490,7 @@ func (w *wrapper) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return nil, derr
 			}
 			last = credential
+			limits.sending(last)
 			if isPushCredential(credential) {
 				sentPush = credential
 			}
