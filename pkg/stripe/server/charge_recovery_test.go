@@ -668,9 +668,16 @@ func seedRecord(t *testing.T, store *tempo.MemoryStore, challengeID, spt, record
 func TestChargeKeepsRecordWhoseAccountIsNotAString(t *testing.T) {
 	t.Parallel()
 	expires := time.Now().Add(time.Hour).UnixMilli()
-	for name, record := range map[string]string{
-		"pending charge":     fmt.Sprintf(`{"expires":%d,"paymentIntent":"pi_legacy","stripeAccount":["acct_1"],"type":"mppx:stripe:pending"}`, expires),
-		"lapsed reservation": fmt.Sprintf(`{"expires":%d,"lease":1,"owner":"other","stripeAccount":7,"type":"mppx:stripe:reserved"}`, expires),
+	for name, record := range map[string][2]string{
+		// The stored record, then what it is kept as.
+		"pending charge": {
+			`{"expires":%d,"paymentIntent":"pi_legacy","stripeAccount":["acct_1"],"type":"mppx:stripe:pending"}`,
+			`{"expires":%d,"paymentIntent":"pi_legacy","stripeAccount":["acct_1"],"type":"mppx:stripe:pending"}`,
+		},
+		"lapsed reservation": {
+			`{"expires":%d,"lease":1,"owner":"other","stripeAccount":7,"type":"mppx:stripe:reserved"}`,
+			`{"expires":%d,"stripeAccount":7,"type":"mppx:stripe:pending"}`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -679,7 +686,7 @@ func TestChargeKeepsRecordWhoseAccountIsNotAString(t *testing.T) {
 			payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
 			params := server.ChargeParams{Amount: "1.00"}
 			header, challengeID := credentialFor(t, payments, params, "spt_123")
-			seedRecord(t, store, challengeID, "spt_123", record)
+			seedRecord(t, store, challengeID, "spt_123", fmt.Sprintf(record[0], expires))
 
 			_, err := submit(payments, params, header)
 			assert.Equal(t, int64(-1), requireUnknown(t, err), "no Retry-After")
@@ -687,7 +694,7 @@ func TestChargeKeepsRecordWhoseAccountIsNotAString(t *testing.T) {
 			assert.Empty(t, fake.recorded(http.MethodGet))
 			value, _, err := store.Get(context.Background(), recordKey(challengeID, "spt_123"))
 			require.NoError(t, err)
-			assert.Equal(t, record, value)
+			assert.JSONEq(t, fmt.Sprintf(record[1], expires), value)
 		})
 	}
 }

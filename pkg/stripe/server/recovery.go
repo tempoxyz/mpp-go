@@ -51,13 +51,20 @@ type chargeRecord struct {
 	SDK           *string `json:"sdk,omitempty"`
 	StripeAccount string  `json:"stripeAccount,omitempty"`
 	Type          string  `json:"type"`
-	// malformedAccount is whether the stored stripeAccount is not a string,
-	// so the account the charge was sent to is unknown.
-	malformedAccount bool
+	// malformedAccount is the stored stripeAccount when it is not a string, so
+	// the account the charge was sent to is unknown. It is written back as is.
+	malformedAccount json.RawMessage
 }
 
 func (r chargeRecord) encode() string {
-	value, _ := json.Marshal(r)
+	var record any = r
+	if r.malformedAccount != nil {
+		record = struct {
+			chargeRecord
+			StripeAccount json.RawMessage `json:"stripeAccount"`
+		}{r, r.malformedAccount}
+	}
+	value, _ := json.Marshal(record)
 	return string(value)
 }
 
@@ -77,8 +84,9 @@ func parseRecord(value string, now time.Time) (chargeRecord, bool) {
 	record.Expires = int64(expires)
 	_ = json.Unmarshal(raw["type"], &record.Type)
 	_ = json.Unmarshal(raw["paymentIntent"], &record.PaymentIntent)
-	if account := raw["stripeAccount"]; len(account) > 0 {
-		record.malformedAccount = json.Unmarshal(account, &record.StripeAccount) != nil
+	// null, as mppx reads it, is no account.
+	if account := raw["stripeAccount"]; len(account) > 0 && json.Unmarshal(account, &record.StripeAccount) != nil {
+		record.malformedAccount = account
 	}
 	// Only a JSON string is an SDK identifier: null, as mppx reads it, is none.
 	if value := raw["sdk"]; len(value) > 0 && value[0] == '"' {
@@ -146,8 +154,8 @@ type chargeData struct {
 	paymentIntent string
 	sdk           *string
 	stripeAccount string
-	// malformedAccount is whether the record's account is not a string.
-	malformedAccount bool
+	// malformedAccount is the record's account when it is not a string.
+	malformedAccount json.RawMessage
 }
 
 // chargeCodec is the replayledger.Codec of mppx's charge record JSON.
@@ -159,6 +167,8 @@ func (chargeCodec) Encode(e replayledger.Entry[chargeData]) string {
 		PaymentIntent: e.Data.paymentIntent,
 		SDK:           e.Data.sdk,
 		StripeAccount: e.Data.stripeAccount,
+
+		malformedAccount: e.Data.malformedAccount,
 	}
 	switch e.State {
 	case replayledger.StateReserved:
@@ -189,12 +199,6 @@ func (chargeCodec) Decode(value string, now time.Time) (replayledger.Entry[charg
 	}
 	switch record.Type {
 	case recordReserved:
-		if record.malformedAccount && record.Lease <= now.UnixMilli() {
-			// A lapsed reservation is recovered like a pending charge. Reading
-			// it as one leaves the stored record, and its account, untouched.
-			entry.State = replayledger.StatePending
-			return entry, true
-		}
 		// A reservation has no PaymentIntent: it is sent to Stripe after.
 		entry.State, entry.Owner, entry.Lease = replayledger.StateReserved, record.Owner, time.UnixMilli(record.Lease)
 		entry.Data.paymentIntent = ""
@@ -234,9 +238,9 @@ func (i *Intent) reserve(ctx context.Context, key, challengeID, challengeExpires
 	case replayledger.Reserved:
 		return &reservation{expires: entry.Expires, owner: owner, lease: lease, sdk: &sdk, stripeAccount: stripeAccount}, nil
 	case replayledger.Recovering:
-		if entry.Data.malformedAccount {
+		if entry.Data.malformedAccount != nil {
 			// The record can't name the account to read the charge on, and the
-			// platform isn't it: the charge stays pending, its record untouched,
+			// platform isn't it: the charge stays pending, its account kept,
 			// without asking Stripe, as in mppx.
 			return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, nil))
 		}
@@ -278,7 +282,8 @@ func (i *Intent) unsettled(ctx context.Context, key string, r *reservation, stri
 			Data:    chargeData{sdk: sentSDK, stripeAccount: stripeAccount},
 		}
 		if live {
-			pending.Expires, pending.Data.sdk, pending.Data.stripeAccount = current.Expires, current.Data.sdk, current.Data.stripeAccount
+			pending.Expires, pending.Data = current.Expires, current.Data
+			pending.Data.paymentIntent = ""
 		}
 		if live && current.State == replayledger.StatePending {
 			pending.Data.paymentIntent = current.Data.paymentIntent

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -55,6 +56,19 @@ func TestUnsettledKeepsTheRecordsAccountAndExpiry(t *testing.T) {
 		"stripeAccount": "acct_B",
 		"type":          recordPending,
 	}, storedRecord(t, s, "key"))
+}
+
+func TestUnsettledKeepsAnAccountThatIsNotAString(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := store.NewMemoryStore()
+	i := &Intent{store: s}
+	expires := time.Now().Add(time.Hour)
+	stored := fmt.Sprintf(`{"expires":%d,"paymentIntent":"pi_legacy","stripeAccount":["acct_A"],"type":"mppx:stripe:pending"}`, expires.UnixMilli())
+	require.NoError(t, s.Put(ctx, "key", stored))
+	err := i.unsettled(ctx, "key", &reservation{expires: expires}, "", nil, mpp.ChallengeEcho{ID: "challenge"}, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, nil))
+	require.Error(t, err)
+	assert.JSONEq(t, stored, storedValue(t, s, "key"))
 }
 
 func TestUnsettledRebuildsLostRecordFromThisRequest(t *testing.T) {
