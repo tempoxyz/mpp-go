@@ -18,6 +18,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/server"
 	stripeclient "github.com/tempoxyz/mpp-go/pkg/stripe/client"
 	stripecharge "github.com/tempoxyz/mpp-go/pkg/stripe/server"
+	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
 
 // decliningStripe declines every PaymentIntent, and replays its stored decline
@@ -57,6 +58,7 @@ func newDecliningStripe(t *testing.T) *decliningStripe {
 func payThroughClient(t *testing.T, fake *decliningStripe, payer *stripeclient.Method) (int, map[string]any) {
 	t.Helper()
 	method, err := stripecharge.New(stripecharge.Config{
+		Store:     tempo.NewMemoryStore(),
 		APIBase:   fake.server.URL,
 		Currency:  "usd",
 		Decimals:  2,

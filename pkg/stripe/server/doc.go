@@ -7,6 +7,7 @@
 //		Decimals:  2,
 //		NetworkID: "profile_123",
 //		SecretKey: os.Getenv("STRIPE_SECRET_KEY"),
+//		Store:     shared, // such as a redisstore.Store
 //	})
 //	if err != nil {
 //		return err
@@ -24,5 +25,5 @@
 // unknown (no response from Stripe, a Stripe 5xx, or a PaymentIntent still
 // processing) is answered with payment-outcome-unknown and Retry-After, and
 // the same Credential sent again recovers Stripe's result and pays for its
-// request once. Share one Store across server instances.
+// request once. It is required: share one Store across server instances.
 package chargeserver

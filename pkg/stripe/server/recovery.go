@@ -51,6 +51,9 @@ type chargeRecord struct {
 	SDK           *string `json:"sdk,omitempty"`
 	StripeAccount string  `json:"stripeAccount,omitempty"`
 	Type          string  `json:"type"`
+	// malformedAccount is whether the stored stripeAccount is not a string,
+	// so the account the charge was sent to is unknown.
+	malformedAccount bool
 }
 
 func (r chargeRecord) encode() string {
@@ -74,7 +77,9 @@ func parseRecord(value string, now time.Time) (chargeRecord, bool) {
 	record.Expires = int64(expires)
 	_ = json.Unmarshal(raw["type"], &record.Type)
 	_ = json.Unmarshal(raw["paymentIntent"], &record.PaymentIntent)
-	_ = json.Unmarshal(raw["stripeAccount"], &record.StripeAccount)
+	if account := raw["stripeAccount"]; len(account) > 0 {
+		record.malformedAccount = json.Unmarshal(account, &record.StripeAccount) != nil
+	}
 	// Only a JSON string is an SDK identifier: null, as mppx reads it, is none.
 	if value := raw["sdk"]; len(value) > 0 && value[0] == '"' {
 		var sdk string
@@ -141,6 +146,8 @@ type chargeData struct {
 	paymentIntent string
 	sdk           *string
 	stripeAccount string
+	// malformedAccount is whether the record's account is not a string.
+	malformedAccount bool
 }
 
 // chargeCodec is the replayledger.Codec of mppx's charge record JSON.
@@ -173,10 +180,21 @@ func (chargeCodec) Decode(value string, now time.Time) (replayledger.Entry[charg
 	}
 	entry := replayledger.Entry[chargeData]{
 		Expires: time.UnixMilli(record.Expires),
-		Data:    chargeData{paymentIntent: record.PaymentIntent, sdk: record.SDK, stripeAccount: record.StripeAccount},
+		Data: chargeData{
+			paymentIntent:    record.PaymentIntent,
+			sdk:              record.SDK,
+			stripeAccount:    record.StripeAccount,
+			malformedAccount: record.malformedAccount,
+		},
 	}
 	switch record.Type {
 	case recordReserved:
+		if record.malformedAccount && record.Lease <= now.UnixMilli() {
+			// A lapsed reservation is recovered like a pending charge. Reading
+			// it as one leaves the stored record, and its account, untouched.
+			entry.State = replayledger.StatePending
+			return entry, true
+		}
 		// A reservation has no PaymentIntent: it is sent to Stripe after.
 		entry.State, entry.Owner, entry.Lease = replayledger.StateReserved, record.Owner, time.UnixMilli(record.Lease)
 		entry.Data.paymentIntent = ""
@@ -201,7 +219,7 @@ func (i *Intent) records() *replayledger.Records[chargeData] {
 // being processed, and a Store error stops the charge before Stripe sees it.
 // A reservation whose lease ran out (its request crashed, or couldn't record
 // a success) becomes pending.
-func (i *Intent) reserve(ctx context.Context, key, challengeExpires, stripeAccount, sdk string) (*reservation, error) {
+func (i *Intent) reserve(ctx context.Context, key, challengeID, challengeExpires, stripeAccount, sdk string) (*reservation, error) {
 	expires := recordExpiry(challengeExpires, time.Now())
 	owner, err := newOwner()
 	if err != nil {
@@ -216,6 +234,12 @@ func (i *Intent) reserve(ctx context.Context, key, challengeExpires, stripeAccou
 	case replayledger.Reserved:
 		return &reservation{expires: entry.Expires, owner: owner, lease: lease, sdk: &sdk, stripeAccount: stripeAccount}, nil
 	case replayledger.Recovering:
+		if entry.Data.malformedAccount {
+			// The record can't name the account to read the charge on, and the
+			// platform isn't it: the charge stays pending, its record untouched,
+			// without asking Stripe, as in mppx.
+			return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, nil))
+		}
 		return &reservation{
 			expires:       entry.Expires,
 			paymentIntent: entry.Data.paymentIntent,
@@ -298,11 +322,11 @@ func (i *Intent) claim(ctx context.Context, key string, r *reservation, paymentI
 	return nil
 }
 
-// dropExpired, with the default in-memory Store, deletes a record left
+// dropExpired, with a store.MemoryStore, deletes a record left
 // pending or reserved once it expires, as mppx's dropExpired. Other Stores
 // keep it until the key is written again or their own cleanup runs.
 func (i *Intent) dropExpired(key string, expires time.Time) {
-	if !i.defaultStore {
+	if !i.inMemory {
 		return
 	}
 	i.records().DropAfter(key, expires)
