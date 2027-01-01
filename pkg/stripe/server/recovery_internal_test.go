@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -57,6 +58,19 @@ func TestUnsettledKeepsTheRecordsAccountAndExpiry(t *testing.T) {
 	}, storedRecord(t, s, "key"))
 }
 
+func TestUnsettledKeepsAnAccountThatIsNotAString(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := store.NewMemoryStore()
+	i := &Intent{store: s}
+	expires := time.Now().Add(time.Hour)
+	stored := fmt.Sprintf(`{"expires":%d,"paymentIntent":"pi_legacy","stripeAccount":["acct_A"],"type":"mppx:stripe:pending"}`, expires.UnixMilli())
+	require.NoError(t, s.Put(ctx, "key", stored))
+	err := i.unsettled(ctx, "key", &reservation{expires: expires}, "", nil, mpp.ChallengeEcho{ID: "challenge"}, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, nil))
+	require.Error(t, err)
+	assert.JSONEq(t, stored, storedValue(t, s, "key"))
+}
+
 func TestUnsettledRebuildsLostRecordFromThisRequest(t *testing.T) {
 	t.Parallel()
 	s := store.NewMemoryStore()
@@ -94,7 +108,7 @@ func TestReserveReplacesAnExpiredRecord(t *testing.T) {
 	expired := chargeRecord{Expires: time.Now().Add(-time.Second).UnixMilli(), Type: recordServed}.encode()
 	require.NoError(t, s.Put(ctx, "key", expired))
 	challengeExpires := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	r, err := i.reserve(ctx, "key", challengeExpires, "", "sdk")
+	r, err := i.reserve(ctx, "key", "challenge", challengeExpires, "", "sdk")
 	require.NoError(t, err)
 	assert.NotEmpty(t, r.owner)
 	record := storedRecord(t, s, "key")
@@ -112,7 +126,7 @@ func TestReserveTurnsLapsedReservationPending(t *testing.T) {
 	lapsed := chargeRecord{Expires: expires, Lease: time.Now().Add(-time.Second).UnixMilli(), Owner: "other", SDK: &sdk, StripeAccount: "acct_A", Type: recordReserved}
 	require.NoError(t, s.Put(ctx, "key", lapsed.encode()))
 	challengeExpires := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	r, err := i.reserve(ctx, "key", challengeExpires, "acct_A", "sdk")
+	r, err := i.reserve(ctx, "key", "challenge", challengeExpires, "acct_A", "sdk")
 	require.NoError(t, err)
 	assert.Empty(t, r.owner)
 	assert.Equal(t, "first", *r.sdk)
@@ -122,6 +136,19 @@ func TestReserveTurnsLapsedReservationPending(t *testing.T) {
 		"stripeAccount": "acct_A",
 		"type":          recordPending,
 	}, storedRecord(t, s, "key"))
+}
+
+func TestReserveRefusesADeadlineThatPassed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := store.NewMemoryStore()
+	i := &Intent{store: s}
+	challengeExpires := time.Now().Add(-recordGrace - time.Second).UTC().Format(time.RFC3339)
+	_, err := i.reserve(ctx, "key", "challenge", challengeExpires, "", "sdk")
+	require.ErrorContains(t, err, "Payment is already being processed")
+	_, exists, err := s.Get(ctx, "key")
+	require.NoError(t, err)
+	assert.False(t, exists)
 }
 
 func storedValue(t *testing.T, s store.Store, key string) string {
@@ -136,7 +163,7 @@ func TestDropExpiredDeletesRecordOnceItExpires(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := store.NewMemoryStore()
-	i := &Intent{store: s, defaultStore: true}
+	i := &Intent{store: s, inMemory: true}
 	expires := time.Now().Add(50 * time.Millisecond)
 	require.NoError(t, s.Put(ctx, "key", chargeRecord{Expires: expires.UnixMilli(), Type: recordPending}.encode()))
 	i.dropExpired("key", expires)

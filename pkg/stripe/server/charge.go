@@ -89,9 +89,10 @@ type Config struct {
 	// (store.MemoryStore, redisstore, sqlstore) is one. Records stop counting
 	// a minute after the Challenge expires; a served record is written with
 	// that expiry, a refused charge's record is deleted, and a pending record
-	// that is never retried stays in a Store other than the default one until
-	// that Store reclaims it. It defaults to an in-memory store for this
-	// Method.
+	// that is never retried stays in a Store other than a store.MemoryStore
+	// until that Store reclaims it. It is required, as in mppx: pass
+	// store.NewMemoryStore() to accept records scoped to this process, such as
+	// in tests and local development.
 	Store store.AtomicStore
 }
 
@@ -163,7 +164,8 @@ var (
 	_ server.Intent               = (*Intent)(nil)
 )
 
-// New returns a Stripe charge Method. SecretKey and NetworkID are required.
+// New returns a Stripe charge Method. SecretKey, NetworkID and Store are
+// required.
 func New(config Config) (*Method, error) {
 	if config.SecretKey == "" {
 		return nil, errors.New("stripe charge: SecretKey is required")
@@ -189,10 +191,10 @@ func New(config Config) (*Method, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: defaultTimeout}
 	}
-	recordStore := config.Store
-	if recordStore == nil {
-		recordStore = store.NewMemoryStore()
+	if config.Store == nil {
+		return nil, errors.New("stripe charge: a shared persistent Store is required; use store.NewMemoryStore() only for single-process development")
 	}
+	_, inMemory := config.Store.(*store.MemoryStore)
 	var metadata map[string]string
 	if config.Metadata != nil {
 		metadata = make(map[string]string, len(config.Metadata))
@@ -207,8 +209,8 @@ func New(config Config) (*Method, error) {
 			httpClient:     httpClient,
 			resolveConnect: config.ResolveConnect,
 			secretKey:      config.SecretKey,
-			store:          recordStore,
-			defaultStore:   config.Store == nil,
+			store:          config.Store,
+			inMemory:       inMemory,
 		},
 		currency:           config.Currency,
 		decimals:           config.Decimals,
@@ -275,9 +277,9 @@ type Intent struct {
 	resolveConnect func(ctx context.Context, credential *mpp.Credential, request stripe.ChargeRequest) (*ConnectSettlement, error)
 	secretKey      string
 	store          store.AtomicStore
-	// defaultStore is whether store is the in-memory default, whose expired
-	// records the Intent deletes itself.
-	defaultStore bool
+	// inMemory is whether store is a store.MemoryStore, whose expired records
+	// the Intent deletes itself.
+	inMemory bool
 }
 
 // Name returns "charge".
@@ -353,7 +355,7 @@ func (i *Intent) Verify(ctx context.Context, credential *mpp.Credential, request
 	// request instead of a new charge.
 	challenge := credential.Challenge
 	key := chargeKey(challenge.ID, payload.SPT)
-	reserved, err := i.reserve(ctx, key, challenge.Expires, stripeAccount, metadata["mpp_sdk"])
+	reserved, err := i.reserve(ctx, key, challenge.ID, challenge.Expires, stripeAccount, metadata["mpp_sdk"])
 	if err != nil {
 		return nil, err
 	}

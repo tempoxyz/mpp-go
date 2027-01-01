@@ -21,6 +21,7 @@ import (
 	"github.com/tempoxyz/mpp-go/pkg/stripe"
 	stripeclient "github.com/tempoxyz/mpp-go/pkg/stripe/client"
 	stripecharge "github.com/tempoxyz/mpp-go/pkg/stripe/server"
+	"github.com/tempoxyz/mpp-go/pkg/tempo"
 )
 
 const (
@@ -87,6 +88,7 @@ func (f *fakeStripe) recorded() []recordedRequest {
 func newMethod(t *testing.T, fake *fakeStripe, mutate func(*stripecharge.Config)) *stripecharge.Method {
 	t.Helper()
 	config := stripecharge.Config{
+		Store:     tempo.NewMemoryStore(),
 		APIBase:   fake.server.URL,
 		Currency:  "usd",
 		Decimals:  2,
@@ -225,6 +227,7 @@ func stripeErrorMethod(t *testing.T, status int, body string) *stripecharge.Meth
 	}))
 	t.Cleanup(stripeServer.Close)
 	method, err := stripecharge.New(stripecharge.Config{
+		Store:     tempo.NewMemoryStore(),
 		APIBase:   stripeServer.URL,
 		Currency:  "usd",
 		Decimals:  2,
@@ -389,6 +392,7 @@ func TestChargeRejectsStripeIdempotencyConflict(t *testing.T) {
 			}))
 			t.Cleanup(stripeServer.Close)
 			method, err := stripecharge.New(stripecharge.Config{
+				Store:     tempo.NewMemoryStore(),
 				APIBase:   stripeServer.URL,
 				Currency:  "usd",
 				Decimals:  2,
@@ -417,6 +421,7 @@ func TestChargeRejectsReplayedRefusal(t *testing.T) {
 	}))
 	t.Cleanup(stripeServer.Close)
 	method, err := stripecharge.New(stripecharge.Config{
+		Store:     tempo.NewMemoryStore(),
 		APIBase:   stripeServer.URL,
 		Currency:  "usd",
 		Decimals:  2,
@@ -602,12 +607,14 @@ func TestBuildChargeRequest(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestNewRequiresSecretKeyAndNetworkID(t *testing.T) {
+func TestNewRequiresSecretKeyNetworkIDAndStore(t *testing.T) {
 	t.Parallel()
 	_, err := stripecharge.New(stripecharge.Config{NetworkID: "profile_123"})
 	assert.ErrorContains(t, err, "SecretKey is required")
 	_, err = stripecharge.New(stripecharge.Config{SecretKey: stripeKey})
 	assert.ErrorContains(t, err, "NetworkID is required")
+	_, err = stripecharge.New(stripecharge.Config{NetworkID: "profile_123", SecretKey: stripeKey})
+	assert.ErrorContains(t, err, "Store is required")
 }
 
 func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
@@ -657,6 +664,7 @@ func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
 			stripeServer := httptest.NewServer(test.handler)
 			t.Cleanup(stripeServer.Close)
 			method, err := stripecharge.New(stripecharge.Config{
+				Store:     tempo.NewMemoryStore(),
 				APIBase:   stripeServer.URL,
 				Currency:  "usd",
 				Decimals:  2,
@@ -679,6 +687,7 @@ func TestChargeReportsOutcomeUnknownWhenResponseIsLost(t *testing.T) {
 func TestNewRejectsReservedExternalIDMetadata(t *testing.T) {
 	t.Parallel()
 	_, err := stripecharge.New(stripecharge.Config{
+		Store:     tempo.NewMemoryStore(),
 		Metadata:  map[string]string{"externalId": "order_1"},
 		NetworkID: "profile_123",
 		SecretKey: stripeKey,

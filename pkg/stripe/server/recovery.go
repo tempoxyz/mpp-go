@@ -51,10 +51,20 @@ type chargeRecord struct {
 	SDK           *string `json:"sdk,omitempty"`
 	StripeAccount string  `json:"stripeAccount,omitempty"`
 	Type          string  `json:"type"`
+	// malformedAccount is the stored stripeAccount when it is not a string, so
+	// the account the charge was sent to is unknown. It is written back as is.
+	malformedAccount json.RawMessage
 }
 
 func (r chargeRecord) encode() string {
-	value, _ := json.Marshal(r)
+	var record any = r
+	if r.malformedAccount != nil {
+		record = struct {
+			chargeRecord
+			StripeAccount json.RawMessage `json:"stripeAccount"`
+		}{r, r.malformedAccount}
+	}
+	value, _ := json.Marshal(record)
 	return string(value)
 }
 
@@ -74,7 +84,10 @@ func parseRecord(value string, now time.Time) (chargeRecord, bool) {
 	record.Expires = int64(expires)
 	_ = json.Unmarshal(raw["type"], &record.Type)
 	_ = json.Unmarshal(raw["paymentIntent"], &record.PaymentIntent)
-	_ = json.Unmarshal(raw["stripeAccount"], &record.StripeAccount)
+	// null, as mppx reads it, is no account.
+	if account := raw["stripeAccount"]; len(account) > 0 && json.Unmarshal(account, &record.StripeAccount) != nil {
+		record.malformedAccount = account
+	}
 	// Only a JSON string is an SDK identifier: null, as mppx reads it, is none.
 	if value := raw["sdk"]; len(value) > 0 && value[0] == '"' {
 		var sdk string
@@ -141,6 +154,8 @@ type chargeData struct {
 	paymentIntent string
 	sdk           *string
 	stripeAccount string
+	// malformedAccount is the record's account when it is not a string.
+	malformedAccount json.RawMessage
 }
 
 // chargeCodec is the replayledger.Codec of mppx's charge record JSON.
@@ -152,6 +167,8 @@ func (chargeCodec) Encode(e replayledger.Entry[chargeData]) string {
 		PaymentIntent: e.Data.paymentIntent,
 		SDK:           e.Data.sdk,
 		StripeAccount: e.Data.stripeAccount,
+
+		malformedAccount: e.Data.malformedAccount,
 	}
 	switch e.State {
 	case replayledger.StateReserved:
@@ -173,7 +190,12 @@ func (chargeCodec) Decode(value string, now time.Time) (replayledger.Entry[charg
 	}
 	entry := replayledger.Entry[chargeData]{
 		Expires: time.UnixMilli(record.Expires),
-		Data:    chargeData{paymentIntent: record.PaymentIntent, sdk: record.SDK, stripeAccount: record.StripeAccount},
+		Data: chargeData{
+			paymentIntent:    record.PaymentIntent,
+			sdk:              record.SDK,
+			stripeAccount:    record.StripeAccount,
+			malformedAccount: record.malformedAccount,
+		},
 	}
 	switch record.Type {
 	case recordReserved:
@@ -201,7 +223,7 @@ func (i *Intent) records() *replayledger.Records[chargeData] {
 // being processed, and a Store error stops the charge before Stripe sees it.
 // A reservation whose lease ran out (its request crashed, or couldn't record
 // a success) becomes pending.
-func (i *Intent) reserve(ctx context.Context, key, challengeExpires, stripeAccount, sdk string) (*reservation, error) {
+func (i *Intent) reserve(ctx context.Context, key, challengeID, challengeExpires, stripeAccount, sdk string) (*reservation, error) {
 	expires := recordExpiry(challengeExpires, time.Now())
 	owner, err := newOwner()
 	if err != nil {
@@ -216,6 +238,12 @@ func (i *Intent) reserve(ctx context.Context, key, challengeExpires, stripeAccou
 	case replayledger.Reserved:
 		return &reservation{expires: entry.Expires, owner: owner, lease: lease, sdk: &sdk, stripeAccount: stripeAccount}, nil
 	case replayledger.Recovering:
+		if entry.Data.malformedAccount != nil {
+			// The record can't name the account to read the charge on, and the
+			// platform isn't it: the charge stays pending, its account kept,
+			// without asking Stripe, as in mppx.
+			return nil, chargeFailure(challengeID, newChargeError(CodeOutcomeUnknown, ChargeErrorDetails{}, nil))
+		}
 		return &reservation{
 			expires:       entry.Expires,
 			paymentIntent: entry.Data.paymentIntent,
@@ -254,7 +282,8 @@ func (i *Intent) unsettled(ctx context.Context, key string, r *reservation, stri
 			Data:    chargeData{sdk: sentSDK, stripeAccount: stripeAccount},
 		}
 		if live {
-			pending.Expires, pending.Data.sdk, pending.Data.stripeAccount = current.Expires, current.Data.sdk, current.Data.stripeAccount
+			pending.Expires, pending.Data = current.Expires, current.Data
+			pending.Data.paymentIntent = ""
 		}
 		if live && current.State == replayledger.StatePending {
 			pending.Data.paymentIntent = current.Data.paymentIntent
@@ -298,11 +327,11 @@ func (i *Intent) claim(ctx context.Context, key string, r *reservation, paymentI
 	return nil
 }
 
-// dropExpired, with the default in-memory Store, deletes a record left
+// dropExpired, with a store.MemoryStore, deletes a record left
 // pending or reserved once it expires, as mppx's dropExpired. Other Stores
 // keep it until the key is written again or their own cleanup runs.
 func (i *Intent) dropExpired(key string, expires time.Time) {
-	if !i.defaultStore {
+	if !i.inMemory {
 		return
 	}
 	i.records().DropAfter(key, expires)

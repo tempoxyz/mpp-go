@@ -77,7 +77,8 @@ type reserveResult[D any] struct {
 }
 
 // Reserve claims key for owner until lease, in one store.Update. A missing or
-// expired record is reserved with expires and data. A reservation whose lease
+// expired record is reserved with expires and data, or answered as InFlight
+// when expires has already passed. A reservation whose lease
 // ran out (its request crashed, or could not record a success) becomes
 // pending and is returned as Recovering, as does a pending record; a served
 // one is AlreadyServed and a live reservation InFlight. The returned entry is
@@ -87,6 +88,11 @@ func (r *Records[D]) Reserve(ctx context.Context, key, owner string, lease, expi
 		now := time.Now()
 		entry, live := r.codec.Decode(current, now)
 		switch {
+		case !live && expires.UnixMilli() <= now.UnixMilli():
+			// A deadline that passed before the write grants nothing, as a
+			// marker claim. Records store milliseconds, so one later in the
+			// current millisecond would be written already expired.
+			return store.Change{Result: reserveResult[D]{disposition: InFlight}}, nil
 		case !live:
 			reserved := Entry[D]{State: StateReserved, Owner: owner, Lease: lease, Expires: expires, Data: data}
 			return store.Change{

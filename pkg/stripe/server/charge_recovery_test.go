@@ -126,6 +126,7 @@ func (f *scriptedStripe) recorded(method string) []call {
 func recoveryServer(t *testing.T, fake *scriptedStripe, mutate func(*stripecharge.Config)) *server.Mpp {
 	t.Helper()
 	config := stripecharge.Config{
+		Store:     tempo.NewMemoryStore(),
 		APIBase:   fake.server.URL,
 		Currency:  "usd",
 		Decimals:  2,
@@ -362,7 +363,7 @@ func TestChargeRefusesCopyWhileInFlight(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"pi_123","status":"succeeded"}`))
 	}))
 	t.Cleanup(stripeServer.Close)
-	method, err := stripecharge.New(stripecharge.Config{APIBase: stripeServer.URL, Currency: "usd", Decimals: 2, NetworkID: "profile_123", SecretKey: stripeKey})
+	method, err := stripecharge.New(stripecharge.Config{Store: tempo.NewMemoryStore(), APIBase: stripeServer.URL, Currency: "usd", Decimals: 2, NetworkID: "profile_123", SecretKey: stripeKey})
 	require.NoError(t, err)
 	payments := newServer(t, method, realm, hmacSecret)
 	params := server.ChargeParams{Amount: "1.00"}
@@ -662,6 +663,40 @@ func TestChargeGivesServedRecordAnExpiry(t *testing.T) {
 func seedRecord(t *testing.T, store *tempo.MemoryStore, challengeID, spt, record string) {
 	t.Helper()
 	require.NoError(t, store.Put(context.Background(), recordKey(challengeID, spt), record))
+}
+
+func TestChargeKeepsRecordWhoseAccountIsNotAString(t *testing.T) {
+	t.Parallel()
+	expires := time.Now().Add(time.Hour).UnixMilli()
+	for name, record := range map[string][2]string{
+		// The stored record, then what it is kept as.
+		"pending charge": {
+			`{"expires":%d,"paymentIntent":"pi_legacy","stripeAccount":["acct_1"],"type":"mppx:stripe:pending"}`,
+			`{"expires":%d,"paymentIntent":"pi_legacy","stripeAccount":["acct_1"],"type":"mppx:stripe:pending"}`,
+		},
+		"lapsed reservation": {
+			`{"expires":%d,"lease":1,"owner":"other","stripeAccount":7,"type":"mppx:stripe:reserved"}`,
+			`{"expires":%d,"stripeAccount":7,"type":"mppx:stripe:pending"}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := newScriptedStripe(t)
+			store := tempo.NewMemoryStore()
+			payments := recoveryServer(t, fake, func(c *stripecharge.Config) { c.Store = store })
+			params := server.ChargeParams{Amount: "1.00"}
+			header, challengeID := credentialFor(t, payments, params, "spt_123")
+			seedRecord(t, store, challengeID, "spt_123", fmt.Sprintf(record[0], expires))
+
+			_, err := submit(payments, params, header)
+			assert.Equal(t, int64(-1), requireUnknown(t, err), "no Retry-After")
+			assert.Empty(t, fake.recorded(http.MethodPost))
+			assert.Empty(t, fake.recorded(http.MethodGet))
+			value, _, err := store.Get(context.Background(), recordKey(challengeID, "spt_123"))
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(record[1], expires), value)
+		})
+	}
 }
 
 func TestChargeRecoversWithRecordedSDKIdentifier(t *testing.T) {
