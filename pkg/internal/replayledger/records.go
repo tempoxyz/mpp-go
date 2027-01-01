@@ -88,9 +88,10 @@ func (r *Records[D]) Reserve(ctx context.Context, key, owner string, lease, expi
 		now := time.Now()
 		entry, live := r.codec.Decode(current, now)
 		switch {
-		case !live && !expires.After(now):
+		case !live && expires.UnixMilli() <= now.UnixMilli():
 			// A deadline that passed before the write grants nothing, as a
-			// marker claim.
+			// marker claim. Records store milliseconds, so one later in the
+			// current millisecond would be written already expired.
 			return store.Change{Result: reserveResult[D]{disposition: InFlight}}, nil
 		case !live:
 			reserved := Entry[D]{State: StateReserved, Owner: owner, Lease: lease, Expires: expires, Data: data}

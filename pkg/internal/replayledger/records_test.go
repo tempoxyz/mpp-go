@@ -93,6 +93,18 @@ func TestReserveClaimsOnceAndLeaseLapsesToPending(t *testing.T) {
 	require.Equal(t, "first", entry.Data.Note)
 }
 
+func TestReserveRefusesADeadlineInTheCurrentMillisecond(t *testing.T) {
+	r, s := newTestRecords()
+	// Stored in milliseconds, this deadline has already passed.
+	expires := time.Now().Truncate(time.Millisecond).Add(time.Millisecond - time.Nanosecond)
+	_, disposition, err := r.Reserve(context.Background(), "k", "a", time.Now().Add(time.Minute), expires, testData{})
+	require.NoError(t, err)
+	require.Equal(t, InFlight, disposition)
+	_, exists, err := s.Get(context.Background(), "k")
+	require.NoError(t, err)
+	require.False(t, exists)
+}
+
 func TestMarkUnknownKeepsTheClaimInsteadOfReleasing(t *testing.T) {
 	ctx := context.Background()
 	r, s := newTestRecords()
